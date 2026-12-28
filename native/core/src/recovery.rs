@@ -26,8 +26,11 @@ const OLDEST: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const LOCK: &str = "lock";
 /// Stays in the folder. Sessions have other names.
 const TURN: &str = "turn.lock";
-/// Field of the document that says where it came from.
+/// Field of a copy that says where it came from. In a workspace, a field of this name
+/// is one like any other.
 const FIELD: &str = "recovery";
+/// What the workspace itself has in a field of that name, within the one above.
+const KEPT: &str = "kept";
 
 /// The file that a workspace was opened from or saved to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,16 +101,22 @@ impl Recovery {
                 "revision": revision,
             }))
         });
-        document
-            .extra
-            .insert(FIELD.into(), origin.unwrap_or(Value::Null));
-        let name = format!("{}-{}.{EXTENSION}", self.session, document.id);
-        let path = self.folder.join(name);
+        let origin = match (document.extra.remove(FIELD), origin) {
+            (None, origin) => origin.unwrap_or(Value::Null),
+            (Some(kept), origin) => {
+                let mut origin = origin.unwrap_or(json!({"path": null, "revision": null}));
+                origin[KEPT] = kept;
+                origin
+            }
+        };
+        document.extra.insert(FIELD.into(), origin);
+        // Never the name of one that this session has left, whatever is in it.
+        let path = self.current.clone().unwrap_or_else(|| {
+            let name = format!("{}-{}.{EXTENSION}", self.session, DocumentId::random());
+            self.folder.join(name)
+        });
         // The path of the media stays absolute, since this is not beside it.
         store::save(&document, &path, Replace::Any)?;
-        if self.current.as_ref() != Some(&path) {
-            self.discard();
-        }
         self.current = Some(path);
         Ok(())
     }
@@ -193,7 +202,11 @@ fn take_turn(folder: &Path) -> io::Result<File> {
 /// Reads a copy and where its workspace had been saved, if anywhere.
 pub fn read(copy: &Abandoned) -> Result<(Document, Option<Origin>), LoadError> {
     let mut document = store::open(&store::read(&copy.path)?)?;
-    let origin = document.extra.remove(FIELD).and_then(|origin| {
+    let origin = document.extra.remove(FIELD).and_then(|mut origin| {
+        let fields = origin.as_object_mut();
+        if let Some(kept) = fields.and_then(|fields| fields.remove(KEPT)) {
+            document.extra.insert(FIELD.into(), kept);
+        }
         let revision = origin["revision"].as_array().and_then(|values| {
             let [file, size, modified_ns] = values.as_slice() else {
                 return None;
@@ -220,11 +233,11 @@ pub fn forget(copy: &Abandoned) {
 /// The session in the name of a copy. Other files are left alone.
 fn session_of(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
-    let (session, document) = name
+    let (session, copy) = name
         .strip_suffix(EXTENSION)?
         .strip_suffix('.')?
         .split_once('-')?;
-    (is_id(session) && is_id(document)).then_some(session)
+    (is_id(session) && is_id(copy)).then_some(session)
 }
 
 fn is_id(text: &str) -> bool {
@@ -349,6 +362,108 @@ mod tests {
         assert_eq!(left, newest[..MOST_ABANDONED]);
         // Ten copies, their locks, the session's own lock and the other files.
         assert_eq!(folder.count(), 2 * MOST_ABANDONED + 1 + 3);
+    }
+
+    fn origin() -> Origin {
+        Origin {
+            path: "/somewhere/a.vmanager".into(),
+            revision: Some(Revision {
+                file: None,
+                size: 2,
+                modified_ns: 3,
+            }),
+        }
+    }
+
+    /// Another program may have a field of that name in the workspace.
+    #[test]
+    fn a_field_called_recovery_survives_a_copy() {
+        for value in [json!({"path": "/x", "kept": 1}), Value::Null, json!(5)] {
+            for origin in [None, Some(origin())] {
+                let folder = Folder::new();
+                let mut document = Document::new();
+                document.extra.insert(FIELD.into(), value.clone());
+                document.extra.insert("other".into(), json!([1]));
+                let mut session = folder.open();
+                session.write(document.clone(), origin.as_ref()).unwrap();
+                drop(session);
+                let copies = folder.open().abandoned();
+                assert_eq!(read(&copies[0]).unwrap(), (document, origin), "{value}");
+            }
+        }
+    }
+
+    /// They have no other fields than these, which older versions look for in a new
+    /// copy as well.
+    #[test]
+    fn copies_of_older_versions_are_read() {
+        let folder = Folder::new();
+        for (field, expected) in [
+            (Value::Null, None),
+            (
+                json!({"path": "/somewhere/a.vmanager", "revision": [null, 2, 3]}),
+                Some(origin()),
+            ),
+        ] {
+            let mut session = folder.open();
+            session.write(Document::new(), expected.as_ref()).unwrap();
+            let path = session.current.clone().unwrap();
+            drop(session);
+            let mut copy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(copy[FIELD], field, "written as before");
+            // As it was named until now.
+            let session = session_of(&path).unwrap();
+            let id = copy["id"].as_str().unwrap();
+            let old = folder.0.join(format!("{session}-{id}.{EXTENSION}"));
+            copy["later"] = json!(1);
+            fs::remove_file(&path).unwrap();
+            fs::write(&old, copy.to_string()).unwrap();
+            let copies = folder.open().abandoned();
+            assert_eq!(copies.len(), 1);
+            let (document, origin) = read(&copies[0]).unwrap();
+            assert_eq!(origin, expected);
+            assert_eq!(document.extra.len(), 1);
+            forget(&copies[0]);
+        }
+
+        // Where older versions look, also with a field of the user in between.
+        let mut document = Document::new();
+        document.extra.insert(FIELD.into(), json!("mine"));
+        for origin in [None, Some(origin())] {
+            let mut session = folder.open();
+            session.write(document.clone(), origin.as_ref()).unwrap();
+            let bytes = fs::read(session.current.as_ref().unwrap()).unwrap();
+            let copy: Value = serde_json::from_slice(&bytes).unwrap();
+            let path = origin.as_ref().map(|_| "/somewhere/a.vmanager");
+            assert_eq!(copy[FIELD]["path"], json!(path));
+            assert_eq!(copy[FIELD]["revision"].is_null(), origin.is_none());
+            session.discard();
+        }
+    }
+
+    /// The same workspace may be opened again in the same session.
+    #[test]
+    fn a_copy_that_was_left_is_not_touched_again() {
+        let folder = Folder::new();
+        let mut session = folder.open();
+        let mut document = Document::new();
+        session.write(document.clone(), None).unwrap();
+        session.leave();
+        let left = document.clone();
+        document.next_key = 7;
+        session.write(document.clone(), None).unwrap();
+        document.next_key = 8;
+        session.write(document.clone(), None).unwrap();
+        assert_eq!(
+            folder.count(),
+            3,
+            "the lock, the one that was left and one more"
+        );
+        session.discard();
+        drop(session);
+        let copies = folder.open().abandoned();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(read(&copies[0]).unwrap().0, left);
     }
 
     #[test]
