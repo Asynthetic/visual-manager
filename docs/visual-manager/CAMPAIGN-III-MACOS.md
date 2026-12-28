@@ -201,7 +201,8 @@ Without them, nine of the ten videos ended within 1 MiB of where they began. The
 
 - **Saving** ordinary documents takes as long as before. Weighing unknown fields adds a third to writing a document that is full of them. Saving 10,000 objects with 7 MB of them takes 43 instead of 36 ms, on a background thread.
 - **Keeping previews up to date** costs 6 to 15% more on the main thread for each frame, 0.06 ms with 12,000 photos in view, because what is known about a file is now shared by its turns.
-- **The zoom sweep** was 20% slower at p50 than before the campaign in two runs each. In twelve runs each without a screen, the app's own part of it differs by 2%, from 0.44 to 0.45 ms. Phases that show everything take 4 to 6% longer than on `main`, probably because the canvas now looks at turns and hidden objects. So the larger difference is not confirmed, and not refuted for the GPU's side either.
+- **Zooming is not slower.** Two runs each had shown the zoom sweep 20% slower than before the campaign. Twelve runs of each build in turn, in front, show [no difference](BENCHMARKS.md#remediation): 3.06 and 3.08 ms at p50, and at most 0.05 ms more by the 95% interval.
+- **Moving 100,000 objects at once is 8% slower**, 2.91 instead of 2.70 ms for each frame, in all twelve pairs. Without a screen it was 6%, probably because the canvas now looks at turns and hidden objects. It misses no more frames, and stays below the 6 ms that are [expected](BENCHMARKS.md#canvas).
 
 ### Verification
 
@@ -220,13 +221,14 @@ All of it on `23eb785`, on a Mac17,2 (Apple M5, 16 GiB) with macOS 27.3.1, unles
 | Playback without a screen, 60 s of real videos | 14 rounds, 2,315 frames, none dropped. This does not measure what a screen shows. |
 | Playback in front, 30 minutes of real videos, on `2ca0151` | [395 rounds](#playing-in-front-for-half-an-hour), 62,233 frames, none dropped |
 | The same without GPUI's logs, 10 minutes, on `cab55a9` | 132 rounds, 20,794 frames, none dropped, memory level |
+| Canvas in front, `bd53a68` and `cab55a9` in turn | [32 runs](BENCHMARKS.md#remediation), all with the window active |
 | Source files | 793 files with the same names, sizes and times before and after |
 
-CI passed on `cab55a9`, with macOS 15 and Linux. Linux was not run by hand. **Not run:** the frame rates of the canvas in a window, and the numbered smoke test.
+CI passed on `cab55a9`, with macOS 15 and Linux. Linux was not run by hand. **Not run:** the numbered smoke test.
 
 ### What is left
 
-**The frame rates of the canvas** need a window in front. The numbers of `f7e76a7` stand until then.
+The operator's [smoke test](NATIVE-SMOKE.md#choosing-photos-and-playing-videos). Nothing else of this remediation waits for a screen.
 
 ## Findings for later work
 

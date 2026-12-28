@@ -663,6 +663,8 @@ Release builds of `bd53a68` and of the campaign on the same Mac as [VM-Q2](VM-Q2
 
 ### Canvas
 
+> Two runs were too few, and the window was not active in many of their phases. [Twelve of each build](#remediation) show no difference for the zoom sweep.
+
 100,000 objects, 64 images, 240 frames per phase at 120 Hz. Two runs of each build. `Draw` is the work on the main thread in milliseconds.
 
 | Phase | p50 before | p50 after | p99 before | p99 after | Missed before | Missed after |
@@ -764,6 +766,19 @@ VISUAL_MANAGER_FIELDS=5 VISUAL_MANAGER_OBJECTS=10000 \
 | Build the index | 2,802, 3,030 | 2,797, 2,972 | 2,789, 3,026 |
 
 The campaign made two of these 12 and 22% slower, by 0.07 and 0.03 ms, probably because objects can be turned and hidden. The remediation changed nothing.
+
+**Frames in a window in front**, 100,000 objects, 64 images, 120 Hz. `bd53a68`, which is `main`, and `cab55a9` in turn, twelve runs each, with the window active in every phase. Milliseconds on the main thread, medians of the runs. The difference is the median of the pairs, with its 95% interval.
+
+| Phase | p50 main | p50 after | Difference at p50 | p99 main | p99 after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pan at 100% | 2.96 | 2.98 | +0.13 (−0.07 to +0.27) | 4.07 | 4.12 |
+| Zoom sweep | 3.06 | 3.08 | −0.01 (−0.14 to +0.05) | 4.17 | 4.30 |
+| Pan with many objects drawn | 2.68 | 2.66 | −0.03 (−0.13 to +0.06) | 3.90 | 4.00 |
+| Pan with everything in view | 2.79 | 2.76 | −0.04 (−0.14 to +0.20) | 3.31 | 3.15 |
+| Rectangle selection | 2.71 | 2.79 | +0.04 (−0.03 to +0.15) | 3.33 | 3.20 |
+| Move everything | 2.70 | 2.91 | **+0.23 (+0.12 to +0.27)** | 3.04 | 3.16 |
+
+Only moving everything is slower beyond doubt, in twelve of twelve pairs. `main` missed 13 of 17,280 frames and the new build 15, at most two in a phase. With 1,000 objects and four runs each, the phases took 0.03 to 0.07 ms longer at p50, which is few runs for so small a difference.
 
 **Frames without a screen**, 100,000 objects, median of 12 runs, milliseconds on the main thread at p50 and p99. GPUI prepares each frame, but nothing goes to the GPU. The harness for it is not kept.
 
