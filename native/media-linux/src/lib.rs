@@ -381,7 +381,10 @@ fn read_header(file: &mut File, size: u64, cancelled: &AtomicBool) -> Result<Hea
     Header::new(&read(file, size, || proceed(cancelled))?)
 }
 
-fn open(path: &Path) -> Result<(File, Fingerprint), MediaError> {
+/// Opens a regular file for reading, whatever its extension, and tells which
+/// revision of it that is. Links are not followed, and nothing waits for the
+/// writer of a pipe. Pass both to [`unchanged`] after the last read.
+pub fn open(path: &Path) -> Result<(File, Fingerprint), MediaError> {
     let file = OpenOptions::new()
         .read(true)
         // Opening a FIFO would otherwise wait for its writer.
@@ -411,7 +414,10 @@ fn stat(file: &File) -> Result<Fingerprint, MediaError> {
     })
 }
 
-fn unchanged(file: &File, fingerprint: Fingerprint) -> Result<(), MediaError> {
+/// Fails with [`MediaError::ChangedWhileReading`] if an open file is not as it was
+/// when [`open`] returned this fingerprint. Replacing or deleting it counts, too,
+/// as far as the file system's clock is fine enough to tell.
+pub fn unchanged(file: &File, fingerprint: Fingerprint) -> Result<(), MediaError> {
     match stat(file)? == fingerprint {
         true => Ok(()),
         false => Err(MediaError::ChangedWhileReading),

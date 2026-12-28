@@ -473,6 +473,29 @@ fn a_rewrite_changes_the_fingerprint_and_reading_does_not() {
 }
 
 #[test]
+fn an_open_file_tells_whether_it_is_still_the_same() {
+    let directory = Directory::new();
+    // The extension does not matter to it.
+    let path = directory.file("a.other", "first");
+    let (file, fingerprint) = media::open(&path).unwrap();
+    assert_eq!(media::fingerprint(&path), Ok(fingerprint));
+    assert_eq!(media::unchanged(&file, fingerprint), Ok(()));
+    // Another size, because the clock of the file system may not have moved on.
+    fs::write(&path, "longer than before").unwrap();
+    assert_eq!(
+        media::unchanged(&file, fingerprint),
+        Err(MediaError::ChangedWhileReading)
+    );
+
+    let link = directory.0.join("link");
+    symlink(&path, &link).unwrap();
+    for path in [link, directory.0.clone()] {
+        let error = media::open(&path).err();
+        assert_eq!(error, Some(MediaError::Unsupported), "{path:?}");
+    }
+}
+
+#[test]
 fn the_notes_of_the_camera_are_read_from_both_formats() {
     use visual_manager_media_linux::Origin;
     let directory = Directory::new();
