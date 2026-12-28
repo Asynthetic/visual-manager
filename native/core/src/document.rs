@@ -51,10 +51,10 @@ const MAX_VOLUMES: usize = 10_000;
 /// apart that differ by less than a thousandth.
 pub const MAX_LENGTH: f64 = 1e12;
 /// Highest value of the two counters. JSON readers often cannot represent
-/// integers beyond 2^53.
-const MAX_COUNT: u64 = 1 << 53;
+/// integers beyond 2^53, which leaves room for what is added before the next save.
+const MAX_COUNT: u64 = 1 << 52;
 /// Far more slots than files can ever be placed in, and few enough to compute.
-const MAX_SLOT: usize = 1 << 36;
+const MAX_SLOT: usize = 1 << 35;
 
 /// Text. Anything else in its place is kept until it has been compared with all
 /// variants of [`WirePath`], so it counts like an unknown field.
@@ -583,10 +583,6 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         return Err(invalid("it does not say which folder its paths start from"));
     }
     document.check()?;
-    // Everything that is added later still has to fit below the limits.
-    if document.next_key > MAX_COUNT / 2 || document.next_slot > MAX_SLOT / 2 {
-        return Err(invalid("a counter is too high"));
-    }
     Ok(Stored {
         document,
         relative,
@@ -717,6 +713,9 @@ impl Document {
         {
             return Err(DocumentError::TooLarge);
         }
+        if !weigh::are_bearable(self.unknown()) {
+            return Err(DocumentError::TooLarge);
+        }
         if self.next_key > MAX_COUNT || self.next_slot > MAX_SLOT {
             return Err(invalid("a counter is too high"));
         }
@@ -772,6 +771,26 @@ impl Document {
             return Err(invalid("the view has no valid position or zoom"));
         }
         Ok(())
+    }
+
+    /// The unknown fields that are written, each time that they are. Those of an
+    /// object that is gone are not.
+    fn unknown(&self) -> impl Iterator<Item = &Extra> {
+        let view = self.view.is_some().then_some(&self.view_extra);
+        let root = self.root.is_some().then_some(&self.root_extra);
+        let assets = self.assets.iter().map(|asset| asset.key);
+        let objects = self.objects.iter().map(|object| object.key);
+        let records = assets.chain(objects);
+        let links = self.links.iter().flat_map(|link| {
+            let members = link.members.iter().map(|member| &member.extra);
+            members.chain([&link.extra])
+        });
+        [&self.extra]
+            .into_iter()
+            .chain(view)
+            .chain(root)
+            .chain(records.filter_map(|key| self.record_extra.get(&key)))
+            .chain(links)
     }
 
     /// Writes the document as it is to be stored in `folder`.

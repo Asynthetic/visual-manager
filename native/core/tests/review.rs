@@ -291,7 +291,11 @@ fn a_linked_picture_of_the_old_app_is_not_missing() {
 
 #[test]
 fn accepted_counters_still_allow_a_save_after_one_more_file() {
-    for (key, slot) in [(1_u64 << 53, 0_usize), (10, 1 << 36), (1 << 52, 1 << 35)] {
+    for (key, slot) in [
+        (1_u64 << 53, 0_usize),
+        (10, 1 << 36),
+        ((1 << 52) - 2, (1 << 35) - 1),
+    ] {
         let folder = Folder::new();
         folder.file("media/a.txt", "a");
         let text = format!(
@@ -311,6 +315,8 @@ fn accepted_counters_still_allow_a_save_after_one_more_file() {
             "key {key} slot {slot}: {}",
             result.unwrap_err()
         );
+        let again = store::read(&folder.0.join("a.vmanager")).unwrap();
+        assert_eq!(store::open(&again).unwrap().objects.len(), 1);
     }
 }
 

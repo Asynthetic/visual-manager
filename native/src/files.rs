@@ -131,7 +131,7 @@ enum Order {
         Box<Document>,
         Option<Origin>,
         Option<Abandoned>,
-        Sender<io::Result<()>>,
+        Sender<Result<(), SaveError>>,
     ),
     Discard,
 }
@@ -148,7 +148,7 @@ impl Keeper {
                             recovery::forget(&copy);
                         }
                         // Nobody listens when the app is about to quit.
-                        let _ = answer.send(written.map_err(io::Error::other));
+                        let _ = answer.send(written);
                     }
                     Order::Discard => recovery.discard(),
                 }
@@ -353,8 +353,10 @@ impl WorkspaceView {
                     }
                     Err(error) => {
                         view.files.unprotected = Some(error.to_string());
-                        // The next frame starts another attempt.
-                        if view.files.backed_up == Some(state) {
+                        // The next frame starts another attempt, unless only other
+                        // contents could be written.
+                        let is_temporary = !matches!(error, SaveError::TooLarge);
+                        if is_temporary && view.files.backed_up == Some(state) {
                             view.files.backed_up = None;
                         }
                     }
@@ -879,6 +881,13 @@ impl WorkspaceView {
                 format!("“{name}” exists already"),
                 "Replacing it discards its contents.".into(),
             ),
+            SaveError::TooLarge => (
+                format!("“{name}” could not be saved"),
+                "The workspace holds more than Visual Manager could open again. Undo the \
+                 last step or remove some objects from the canvas, then save again. The \
+                 file is as it was, and your changes are still here."
+                    .into(),
+            ),
             _ => (
                 format!("“{name}” could not be saved"),
                 format!("{error}. Your changes are still here."),
@@ -887,6 +896,10 @@ impl WorkspaceView {
         let can_replace = matches!(error, SaveError::Changed | SaveError::Exists);
         let answers: &[&str] = match can_replace {
             true => &["Save As…", "Cancel", "Replace"],
+            // It would be too much for any other file as well.
+            false if matches!(error, SaveError::TooLarge) => {
+                return self.explain(&question, &detail, window, cx);
+            }
             false => &["Save As…", "Cancel"],
         };
         let answered = move |view: &mut Self,
@@ -1450,6 +1463,106 @@ mod tests {
         view.update(cx, |view, _| view.files.keeper = None);
         assert_eq!(copies(), 0);
         assert!(file.exists());
+    }
+
+    /// Copies of an object with a lot of data from a later version make more than can
+    /// be opened again. The file, the unsaved work and its last copy all stay.
+    #[gpui::test]
+    fn a_workspace_that_could_not_be_opened_again_replaces_nothing(cx: &mut TestAppContext) {
+        let (media, elsewhere) = (Fixture::new(1), Fixture::new(0));
+        let folder = elsewhere.0.join("Recovery");
+        let (file, other) = (
+            elsewhere.0.join("a.vmanager"),
+            elsewhere.0.join("b.vmanager"),
+        );
+        {
+            let (view, cx) = open(media.0.clone(), cx);
+            save_to(&file, cx);
+            let _ = view;
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        value["objects"][0]["later"] = vec![json!([]); 1_100_000].into();
+        fs::write(&file, value.to_string()).unwrap();
+        let bytes = fs::read(&file).unwrap();
+
+        let (view, cx) = open(file.clone(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.recover_from(folder.clone(), true, window, cx);
+        });
+        cx.run_until_parked();
+        // The keeper writes in a thread of its own, and its answer is waited for.
+        let back_up = |view: &View, cx: &mut VisualTestContext| {
+            cx.executor().allow_parking();
+            view.update(cx, |view, cx| view.back_up(cx));
+            cx.run_until_parked();
+        };
+        let copy = || {
+            let entries = fs::read_dir(&folder).unwrap().flatten().map(|e| e.path());
+            let mut copies = entries.filter(|path| path.extension() == Some(EXTENSION.as_ref()));
+            let copy = copies.next().expect("a copy");
+            assert_eq!(copies.next(), None);
+            fs::read(copy).unwrap()
+        };
+        move_object(&view, 0, (300., 200.), cx);
+        back_up(&view, cx);
+        assert!(view.read_with(cx, |view, _| view.unprotected().is_none()));
+        let kept = copy();
+
+        view.update(cx, |view, cx| {
+            view.canvas.select_all(view.workspace.scene());
+            assert!(view.workspace.duplicate(&mut view.canvas));
+            cx.notify();
+        });
+        back_up(&view, cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.unprotected().is_some());
+            let tried = view.files.backed_up == Some(view.workspace.state());
+            assert!(tried, "the same contents would be refused again and again");
+        });
+        assert!(copy() == kept, "the last one that could be written");
+
+        // Save, Save As and closing all end in the same explanation.
+        let refused = |view: &View, cx: &mut VisualTestContext| {
+            let (question, detail) = cx.pending_prompt().expect("an explanation");
+            assert!(question.contains("could not be saved"), "{question}");
+            assert!(detail.contains("Undo the last step"), "{detail}");
+            answer("OK", cx);
+            assert!(!cx.has_pending_prompt());
+            assert!(edited(view, cx));
+            assert!(fs::read(&file).unwrap() == bytes);
+            assert!(copy() == kept);
+        };
+        view.update_in(cx, |view, window, cx| view.save(None, window, cx));
+        cx.run_until_parked();
+        refused(&view, cx);
+        view.update_in(cx, |view, window, cx| view.save_as(None, window, cx));
+        let to = other.clone();
+        cx.simulate_new_path_selection(|_| Some(to));
+        cx.run_until_parked();
+        refused(&view, cx);
+        assert!(!other.exists());
+        view.update_in(cx, |view, window, cx| {
+            let never = |_: &mut WorkspaceView, _: &mut Window, _: &mut Context<_>| {
+                panic!("closed with unsaved work")
+            };
+            view.leave(Box::new(never), window, cx);
+        });
+        cx.run_until_parked();
+        answer("Save", cx);
+        refused(&view, cx);
+
+        // What it says helps.
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.workspace.undo(&mut view.canvas));
+            view.save(None, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!edited(&view, cx));
+        assert!(!cx.has_pending_prompt());
+        store::open(&store::read(&file).unwrap()).expect("it opens again");
+        view.update(cx, |view, _| view.files.keeper = None);
+        assert_eq!(Recovery::open(folder.clone()).unwrap().abandoned(), []);
     }
 
     #[gpui::test]

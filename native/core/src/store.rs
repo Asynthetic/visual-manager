@@ -226,6 +226,8 @@ pub enum SaveError {
     NotAWorkspace,
     /// The target was written by a later version of the app.
     TooNew(u64),
+    /// It could not be opened again.
+    TooLarge,
     Io(&'static str, io::Error),
 }
 
@@ -242,6 +244,9 @@ impl fmt::Display for SaveError {
                 "the existing file was saved by a newer version of Visual Manager \
                  (format {version})"
             ),
+            Self::TooLarge => {
+                f.write_str("the workspace holds more than Visual Manager could open again")
+            }
             Self::Io(step, error) => write!(f, "could not {step}: {error}"),
         }
     }
@@ -314,8 +319,13 @@ fn save_observed(
         };
         Ok((bytes, doubt))
     };
-    let (bytes, doubt) =
-        write(&mut temporary).map_err(|error| SaveError::Io("write the file", error))?;
+    let (bytes, doubt) = write(&mut temporary).map_err(|error: io::Error| {
+        let reason = error.get_ref().and_then(|reason| reason.downcast_ref());
+        match reason {
+            Some(DocumentError::TooLarge) => SaveError::TooLarge,
+            _ => SaveError::Io("write the file", error),
+        }
+    })?;
     publish(&mut temporary, path, replace, &mut reached)?;
 
     let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder));
