@@ -192,7 +192,8 @@ impl WorkspaceView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let close = |_: &mut Self, window: &mut Window, _: &mut Context<Self>| {
+        let close = |view: &mut Self, window: &mut Window, _: &mut Context<Self>| {
+            view.let_go();
             window.remove_window();
         };
         self.leave(Box::new(close), window, cx);
@@ -200,7 +201,10 @@ impl WorkspaceView {
 
     /// Quits once unsaved work is dealt with.
     pub fn ask_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let quit = |_: &mut Self, _: &mut Window, cx: &mut Context<Self>| cx.quit();
+        let quit = |view: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+            view.let_go();
+            cx.quit();
+        };
         self.leave(Box::new(quit), window, cx);
     }
 

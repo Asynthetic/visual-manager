@@ -307,6 +307,7 @@ impl WorkspaceView {
 
     /// Takes note that another workspace is in the window now.
     pub fn arrived(&mut self, file: Option<Origin>) {
+        self.let_go();
         self.files.workspace += 1;
         self.files.file = file;
         self.files.saved = Some(self.workspace.state());
@@ -406,6 +407,14 @@ impl WorkspaceView {
     pub fn unprotected(&self) -> Option<&str> {
         let reason = self.files.unprotected.as_deref();
         reason.filter(|_| self.is_edited())
+    }
+
+    /// The workspace leaves the screen now, and the user has agreed to that. While a
+    /// save is in progress, the copies are what remains if it fails.
+    pub fn let_go(&mut self) {
+        if !self.is_saving() {
+            self.discard_copies();
+        }
     }
 
     /// Unsaved work has been saved or is not wanted.
@@ -608,10 +617,19 @@ impl WorkspaceView {
             // It waits for the answer instead of the earlier one.
             self.files.next.retain(|next| !next.leaves());
             let question = format!("“{}” is still being saved", self.name);
+            let state = self.workspace.state();
+            let is_whole = self.files.saving.as_ref().is_some_and(|it| it.0 == state);
+            let later = match is_whole {
+                true => "",
+                false => " What you have changed since it began is lost if you do not wait.",
+            };
+            let detail = format!(
+                "The disk may be slow or not answer. The file keeps its previous \
+                 contents if it cannot be saved completely.{later}"
+            );
             return self.ask(
                 &question,
-                "The disk may be slow or not answer. The file keeps its previous \
-                 contents if it cannot be saved completely.",
+                &detail,
                 &["Keep Waiting", "Don’t Wait"],
                 window,
                 cx,
@@ -631,7 +649,6 @@ impl WorkspaceView {
             );
         }
         if !self.is_edited() || self.is_unwanted() {
-            self.discard_copies();
             return (departure.then)(self, window, cx);
         }
         let question = format!("Save the changes to “{}”?", self.name);
@@ -752,6 +769,7 @@ impl WorkspaceView {
                         view.depart_when_free(Departure { choice, then }, window, cx);
                     }
                     Err(error) => {
+                        view.files.unwanted = None; // Nothing takes its place.
                         let why = format!("{error}.");
                         view.explain("The file could not be opened", &why, window, cx);
                     }
@@ -770,8 +788,12 @@ impl WorkspaceView {
             && now.path == file.path
             && self.files.file != read.before
         {
-            let path = file.path.clone();
-            return self.open_path(path, window, cx);
+            // The answer about unsaved work holds for the second attempt as well.
+            let is_unwanted = self.is_unwanted();
+            self.open_path(file.path.clone(), window, cx);
+            let now = (self.files.choice, self.workspace.state());
+            self.files.unwanted = is_unwanted.then_some(now);
+            return;
         }
         self.show(read.opened, window, cx);
     }
@@ -969,6 +991,7 @@ impl WorkspaceView {
     ) {
         // Another file may still work. Everything else would fail again, or lose
         // the changes.
+        self.files.unwanted = None;
         let elsewhere = |next: &Next| matches!(next, Next::Save(Target::Other(..), _));
         self.files.next.retain(elsewhere);
         self.go_on(window, cx);
@@ -2113,12 +2136,17 @@ mod tests {
             path
         }
 
-        fn offer(&self, view: &View, cx: &mut VisualTestContext) {
+        /// Copies unsaved work to the folder from now on.
+        fn keep(&self, view: &View, cx: &mut VisualTestContext) {
             let copies = self.copies.clone();
             view.update_in(cx, |view, window, cx| {
                 view.recover_from(copies, false, window, cx)
             });
             cx.run_until_parked();
+        }
+
+        fn offer(&self, view: &View, cx: &mut VisualTestContext) {
+            self.keep(view, cx);
             assert!(question(cx).starts_with("Recover"));
         }
     }
@@ -2632,6 +2660,100 @@ mod tests {
             moved,
             "shows what the file held before the save"
         );
+    }
+
+    /// Command S on a slow disk, Command O for the same file, an edit, "Don't Save".
+    /// What was read is outdated, so it is read again, but nobody is asked again.
+    #[gpui::test]
+    fn not_saving_is_answered_once_and_keeps_the_copy_until_then(cx: &mut TestAppContext) {
+        for crashes in [false, true] {
+            let folder = Crashed::new(&[]);
+            let media = Fixture::new(3);
+            let (view, cx) = open(media.0.clone(), cx);
+            folder.keep(&view, cx);
+            let file = folder.folder.0.join("w.vmanager");
+            save_to(&file, cx);
+            let file = file.canonicalize().unwrap();
+            let state = view.read_with(cx, |view, _| view.workspace.state());
+            hang(&view, cx);
+            start_opening(&view, &file, cx);
+            cx.run_until_parked();
+            move_object(&view, 0, (300., 0.), cx);
+            cx.executor().advance_clock(BACKUP_DELAY);
+            cx.run_until_parked();
+            for _ in 0..200 {
+                if folder.paths().len() == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(folder.paths().len(), 1);
+            view.update_in(cx, |view, window, cx| {
+                view.files.saving = None;
+                let saved = Saved {
+                    revision: None,
+                    bytes: 1,
+                    doubt: None,
+                };
+                view.wrote(file.clone(), state, saved, None, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(question(cx).starts_with("Save the changes"));
+            cx.simulate_prompt_answer("Don’t Save");
+            if crashes {
+                assert!(edited(&view, cx));
+                view.update(cx, |view, _| view.files.keeper = None);
+                assert_eq!(folder.paths().len(), 1, "nothing has replaced the work");
+                continue;
+            }
+            cx.run_until_parked();
+            assert!(!cx.has_pending_prompt(), "asked twice");
+            assert!(!edited(&view, cx));
+            view.update(cx, |view, _| view.files.keeper = None);
+            assert_eq!(folder.paths().len(), 0);
+        }
+    }
+
+    /// The choice came to nothing, and then macOS logs out.
+    #[gpui::test]
+    fn work_that_stayed_after_all_is_copied_before_quitting(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        folder.keep(&view, cx);
+        let file = folder.folder.0.join("w.vmanager");
+        save_to(&file, cx);
+        move_object(&view, 0, (300., 0.), cx);
+        view.update_in(cx, |view, window, cx| view.new_workspace(window, cx));
+        hang(&view, cx);
+        answer("Don’t Save", cx);
+        view.update_in(cx, |view, window, cx| {
+            view.files.saving = None;
+            view.failed(file.clone(), io_failure(), None, window, cx);
+        });
+        cx.run_until_parked();
+        answer("Cancel", cx);
+        view.update(cx, |view, cx| view.quit(cx));
+        assert_eq!(folder.paths().len(), 1);
+    }
+
+    #[gpui::test]
+    fn not_waiting_says_what_is_lost(cx: &mut TestAppContext) {
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        for moves in [false, true] {
+            hang(&view, cx);
+            if moves {
+                move_object(&view, 0, (300., 0.), cx);
+            }
+            for _ in 0..2 {
+                view.update_in(cx, |view, window, cx| view.new_workspace(window, cx));
+            }
+            let (_, detail) = cx.pending_prompt().unwrap();
+            assert_eq!(detail.contains("is lost if you do not wait"), moves);
+            answer("Keep Waiting", cx);
+            view.update(cx, |view, _| view.files.next.clear());
+        }
     }
 
     /// The same as the first, with work that was recovered after a crash.
