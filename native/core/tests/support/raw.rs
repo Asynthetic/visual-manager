@@ -216,6 +216,39 @@ pub fn misleading(jpeg: &[u8], marker: u8) -> Vec<u8> {
     [&start, &jpeg[2..]].concat()
 }
 
+/// Directories that name parts of the same data as previews, by offset and length.
+pub fn sharing(data: &[u8], parts: &[(usize, usize)]) -> Vec<u8> {
+    let mut tiff = Tiff::new(false);
+    let start = tiff.data(data);
+    let directories = parts.iter().map(|&(offset, length)| {
+        let place = [start + offset as u32, length as u32];
+        tiff.directory(
+            &[
+                (259, SHORT, vec![7]),
+                (262, SHORT, vec![6]),
+                (273, LONG, vec![place[0]]),
+                (279, LONG, vec![place[1]]),
+            ],
+            0,
+        )
+    });
+    let directories = directories.collect();
+    let first = tiff.directory(&[(259, SHORT, vec![1]), (330, LONG, directories)], 0);
+    tiff.finish(first)
+}
+
+/// Puts a start and notes in front of a JPEG, again and again. Each start is that
+/// of a JPEG that ends with the same pixels.
+pub fn nested(jpeg: &[u8], times: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for left in (0..times).rev() {
+        let length = (2 + 6 * left as u16).to_be_bytes();
+        bytes.extend([0xff, 0xd8, 0xff, 0xe3, length[0], length[1]]);
+    }
+    bytes.extend(&jpeg[2..]);
+    bytes
+}
+
 /// With the terminating zero.
 pub fn text(value: &str) -> Vec<u32> {
     value.bytes().chain([0]).map(u32::from).collect()

@@ -129,3 +129,24 @@ fn a_preview_that_is_not_what_was_found_is_not_decoded() {
         assert_eq!(decode(other).err(), Some(MediaError::Corrupt), "{other:?}");
     }
 }
+
+#[test]
+fn damaged_pixels_that_many_directories_name_are_decoded_a_few_times_at_most() {
+    let mut damaged = raw_files::jpeg(300, 200);
+    // Without its end it is not complete.
+    damaged.truncate(damaged.len() - 2);
+    let length = damaged.len();
+    let same = raw_files::sharing(&damaged, &[(0, length); 31]);
+    // Every one of these starts somewhere else.
+    let nested = raw_files::nested(&damaged, 31);
+    let parts: Vec<_> = (0..31).map(|at| (6 * at, nested.len() - 6 * at)).collect();
+    let nested = raw_files::sharing(&nested, &parts);
+    for (bytes, expected) in [(same, 1), (nested, 3)] {
+        let fixture = Fixture::new("arw");
+        fs::write(&fixture.0, bytes).unwrap();
+        let mut reads = 0;
+        let result = fixture.decode(|stage| reads += usize::from(stage == Stage::Read));
+        assert_eq!(result.err(), Some(MediaError::Corrupt));
+        assert_eq!(reads, expected);
+    }
+}

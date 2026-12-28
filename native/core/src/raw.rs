@@ -22,6 +22,9 @@ const MAX_PREVIEW_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_DIRECTORIES: usize = 32;
 /// Up to this size a 4:3 preview may be one of fixed shape, too.
 const MAX_FIXED_SIDE: u32 = 640;
+/// Previews tried for one picture while they turn out to be damaged. Each can take
+/// seconds, and different ones may share their pixels.
+const MAX_ATTEMPTS: usize = 3;
 /// JPEG segments before the one with the size.
 const MAX_SEGMENTS: usize = 64;
 
@@ -101,13 +104,15 @@ impl Raw {
         *self.previews.last().expect("never empty")
     }
 
-    /// The previews with at least this many pixels on their longest side, from
-    /// the smallest on, or else the largest.
+    /// The previews to try, in this order: the smallest ones with at least this many
+    /// pixels on their longest side, and at last the largest.
     pub fn covering(&self, side: u32) -> impl Iterator<Item = Preview> {
         let enough = |preview: &Preview| preview.side() >= side;
         let first = self.previews.iter().position(enough);
         let last = self.previews.len() - 1;
-        self.previews[first.unwrap_or(last)..].iter().copied()
+        let enough = &self.previews[first.unwrap_or(last)..last];
+        let smallest = enough.iter().take(MAX_ATTEMPTS - 1);
+        smallest.chain([&self.previews[last]]).copied()
     }
 }
 
@@ -176,7 +181,8 @@ pub fn locate(file: &dyn ReadAt, size: u64) -> Result<Option<Raw>, MediaError> {
         // The RAW image is the largest of all.
         image = image.max((length(WIDTH)?, length(HEIGHT)?));
         match preview(&mut tiff, &directory, adobe_rgb) {
-            Ok(preview) => previews.extend(preview),
+            Ok(Some(preview)) => add(&mut previews, preview),
+            Ok(None) => {}
             Err(error @ MediaError::Corrupt) => damaged = Some(error),
             Err(error) => return Err(error),
         }
@@ -217,6 +223,16 @@ pub fn locate(file: &dyn ReadAt, size: u64) -> Result<Option<Raw>, MediaError> {
         read: tiff.total,
         image,
     }))
+}
+
+/// Adds a preview, unless another directory has named the same JPEG. If they do not
+/// agree about its length, the longer one has all of it, and more does no harm.
+fn add(previews: &mut Vec<Preview>, preview: Preview) {
+    match previews.iter_mut().find(|it| it.offset == preview.offset) {
+        Some(known) if known.length < preview.length => *known = preview,
+        Some(_) => {}
+        None => previews.push(preview),
+    }
 }
 
 /// Whether an image of this size, if it is known, has about the same shape. Its
@@ -428,7 +444,7 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     use super::{
-        fixtures::{LONG, SHORT, Tiff as Builder, arw, dng, jpeg, misleading},
+        fixtures::{LONG, SHORT, Tiff as Builder, arw, dng, jpeg, misleading, sharing},
         *,
     };
     use crate::tiff::MAX_TOTAL;
@@ -491,6 +507,34 @@ mod tests {
             [side(1), side(300), side(301), side(9000)],
             [300, 300, 600, 600]
         );
+    }
+
+    #[test]
+    fn a_preview_counts_once_however_many_directories_name_it() {
+        let preview = jpeg(600, 400);
+        let whole = preview.len();
+        let data = [&preview[..], &[0; 100]].concat();
+        // The JPEG says itself where it ends, so the longest part has all of it.
+        for lengths in [[whole; 3], [whole - 9, whole, 700], [whole + 100, whole, 700]] {
+            let parts = lengths.map(|length| (0, length));
+            let raw = find(&sharing(&data, &parts)).unwrap().unwrap();
+            assert_eq!(raw.previews.len(), 1);
+            let longest = lengths.into_iter().max().unwrap();
+            assert_eq!(raw.largest().length, longest as u64);
+        }
+    }
+
+    #[test]
+    fn only_a_few_previews_are_tried_and_the_largest_is_one_of_them() {
+        let previews = [300, 330, 360, 390, 420].map(|width| jpeg(width, width / 3 * 2));
+        let bytes = dng(1, &previews.each_ref().map(|preview| &preview[..]), 2);
+        let raw = find(&bytes).unwrap().unwrap();
+        let tried = |side| -> Vec<_> { raw.covering(side).map(|it| it.side()).collect() };
+        assert_eq!(tried(1), [300, 330, 420]);
+        assert_eq!(tried(331), [360, 390, 420]);
+        assert_eq!(tried(361), [390, 420]);
+        assert_eq!(tried(400), [420]);
+        assert_eq!(tried(9000), [420]);
     }
 
     #[test]
