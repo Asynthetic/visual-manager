@@ -97,3 +97,35 @@ fn cancelling_stops_at_the_next_stage() {
         assert_eq!(reached, STAGES[..=index]);
     }
 }
+
+#[test]
+fn a_preview_that_is_not_what_was_found_is_not_decoded() {
+    let bytes = raw_files::jpeg(300, 200);
+    let found = Preview {
+        offset: 0,
+        length: bytes.len() as u64,
+        width: 300,
+        height: 200,
+        adobe_rgb: false,
+        progressive: false,
+    };
+    let decode = |preview| picture(bytes.clone(), 64, Some(preview), || Ok(()));
+    assert!(decode(found).is_ok());
+    // The estimate of the memory for it would be wrong.
+    for other in [
+        Preview {
+            width: 301,
+            ..found
+        },
+        Preview {
+            height: 199,
+            ..found
+        },
+        Preview {
+            progressive: true,
+            ..found
+        },
+    ] {
+        assert_eq!(decode(other).err(), Some(MediaError::Corrupt), "{other:?}");
+    }
+}

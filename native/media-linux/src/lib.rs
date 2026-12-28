@@ -40,7 +40,7 @@ pub use visual_manager_core::{
 };
 use visual_manager_core::{
     details::{exif_in_jpeg, profile_name},
-    raw::{self, Drawing, Raw},
+    raw::{self, Drawing, Preview, Raw},
 };
 
 /// Largest file that is read. RAW files may be larger, because only a preview in
@@ -350,7 +350,7 @@ fn decode_open(
                 let bytes = read(file, preview.length, proceed)?;
                 reached(Stage::Read);
                 proceed()?;
-                result = picture(bytes, max_pixel, proceed).map(|decoded| {
+                result = picture(bytes, max_pixel, Some(preview), proceed).map(|decoded| {
                     let has_profile = decoded.header.has_profile();
                     (decoded, Some(raw.drawing(preview, has_profile)))
                 });
@@ -365,7 +365,7 @@ fn decode_open(
             let bytes = read(file, fingerprint.size, proceed)?;
             reached(Stage::Read);
             proceed()?;
-            (picture(bytes, max_pixel, proceed)?, None)
+            (picture(bytes, max_pixel, None, proceed)?, None)
         }
     };
     let Decoded {
@@ -412,9 +412,14 @@ struct Decoded {
 fn picture(
     bytes: Vec<u8>,
     max_pixel: u32,
+    preview: Option<Preview>,
     proceed: impl Fn() -> Result<(), MediaError>,
 ) -> Result<Decoded, MediaError> {
     let header = Header::new(&bytes)?;
+    // The memory was estimated for what was found.
+    if preview.is_some_and(|preview| !header.is_of(&preview)) {
+        return Err(MediaError::Corrupt);
+    }
     let size = fit(header.size(), max_pixel);
     let rgba = match &header {
         Header::Jpeg(jpeg) if jpeg::is_complete(&bytes) => jpeg::decode(&bytes, jpeg, size)?,
@@ -479,6 +484,12 @@ impl Header {
             Self::Jpeg(header) => (header.width, header.height),
             Self::Png(header) => (header.width, header.height),
         }
+    }
+
+    /// Whether the picture is as it was when somebody looked for previews.
+    fn is_of(&self, preview: &Preview) -> bool {
+        let progressive = matches!(self, Self::Jpeg(jpeg) if jpeg.progressive);
+        self.size() == (preview.width, preview.height) && progressive == preview.progressive
     }
 
     fn orientation(&self) -> Orientation {
