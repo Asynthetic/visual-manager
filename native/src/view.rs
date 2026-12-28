@@ -388,6 +388,16 @@ impl WorkspaceView {
             && !matches!(self.workspace.presence(asset), Some(Presence::Absent(_)))
     }
 
+    /// What to paint for an object of this size on screen, if there is anything. That
+    /// of a file that went away stays in memory, but showing it would hide the loss.
+    pub fn picture(&mut self, object: ObjectId, pixels: f64) -> Option<Image> {
+        let shown = self.shown(object)?;
+        if let Some(Presence::Absent(_)) = self.workspace.presence(shown.asset) {
+            return None;
+        }
+        self.previews.paint(shown, pixels).cloned()
+    }
+
     /// Asks for previews of what a frame shows, then for what lies around it.
     /// `scale` is the number of physical pixels per point.
     pub fn demand_previews(&mut self, plan: &Plan, scale: f64, cx: &mut Context<Self>) {
@@ -2067,6 +2077,37 @@ pub mod tests {
         });
         settle(&view, cx);
         assert_eq!(probes(cx), before + 1);
+    }
+
+    #[gpui::test]
+    fn the_picture_of_a_file_that_went_away_is_not_shown(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        fixture.image("b.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        let state = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                let objects = view.workspace.scene().objects();
+                let ids = [objects[0].id, objects[1].id];
+                ids.map(|id| (view.picture(id, 100.).is_some(), view.remark(id)))
+            })
+        };
+        assert_eq!(state(cx), [(true, None); 2]);
+
+        let path = fixture.0.join("a.png");
+        let other = Fixture::new(0);
+        let elsewhere = other.0.join("a.png");
+        fs::rename(&path, &elsewhere).unwrap();
+        cx.dispatch_action(CheckFiles);
+        settle(&view, cx);
+        assert_eq!(state(cx), [(false, Some("missing")), (true, None)]);
+
+        fs::rename(&elsewhere, &path).unwrap();
+        cx.dispatch_action(CheckFiles);
+        settle(&view, cx);
+        assert_eq!(state(cx), [(true, None); 2]);
     }
 
     #[gpui::test]

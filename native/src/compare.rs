@@ -27,7 +27,6 @@ use crate::{
         ActualSize, CompareNext, ComparePrevious, FitAll, FitSelection, LinkSides, StopFinding,
         SwitchSide, ZoomIn, ZoomOut,
     },
-    loader::Image,
     pictures,
     theme::Theme,
     view::{WorkspaceView, ZOOM_STEP},
@@ -429,10 +428,7 @@ fn paint(
         comparing.state.active(),
     );
     for (side, (&(object, place), area)) in places.iter().zip(areas).enumerate() {
-        let image: Option<Image> = view.shown(object).and_then(|shown| {
-            let pixels = place.width.max(place.height) * scale;
-            view.previews.paint(shown, pixels).cloned()
-        });
+        let image = view.picture(object, place.width.max(place.height) * scale);
         let flagged = view
             .asset(object)
             .is_some_and(|a| view.workspace.is_flagged(a));
