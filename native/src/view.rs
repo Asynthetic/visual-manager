@@ -977,7 +977,7 @@ impl WorkspaceView {
             .when(self.is_edited(), |bar| {
                 bar.child(
                     button("save", "Save".into())
-                        .on_click(cx.listener(|view, _, window, cx| view.save(None, window, cx))),
+                        .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
                 )
             })
             .children(self.find_bar(theme, cx))
@@ -1224,10 +1224,10 @@ impl Render for WorkspaceView {
             // The menu shows commands without a listener as unavailable.
             .when(self.can_save(), |div| {
                 div.on_action(cx.listener(|view, _: &Save, window, cx| {
-                    view.save(None, window, cx);
+                    view.save(window, cx);
                 }))
                 .on_action(cx.listener(|view, _: &SaveAs, window, cx| {
-                    view.save_as(None, window, cx);
+                    view.save_as(window, cx);
                 }))
                 .on_action(cx.listener(|view, _: &CheckFiles, _, cx| {
                     view.release();
@@ -2484,5 +2484,43 @@ pub mod tests {
             assert_eq!(on_screen, [flagged]);
             assert_eq!(view.previews.stats().held, 1);
         });
+    }
+
+    /// A file that cannot be opened, upright and turned. Each has to give up, and not
+    /// make the other try again.
+    #[gpui::test(iterations = 40)]
+    fn a_file_that_cannot_be_opened_is_left_alone(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        choose_objects(&view, &[0], cx);
+        view.update(cx, |view, cx| {
+            view.edit(cx, Workspace::duplicate);
+            view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+        });
+        settle(&view, cx);
+        let turns: Vec<_> = view.read_with(cx, |view, _| {
+            let objects = view.workspace.scene().objects().iter();
+            objects.map(|o| (o.payload.asset, o.payload.turn)).collect()
+        });
+        assert!(turns.len() == 2 && turns[0].0 == turns[1].0 && turns[0].1 != turns[1].1);
+        let path = fixture.0.join("a.png");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            cx.notify();
+        });
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..4_000 {
+                cx.executor().tick();
+            }
+            seen.push(view.read_with(cx, |view, _| {
+                (view.previews.stats().probes, view.previews.is_settled())
+            }));
+        }
+        assert!(seen[1].1 && seen[1].0 < 30, "{seen:?}");
     }
 }

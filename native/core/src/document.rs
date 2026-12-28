@@ -273,6 +273,14 @@ impl fmt::Display for DocumentError {
 
 impl std::error::Error for DocumentError {}
 
+const NO_FOLDER: &str = "it does not say which folder its paths start from";
+const NO_PATH: &str = "a path is empty or contains a zero byte";
+
+fn is_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    !bytes.is_empty() && !bytes.contains(&0)
+}
+
 fn invalid(reason: impl fmt::Display) -> DocumentError {
     DocumentError::Invalid(reason.to_string())
 }
@@ -322,7 +330,7 @@ impl<'a> WirePath<'a> {
                 .ok_or_else(|| invalid("a path is not valid hexadecimal"))?,
         };
         if bytes.is_empty() || bytes.contains(&0) {
-            return Err(invalid("a path is empty or contains a zero byte"));
+            return Err(invalid(NO_PATH));
         }
         Ok(std::ffi::OsString::from_vec(bytes).into())
     }
@@ -580,7 +588,7 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         .is_none_or(|root| !root.path.is_absolute())
         && (document.root.is_some() || paths.iter().any(|path| !path.is_absolute()))
     {
-        return Err(invalid("it does not say which folder its paths start from"));
+        return Err(invalid(NO_FOLDER));
     }
     document.check()?;
     Ok(Stored {
@@ -773,6 +781,19 @@ impl Document {
         Ok(())
     }
 
+    /// The same for paths, which [`parse`] checks before a document has them.
+    fn check_paths(&self) -> Result<(), DocumentError> {
+        let root = self.root.iter().map(|root| root.path.as_path());
+        let assets = || self.assets.iter().map(|asset| asset.locator.as_path());
+        if !root.chain(assets()).all(is_path) {
+            return Err(invalid(NO_PATH));
+        }
+        if self.root.is_none() && !assets().all(Path::is_absolute) {
+            return Err(invalid(NO_FOLDER));
+        }
+        Ok(())
+    }
+
     /// The unknown fields that are written, each time that they are. Those of an
     /// object that is gone are not.
     fn unknown(&self) -> impl Iterator<Item = &Extra> {
@@ -797,6 +818,7 @@ impl Document {
     pub fn write(&self, folder: &Path, output: &mut impl Write) -> io::Result<()> {
         let refuse = |error: DocumentError| io::Error::new(io::ErrorKind::InvalidData, error);
         self.check().map_err(refuse)?;
+        self.check_paths().map_err(refuse)?;
         let root = self.root.as_ref().map(|root| root.path.as_path());
         let relative = root.and_then(|root| relative(folder, root));
         let extra = |key| self.record_extra.get(&key).cloned().unwrap_or_default();

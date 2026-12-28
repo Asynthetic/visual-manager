@@ -10,7 +10,8 @@ use std::{
 use visual_manager_core::{
     canvas::Canvas,
     document::{self, Document, DocumentError, FORMAT},
-    geometry::Size,
+    geometry::{Point, Size},
+    identity::Locator,
     recovery::{self, Recovery},
     store::{self, LoadError, Replace, SaveError},
     workspace::{Sheet, Workspace},
@@ -261,4 +262,37 @@ fn a_refused_recovery_copy_keeps_the_previous_one() {
     let copies = later.abandoned();
     assert_eq!(copies.len(), 1);
     assert!(recovery::read(&copies[0]).unwrap().0 == good);
+}
+
+/// The camera computes the center of the view, which can end up a little further
+/// out than where it began, or further out than any object.
+#[test]
+fn a_view_at_the_edge_does_not_prevent_saving() {
+    let folder = Folder::new();
+    let path = folder.0.join("a.vmanager");
+    fs::write(&path, text(1, "", "")).unwrap();
+    for (x, zoom) in [(1e12, 0.7), (-1e12, 0.3), (1.5e12, 1.)] {
+        let (workspace, _) = show(open(&path).unwrap());
+        let center = Point { x, y: -x };
+        let document = workspace.snapshot((center, zoom));
+        store::save(&document, &path, Replace::Any).unwrap();
+        let view = open(&path).unwrap().view.unwrap();
+        assert_eq!(view.center.x, x.clamp(-1e12, 1e12));
+    }
+}
+
+#[test]
+fn a_path_that_cannot_be_read_again_is_not_written() {
+    let folder = Folder::new();
+    let path = folder.0.join("a.vmanager");
+    fs::write(&path, text(1, "", "")).unwrap();
+    let before = fs::read(&path).unwrap();
+    for bad in ["", "a\0b.jpg"] {
+        let mut document = open(&path).unwrap();
+        document.assets[0].locator = Locator::new(bad.into());
+        let error = store::save(&document, &path, Replace::Any).unwrap_err();
+        assert!(error.is_about_contents(), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(folder.names(), ["a.vmanager"]);
+    }
 }

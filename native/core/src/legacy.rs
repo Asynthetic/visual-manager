@@ -156,7 +156,8 @@ pub fn import(bytes: &[u8], folder: &Path) -> Result<Import, DocumentError> {
     };
     for (index, item) in canvas.items.into_iter().enumerate() {
         let mut bounds = Rect::new(item.x, item.y, item.width, item.height);
-        if !bounds.is_valid() || item.id.is_empty() || item.file_path.is_empty() {
+        let is_path = !item.file_path.is_empty() && !item.file_path.contains('\0');
+        if !bounds.is_valid() || item.id.is_empty() || !is_path {
             return Err(invalid(format!("item {} is not valid", index + 1)));
         }
         // The visible part stays where it is, and the rest appears around it.
@@ -386,11 +387,12 @@ mod tests {
             let error = import(text.as_bytes(), Path::new("/")).unwrap_err();
             assert!(matches!(error, DocumentError::NotAWorkspace), "{text}");
         }
-        let changes: [&dyn Fn(&mut Value); 6] = [
+        let changes: [&dyn Fn(&mut Value); 7] = [
             &|v| v["items"][1]["width"] = 0.into(),
             &|v| v["items"][1]["x"] = "1".into(),
             &|v| v["items"][1]["type"] = "audio".into(),
             &|v| v["items"][1]["filePath"] = "".into(),
+            &|v| v["items"][1]["filePath"] = "a\0.jpg".into(),
             &|v| v["items"][1]["id"] = "".into(),
             &|v| v["viewport"]["zoom"] = 0.into(),
         ];

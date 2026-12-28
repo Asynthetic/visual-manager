@@ -254,6 +254,19 @@ impl fmt::Display for SaveError {
 
 impl std::error::Error for SaveError {}
 
+impl SaveError {
+    /// The same contents will never be written, wherever they go.
+    pub fn is_about_contents(&self) -> bool {
+        match self {
+            Self::TooLarge => true,
+            Self::Io(_, error) => {
+                (error.get_ref()).is_some_and(|reason| reason.is::<DocumentError>())
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Saved {
     pub revision: Option<Revision>,

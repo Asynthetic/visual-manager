@@ -13,7 +13,7 @@ use std::{
 use crate::{
     canvas::{Canvas, Edit},
     discovery::{Batch, Generation, Progress, ScanEnd},
-    document::{self, Document, DocumentId, Extra, Key, Link, Member, Root, View},
+    document::{self, Document, DocumentId, Extra, Key, Link, MAX_LENGTH, Member, Root, View},
     geometry::{Point, Rect, Turn},
     history::{Change, History, State},
     identity::{AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision},
@@ -266,6 +266,12 @@ impl Workspace {
     pub fn snapshot(&self, (center, zoom): (Point, f64)) -> Document {
         let assets = self.catalog.iter().zip(&self.records);
         let keys = |asset| self.records[self.catalog.index(asset).expect("placed")].key;
+        // The camera can be a little beyond what a document may say.
+        let near = |value: f64| value.clamp(-MAX_LENGTH, MAX_LENGTH);
+        let center = Point {
+            x: near(center.x),
+            y: near(center.y),
+        };
         Document {
             id: self.id,
             next_key: self.next_key,
