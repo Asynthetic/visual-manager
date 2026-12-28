@@ -185,13 +185,13 @@ The 30 minutes had grown by about 45 MiB in one step and by 0.57 MiB per minute 
 
 ### Verification
 
-All of it on `23eb785`, on a Mac17,2 (Apple M5, 16 GiB) with macOS 27.3.1, unless it says otherwise. Later commits change only documentation.
+All of it on `23eb785`, on a Mac17,2 (Apple M5, 16 GiB) with macOS 27.3.1, unless it says otherwise. Later commits change only documentation and one expectation of a media test: macOS 15 gives a name to a profile that has none.
 
 | What | Result |
 | --- | --- |
 | Core, with Rust 1.100.1 and 1.96.1 | 276 passed each, 4 ignored: two need a full disk, which CI has on Linux, and two only print |
 | App | 135 passed. With the feature `workloads` 157, and 2 ignored that need real folders and are listed below. |
-| Media, video, Matroska, playback experiment | 64, 52, 14 and 4 passed, on `f78ecc1`. Nothing in them has changed since. |
+| Media, video, Matroska, playback experiment | 64, 52, 14 and 4 passed, on `f78ecc1`, and media again on `5f985ed` |
 | Clippy without warnings, and formatting | Clean, the app with and without `workloads` |
 | App bundle | 28 of 28 checks |
 | Web app on Node 26.13, on `f78ecc1` | Biome clean, 188 unit tests, 29 Playwright tests and 7 skipped, as before. Nothing outside `native/`, `docs/`, `README.md` and the native workflow differs from `main`. |
@@ -200,7 +200,7 @@ All of it on `23eb785`, on a Mac17,2 (Apple M5, 16 GiB) with macOS 27.3.1, unles
 | Playback without a screen, 60 s of real videos | 14 rounds, 2,315 frames, none dropped. This does not measure what a screen shows. |
 | Source files | 793 files with the same names, sizes and times before and after |
 
-Linux is covered only by CI and was not run by hand. **Not run:** anything with a window, because the operator was using the Mac. That means playback in front, the frame rates of the canvas, and the numbered smoke test.
+CI passed on `5f985ed`, with macOS 15 and Linux. Linux was not run by hand. **Not run:** anything with a window, because the operator was using the Mac. That means playback in front, the frame rates of the canvas, and the numbered smoke test.
 
 ### What is left
 
