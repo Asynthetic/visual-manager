@@ -206,6 +206,16 @@ pub fn jpeg(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
+/// Puts a marker without a length in front of everything else in a JPEG. Whoever
+/// takes the next marker for its length finds a size of 300 by 200 in the notes.
+pub fn misleading(jpeg: &[u8], marker: u8) -> Vec<u8> {
+    let mut start = vec![0xff, 0xd8, 0xff, marker, 0xff, 0xe3, 0xff, 0xff];
+    start.resize(4 + 2 + 0xffff, 0);
+    let at = 2 + 2 + 0xffe3;
+    start[at..at + 10].copy_from_slice(&[0xff, 0xc0, 0, 17, 8, 0, 200, 1, 44, 3]);
+    [&start, &jpeg[2..]].concat()
+}
+
 /// With the terminating zero.
 pub fn text(value: &str) -> Vec<u32> {
     value.bytes().chain([0]).map(u32::from).collect()

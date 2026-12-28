@@ -376,14 +376,16 @@ fn jpeg_size(
         let pair = |index| u32::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
         match bytes[..2] {
             [0xff, 0xff] => at += 1,
+            // These have no length, so what follows is the next marker.
+            [0xff, 0x01 | 0xd0..=0xd7] => at += 2,
             [0xff, kind @ 0xc0..=0xc2] => {
                 let (height, width, components) = (pair(5), pair(7), bytes[9]);
                 let known = bytes[4] == 8 && matches!(components, 1 | 3);
                 let found = (width, height, kind == 0xc2);
                 return Ok((known && width > 0 && height > 0).then_some(found));
             }
-            // Other encodings, or pixels before a size.
-            [0xff, 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xda] => break,
+            // Other encodings, pixels before a size, or no marker that belongs here.
+            [0xff, 0x00 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xda] => break,
             [0xff, _] if pair(2) >= 2 => at += 2 + u64::from(pair(2)),
             _ => break,
         }
@@ -426,7 +428,7 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     use super::{
-        fixtures::{LONG, SHORT, Tiff as Builder, arw, dng, jpeg},
+        fixtures::{LONG, SHORT, Tiff as Builder, arw, dng, jpeg, misleading},
         *,
     };
     use crate::tiff::MAX_TOTAL;
@@ -521,6 +523,20 @@ mod tests {
         let raw = find(&dng(1, &[&large, &small], 2)).unwrap().unwrap();
         let progressive: Vec<_> = raw.previews.iter().map(|it| it.progressive).collect();
         assert_eq!(progressive, [true, false]);
+    }
+
+    #[test]
+    fn a_preview_has_the_size_that_a_decoder_finds() {
+        for marker in [0x01, 0xd0, 0xd7] {
+            let preview = misleading(&jpeg(600, 400), marker);
+            assert_eq!(sizes(&dng(1, &[&preview], 2)), [(600, 400)], "{marker:x}");
+        }
+        // A zero stands for no marker, and nothing starts twice.
+        for marker in [0x00, 0xd8] {
+            let preview = misleading(&jpeg(600, 400), marker);
+            let error = find(&dng(1, &[&preview], 2)).err();
+            assert_eq!(error, Some(MediaError::Unsupported), "{marker:x}");
+        }
     }
 
     #[test]

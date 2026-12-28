@@ -341,6 +341,18 @@ fn a_progressive_raw_preview_counts_its_coefficients() {
 }
 
 #[test]
+fn a_raw_preview_is_decoded_at_the_size_that_its_probe_states() {
+    let directory = Directory::new();
+    let preview = raw::misleading(&jpeg(600, 400), 0x01);
+    let path = directory.file("a.arw", arw(1, &preview, &thumbnail()));
+    let probed = probe(&path).unwrap();
+    assert_eq!((probed.width, probed.height), (600, 400));
+    let pixels = decode(&path, 4096).unwrap();
+    assert_eq!((pixels.width, pixels.height), (600, 400));
+    assert_corners(&pixels, CORNERS);
+}
+
+#[test]
 fn a_file_only_named_like_a_raw_file_is_read_by_its_contents() {
     let directory = Directory::new();
     let path = directory.file("a.arw", jpeg(600, 400));
