@@ -14,6 +14,7 @@ use crate::{
     canvas::{Canvas, Edit},
     discovery::{Batch, Generation, Progress, ScanEnd},
     document::{self, Document, DocumentId, Extra, Key, Link, MAX_LENGTH, Member, Root, View},
+    evidence::Content,
     geometry::{Point, Rect, Turn},
     history::{Change, History, State},
     identity::{AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision},
@@ -133,6 +134,8 @@ pub struct Workspace {
     view_extra: Extra,
     root_extra: Extra,
     record_extra: HashMap<Key, Extra>,
+    /// What some of the files contain, as of the revision in their record.
+    contents: HashMap<AssetId, Content>,
 }
 
 impl Default for Workspace {
@@ -160,6 +163,7 @@ impl Default for Workspace {
             view_extra: Extra::new(),
             root_extra: Extra::new(),
             record_extra: HashMap::new(),
+            contents: HashMap::new(),
         }
     }
 }
@@ -215,6 +219,7 @@ impl Workspace {
     /// invalid. No file is looked at: every asset is [`Presence::Unchecked`].
     pub fn restore(&mut self, document: Document) {
         self.close();
+        let mut contents = document.contents;
         let mut ids = HashMap::with_capacity(document.assets.len());
         self.records.reserve(document.assets.len());
         for asset in document.assets {
@@ -228,6 +233,9 @@ impl Workspace {
                 continue;
             };
             ids.insert(asset.key, id);
+            if let Some(content) = contents.remove(&asset.key) {
+                self.contents.insert(id, content);
+            }
             self.records.push(Record {
                 key: asset.key,
                 revision: asset.revision,
@@ -265,7 +273,7 @@ impl Workspace {
     /// Everything that is saved, with the view given by the canvas.
     pub fn snapshot(&self, (center, zoom): (Point, f64)) -> Document {
         let assets = self.catalog.iter().zip(&self.records);
-        let keys = |asset| self.records[self.catalog.index(asset).expect("placed")].key;
+        let keys = |asset| self.records[self.catalog.index(asset).expect("known")].key;
         // The camera can be a little beyond what a document may say.
         let near = |value: f64| value.clamp(-MAX_LENGTH, MAX_LENGTH);
         let center = Point {
@@ -304,6 +312,9 @@ impl Workspace {
             view_extra: self.view_extra.clone(),
             root_extra: self.root_extra.clone(),
             record_extra: self.record_extra.clone(),
+            contents: (self.contents.iter())
+                .map(|(&asset, &content)| (keys(asset), content))
+                .collect(),
         }
     }
 

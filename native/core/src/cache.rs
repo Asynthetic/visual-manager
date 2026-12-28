@@ -960,8 +960,9 @@ impl Bytes<'_> {
 
 /// Detects damage, and names files, but does not resist anyone who wants two
 /// inputs to agree. A path that shares its name with another is told apart by
-/// the path inside the entry. Must not change without [`FORMAT`].
-fn checksum(seed: u64, bytes: &[u8]) -> u64 {
+/// the path inside the entry. Must not change without [`FORMAT`], and not at all for
+/// the seed 5: saved workspaces hold such sums, see [`crate::evidence::Content`].
+pub(crate) fn checksum(seed: u64, bytes: &[u8]) -> u64 {
     const FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
     let mix = |sum: u64, word: u64| {
         let sum = (sum ^ word).wrapping_mul(FACTOR);

@@ -8,7 +8,7 @@ pub mod density;
 pub mod details;
 pub mod discovery;
 pub mod document;
-mod evidence;
+pub mod evidence;
 pub mod geometry;
 pub mod history;
 pub mod identity;

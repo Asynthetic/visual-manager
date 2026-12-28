@@ -12,6 +12,7 @@ use visual_manager_core::{
     canvas::{Canvas, Press},
     discovery::{Discovery, Limits, Poll},
     document::{self, Document, DocumentError, Key},
+    evidence::Content,
     geometry::{Point, Rect, Size},
     identity::{AssetId, Locator},
     scene::{ObjectId, Selection},
@@ -758,6 +759,88 @@ fn unknown_fields_are_kept() {
     let written: serde_json::Value =
         serde_json::from_str(&text(&again, Path::new("/nowhere"))).unwrap();
     assert_eq!(written, value);
+}
+
+/// The small document with what the first file contains.
+fn sampled() -> serde_json::Value {
+    let mut value = sample();
+    let content = serde_json::json!({"size": 3, "modified_ns": 5, "sum": "00ff00ff00ff00ff"});
+    value["assets"][0]["content"] = content;
+    value
+}
+
+fn again(value: &serde_json::Value) -> (Document, serde_json::Value) {
+    let read = document::parse(value.to_string().as_bytes()).unwrap();
+    let mut workspace = Workspace::default();
+    workspace.restore(read.resolve(None));
+    let saved = workspace.snapshot((Point { x: 1.5, y: -2. }, 0.5));
+    let text = text(&saved, Path::new("/nowhere"));
+    (saved, serde_json::from_str(&text).unwrap())
+}
+
+#[test]
+fn contents_survive_a_round_trip_in_the_same_version() {
+    let (document, written) = again(&sampled());
+    assert_eq!(written, sampled());
+    let content = Content {
+        size: 3,
+        modified_ns: 5,
+        sum: 0x00ff_00ff_00ff_00ff,
+    };
+    assert_eq!(document.contents, [(Key(1), content)].into());
+}
+
+#[test]
+fn a_document_without_contents_is_written_as_before() {
+    let (_, written) = again(&sample());
+    assert_eq!(written, sample());
+    let text = text(&again(&sample()).0, Path::new("/nowhere"));
+    assert!(!text.contains("content"), "{text}");
+}
+
+/// An earlier version keeps the field without knowing it.
+#[test]
+fn contents_of_another_revision_are_dropped() {
+    for (field, value) in [
+        ("size", 4.into()),
+        ("modified_ns", 6.into()),
+        ("size", serde_json::Value::Null),
+    ] {
+        let mut changed = sampled();
+        changed["assets"][0][field] = value;
+        let (document, written) = again(&changed);
+        assert!(document.contents.is_empty(), "{field}");
+        assert!(written["assets"][0].get("content").is_none(), "{field}");
+    }
+}
+
+#[test]
+fn contents_of_an_asset_that_turns_out_to_be_another_one_go_with_it() {
+    let mut value = sampled();
+    value["assets"][1] = serde_json::json!({
+        "id": 2, "path": "/moved/a.jpg", "size": 3, "modified_ns": 5,
+        "content": {"size": 3, "modified_ns": 5, "sum": "0000000000000001"},
+    });
+    let stored = document::parse(value.to_string().as_bytes()).unwrap();
+    let document = stored.resolve(Some("/moved".into()));
+    let kept: Vec<_> = document.contents.keys().collect();
+    assert_eq!(kept, [&Key(1)]);
+}
+
+#[test]
+fn a_damaged_sum_is_refused_with_a_reason() {
+    for sum in [
+        "",
+        "12",
+        "+0ff00ff00ff00ff",
+        "00ff00ff00ff00fg",
+        "00ff00ff00ff00ff0",
+    ] {
+        let mut value = sampled();
+        value["assets"][0]["content"]["sum"] = sum.into();
+        let error = document::parse(value.to_string().as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("contents"), "{sum}: {error}");
+    }
 }
 
 #[test]
