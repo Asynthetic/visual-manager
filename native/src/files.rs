@@ -164,6 +164,7 @@ enum Order {
         Sender<Result<(), SaveError>>,
     ),
     Discard,
+    Leave,
 }
 
 impl Keeper {
@@ -181,6 +182,7 @@ impl Keeper {
                         let _ = answer.send(written);
                     }
                     Order::Discard => recovery.discard(),
+                    Order::Leave => recovery.leave(),
                 }
             }
         };
@@ -409,11 +411,12 @@ impl WorkspaceView {
         reason.filter(|_| self.is_edited())
     }
 
-    /// The workspace leaves the screen now, and the user has agreed to that. While a
-    /// save is in progress, the copies are what remains if it fails.
+    /// The workspace leaves the screen now, and the user has agreed to that. Nobody
+    /// learns how a save in progress ends, so the next start offers the copy.
     pub fn let_go(&mut self) {
-        if !self.is_saving() {
-            self.discard_copies();
+        match &self.files.keeper {
+            Some(keeper) if self.is_saving() => keeper.order(Order::Leave),
+            _ => self.discard_copies(),
         }
     }
 
@@ -619,9 +622,13 @@ impl WorkspaceView {
             let question = format!("“{}” is still being saved", self.name);
             let state = self.workspace.state();
             let is_whole = self.files.saving.as_ref().is_some_and(|it| it.0 == state);
-            let later = match is_whole {
-                true => "",
-                false => " What you have changed since it began is lost if you do not wait.",
+            let later = match (is_whole, &self.files.keeper) {
+                (true, _) => "",
+                (false, Some(_)) => {
+                    " If you do not wait, what you have changed since it began is only in a \
+                     copy, which is offered at the next start."
+                }
+                (false, None) => " If you do not wait, what you have changed since is lost.",
             };
             let detail = format!(
                 "The disk may be slow or not answer. The file keeps its previous \
@@ -643,6 +650,7 @@ impl WorkspaceView {
                     } else if answer != 1 {
                         view.files.next.push_back(Next::Leave(departure));
                     } else if departure.choice == view.files.choice {
+                        view.back_up(cx);
                         (departure.then)(view, window, cx);
                     }
                 },
@@ -2737,6 +2745,35 @@ mod tests {
         assert_eq!(folder.paths().len(), 1);
     }
 
+    /// Whatever happens next in the same session.
+    #[gpui::test]
+    fn not_waiting_leaves_a_copy_for_the_next_start(cx: &mut TestAppContext) {
+        for closes in [false, true] {
+            let folder = Crashed::new(&[]);
+            let media = Fixture::new(3);
+            let (view, cx) = open(media.0.clone(), cx);
+            folder.keep(&view, cx);
+            save_to(&folder.folder.0.join("w.vmanager"), cx);
+            hang(&view, cx);
+            // The last edit is made too late for any copy but the one of leaving.
+            move_object(&view, 0, (300., 0.), cx);
+            for _ in 0..2 {
+                match closes {
+                    true => cx.simulate_keystrokes("secondary-w"),
+                    false => view.update_in(cx, |view, window, cx| view.new_workspace(window, cx)),
+                }
+            }
+            answer("Don’t Wait", cx);
+            if !closes {
+                assert_eq!(tiles(&view, cx), 0);
+                view.update_in(cx, |view, window, cx| view.new_workspace(window, cx));
+                cx.run_until_parked();
+            }
+            view.update(cx, |view, _| view.files.keeper = None);
+            assert_eq!(folder.paths().len(), 1, "closes: {closes}");
+        }
+    }
+
     #[gpui::test]
     fn not_waiting_says_what_is_lost(cx: &mut TestAppContext) {
         let media = Fixture::new(3);
@@ -2750,7 +2787,7 @@ mod tests {
                 view.update_in(cx, |view, window, cx| view.new_workspace(window, cx));
             }
             let (_, detail) = cx.pending_prompt().unwrap();
-            assert_eq!(detail.contains("is lost if you do not wait"), moves);
+            assert_eq!(detail.contains("what you have changed since"), moves);
             answer("Keep Waiting", cx);
             view.update(cx, |view, _| view.files.next.clear());
         }
