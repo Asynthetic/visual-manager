@@ -1,16 +1,26 @@
 use super::*;
 use std::{fs, path::PathBuf, sync::atomic::AtomicUsize};
 
+#[path = "../../core/tests/support/raw.rs"]
+#[allow(dead_code)]
+mod raw_files;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    fn new(kind: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "vm-media-unit-{}-{}.jpg",
+            "vm-media-unit-{}-{}.{kind}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        if kind == "arw" {
+            let thumbnail = raw_files::jpeg(160, 120);
+            let preview = raw_files::jpeg(300, 200);
+            fs::write(&path, raw_files::arw(1, &preview, &thumbnail)).unwrap();
+            return Self(path);
+        }
         let pixels = vec![128; 64 * 32 * 3];
         let image = turbojpeg::Image {
             pixels: pixels.as_slice(),
@@ -35,6 +45,7 @@ impl Drop for Fixture {
     }
 }
 
+const KINDS: [&str; 2] = ["jpg", "arw"];
 const STAGES: [Stage; 3] = [Stage::Opened, Stage::Read, Stage::Decoded];
 
 #[test]
@@ -47,13 +58,15 @@ fn a_file_changed_at_any_stage_is_reported_as_changed() {
     let truncate = |path: &Path| fs::write(path, []).unwrap();
     let delete = |path: &Path| fs::remove_file(path).unwrap();
     let replace = |path: &Path| {
-        let other = Fixture::new();
+        let kind = path.extension().unwrap().to_str().unwrap();
+        let other = Fixture::new(kind);
         fs::rename(&other.0, path).unwrap();
     };
     let acts: [&dyn Fn(&Path); 4] = [&rewrite, &truncate, &delete, &replace];
-    for (index, act) in acts.into_iter().enumerate() {
+    let cases = acts.into_iter().enumerate();
+    for ((index, act), kind) in cases.flat_map(|act| KINDS.map(|kind| (act, kind))) {
         for stage in STAGES {
-            let fixture = Fixture::new();
+            let fixture = Fixture::new(kind);
             assert!(fixture.decode(|_| {}).is_ok());
             let result = fixture.decode(|reached| {
                 if reached == stage {
@@ -63,7 +76,7 @@ fn a_file_changed_at_any_stage_is_reported_as_changed() {
             assert_eq!(
                 result.err(),
                 Some(MediaError::ChangedWhileReading),
-                "{index} at {stage:?}"
+                "{index} at {stage:?} of {kind}"
             );
         }
     }
@@ -71,8 +84,9 @@ fn a_file_changed_at_any_stage_is_reported_as_changed() {
 
 #[test]
 fn cancelling_stops_at_the_next_stage() {
-    for (index, stage) in STAGES.into_iter().enumerate() {
-        let fixture = Fixture::new();
+    let cases = STAGES.into_iter().enumerate();
+    for ((index, stage), kind) in cases.flat_map(|stage| KINDS.map(|kind| (stage, kind))) {
+        let fixture = Fixture::new(kind);
         let cancelled = AtomicBool::new(false);
         let mut reached = Vec::new();
         let result = decode_observed(&fixture.0, 64, &cancelled, |at| {

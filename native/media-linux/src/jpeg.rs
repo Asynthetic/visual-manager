@@ -17,6 +17,8 @@ pub struct Header {
     pub orientation: Orientation,
     /// The ICC profile, unless parts of it are missing.
     pub profile: Option<Vec<u8>>,
+    /// Whether there is one, whole or not.
+    pub has_profile: bool,
 }
 
 /// Reads the segments up to the first scan. [`MediaError::Corrupt`] when
@@ -25,6 +27,7 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
     let mut frame = None;
     let mut orientation = Orientation::NoTransforms;
     let mut parts: Vec<(u8, u8, &[u8])> = Vec::new();
+    let mut has_profile = false;
     let mut at = 2;
     loop {
         let (marker, segment, next) = segment(bytes, at).ok_or(MediaError::Corrupt)?;
@@ -48,7 +51,9 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
                 }
             }
             0xe2 => {
-                if let Some([index, count, part @ ..]) = segment.strip_prefix(b"ICC_PROFILE\0") {
+                let profile = segment.strip_prefix(b"ICC_PROFILE\0");
+                has_profile |= profile.is_some();
+                if let Some([index, count, part @ ..]) = profile {
                     parts.push((*index, *count, part));
                 }
             }
@@ -72,6 +77,7 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
         progressive,
         orientation,
         profile: whole.then(|| parts.iter().flat_map(|(.., part)| *part).copied().collect()),
+        has_profile,
     })
 }
 

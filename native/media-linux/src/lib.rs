@@ -1,12 +1,14 @@
 //! Probes and decodes still images on Linux: JPEG with libjpeg-turbo and PNG
-//! with the `png` crate.
+//! with the `png` crate. RAW files are shown by the JPEG that the camera or a
+//! converter stored in them, and are never developed.
 //!
 //! Presents the same functions and types as `visual-manager-media`, which uses
 //! Apple's ImageIO, so the app uses either under one name. Every function blocks
 //! and may be called from any thread. Nothing is cached or scheduled here, so
 //! concurrency and memory use are the caller's to bound.
 //!
-//! The file is read from one descriptor into memory before a decoder sees it.
+//! The file, or the preview in it, is read from one descriptor into memory before a
+//! decoder sees it.
 //! Touching a memory map raises `SIGBUS` when another process truncates the file
 //! or its volume disappears.
 #![cfg(target_os = "linux")]
@@ -18,7 +20,7 @@ mod shrink;
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::{
@@ -30,14 +32,19 @@ use std::{
 };
 
 use image::{DynamicImage, RgbaImage, metadata::Orientation};
-use visual_manager_core::details::{exif_in_jpeg, profile_name};
 pub use visual_manager_core::{
     details::{Details, Origin, Shot, Video},
     identity::Fingerprint,
     media::{MAX_SOURCE_PIXELS, MediaError},
+    raw::is_raw,
+};
+use visual_manager_core::{
+    details::{exif_in_jpeg, profile_name},
+    raw::{self, Drawing, Raw},
 };
 
-/// Largest file that is read.
+/// Largest file that is read. RAW files may be larger, because only a preview in
+/// them is read.
 pub const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
 /// What [`probe`] reads before it falls back to the whole file.
 const HEADER_BYTES: u64 = 256 * 1024;
@@ -51,6 +58,8 @@ const READ_BYTES: u64 = 4 * 1024 * 1024;
 pub enum Format {
     Jpeg,
     Png,
+    /// A camera's RAW file, shown by the JPEG stored in it.
+    Raw,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,9 +71,20 @@ pub struct Probe {
     /// The encoding has an alpha channel, which may still be opaque throughout.
     pub has_alpha: bool,
     /// An interlaced PNG or a progressive JPEG, which has to be in memory as a
-    /// whole while it is decoded.
+    /// whole while it is decoded. For a RAW file, any of its previews.
     pub interlaced: bool,
+    /// The largest preview in a RAW file.
+    pub embedded: Option<Embedded>,
     pub fingerprint: Fingerprint,
+}
+
+/// A picture inside the file, which [`decode`] uses without reading the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Embedded {
+    /// Its longest side.
+    pub side: u32,
+    /// What has to be read for it.
+    pub bytes: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -86,6 +106,7 @@ pub fn supported(path: &Path) -> bool {
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(extension))
         })
+        || is_raw(path)
 }
 
 /// Reads the current revision of a regular file.
@@ -99,30 +120,68 @@ pub fn fingerprint(path: &Path) -> Result<Fingerprint, MediaError> {
 /// until [`decode`]. Large files that have to be read whole take turns, because
 /// nobody can tell how much memory a probe needs before it has run.
 ///
+/// Of a RAW file only the directories are read, up to 2 MiB in small pieces. It is
+/// corrupt if its preview is not all there.
+///
 /// `cancelled` is checked between reads and while waiting for a turn.
 pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
     if !supported(path) {
         return Err(MediaError::Unsupported);
     }
     let (mut file, fingerprint) = open(path)?;
-    let header = read_header(&mut file, fingerprint.size, cancelled);
-    if !matches!(header, Err(MediaError::Cancelled)) {
+    let result = probe_open(path, &mut file, fingerprint, cancelled);
+    if !matches!(result, Err(MediaError::Cancelled)) {
         unchanged(&file, fingerprint)?;
     }
-    header.map(|header| {
-        let (width, height) = oriented(header.size(), header.orientation());
-        Probe {
+    result
+}
+
+fn probe_open(
+    path: &Path,
+    file: &mut File,
+    fingerprint: Fingerprint,
+    cancelled: &AtomicBool,
+) -> Result<Probe, MediaError> {
+    proceed(cancelled)?;
+    if let Some(raw) = previews(path, file, fingerprint.size)? {
+        let largest = raw.largest();
+        let (width, height) = raw.shown();
+        return Ok(Probe {
             width,
             height,
-            format: header.format(),
-            has_alpha: matches!(&header, Header::Png(png) if png.has_alpha),
-            interlaced: match &header {
-                Header::Jpeg(jpeg) => jpeg.progressive,
-                Header::Png(png) => png.interlaced,
-            },
+            format: Format::Raw,
+            has_alpha: false,
+            interlaced: raw.previews.iter().any(|preview| preview.progressive),
+            embedded: Some(Embedded {
+                side: largest.side(),
+                bytes: raw.read as u64 + largest.length,
+            }),
             fingerprint,
-        }
+        });
+    }
+    let header = read_header(file, fingerprint.size, cancelled)?;
+    let (width, height) = oriented(header.size(), header.orientation());
+    Ok(Probe {
+        width,
+        height,
+        format: header.format(),
+        has_alpha: matches!(&header, Header::Png(png) if png.has_alpha),
+        interlaced: match &header {
+            Header::Jpeg(jpeg) => jpeg.progressive,
+            Header::Png(png) => png.interlaced,
+        },
+        embedded: None,
+        fingerprint,
     })
+}
+
+/// The previews of a RAW file. A file that is only named like one is read by its
+/// contents instead.
+fn previews(path: &Path, file: &File, size: u64) -> Result<Option<Raw>, MediaError> {
+    match is_raw(path) {
+        true => raw::locate(file, size),
+        false => Ok(None),
+    }
 }
 
 /// Reads what [`probe`] does and what the camera noted, from at most the first few
@@ -132,7 +191,7 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
         return Err(MediaError::Unsupported);
     }
     let (mut file, fingerprint) = open(path)?;
-    let result = read_details(&mut file, fingerprint, cancelled);
+    let result = read_details(path, &mut file, fingerprint, cancelled);
     if !matches!(result, Err(MediaError::Cancelled)) {
         unchanged(&file, fingerprint)?;
     }
@@ -140,11 +199,17 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
 }
 
 fn read_details(
+    path: &Path,
     file: &mut File,
     fingerprint: Fingerprint,
     cancelled: &AtomicBool,
 ) -> Result<Details, MediaError> {
+    proceed(cancelled)?;
     let size = fingerprint.size;
+    if let Some(raw) = previews(path, file, size)? {
+        let profile = preview_profile(file, &raw, cancelled)?;
+        return raw::describe(&raw, path, file, fingerprint, profile);
+    }
     let mut found = Err(MediaError::Corrupt);
     for limit in [HEADER_BYTES, SHARED_BYTES] {
         file.rewind().map_err(unavailable)?;
@@ -174,9 +239,37 @@ fn read_details(
     found
 }
 
+/// The name of the profile that the colors of the largest preview are converted
+/// from. It comes from the same place as in [`decode`], but only the start of the
+/// preview is read.
+fn preview_profile(
+    file: &mut File,
+    raw: &Raw,
+    cancelled: &AtomicBool,
+) -> Result<Option<String>, MediaError> {
+    let preview = raw.largest();
+    for limit in [HEADER_BYTES, SHARED_BYTES] {
+        file.seek(SeekFrom::Start(preview.offset))
+            .map_err(unavailable)?;
+        let start = read(file, preview.length.min(limit), || proceed(cancelled))?;
+        if let Ok(header) = jpeg::header(&start) {
+            let drawing = raw.drawing(preview, header.has_profile);
+            return Ok(Some(color::describe(&header, drawing.adobe_rgb)));
+        }
+        // More bytes may have the rest of the header.
+        if preview.length <= limit {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// Decodes the image, oriented for display and converted to sRGB, with its
 /// longest side at most `max_pixel`. It is never enlarged, and a `max_pixel` of
 /// zero counts as one.
+///
+/// Of a RAW file it decodes the smallest preview that is large enough, or else the
+/// largest: asking for more returns that as it is.
 ///
 /// `cancelled` is checked before opening, between reads, before every row of a
 /// PNG, and before and after decoding a JPEG. A system call or JPEG decode in
@@ -186,7 +279,8 @@ pub fn decode(path: &Path, max_pixel: u32, cancelled: &AtomicBool) -> Result<Pix
 }
 
 /// Estimates the most memory that [`decode`] uses at once. The `compare` example
-/// prints it next to measured peaks.
+/// prints it next to measured peaks. A RAW file counts by its largest preview,
+/// whatever the size of the file.
 pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let pixels = u64::from(probe.width) * u64::from(probe.height);
     let longest = probe.width.max(probe.height).max(1);
@@ -194,7 +288,7 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let square = |side: u32| u64::from(side) * u64::from(side);
     let result = pixels * square(side) / square(longest);
     let work = match probe.format {
-        Format::Jpeg => {
+        Format::Jpeg | Format::Raw => {
             let by = jpeg::reduction(longest, side);
             // A progressive file keeps two bytes per coefficient of all scans.
             let coefficients = if probe.interlaced { 6 * pixels } else { 0 };
@@ -204,7 +298,10 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
         Format::Png => 8 * result,
     };
     const OVERHEAD: u64 = 2 << 20;
-    probe.fingerprint.size + OVERHEAD + work
+    let encoded = probe
+        .embedded
+        .map_or(probe.fingerprint.size, |embedded| embedded.bytes);
+    encoded + OVERHEAD + work
 }
 
 /// Points where a test can act on the file or cancel.
@@ -226,7 +323,7 @@ fn decode_observed(
         return Err(MediaError::Unsupported);
     }
     let (mut file, fingerprint) = open(path)?;
-    let result = decode_open(&mut file, fingerprint, max_pixel, cancelled, reached);
+    let result = decode_open(path, &mut file, fingerprint, max_pixel, cancelled, reached);
     if !matches!(result, Err(MediaError::Cancelled)) {
         // This also explains a failure to decode a file that is being written.
         unchanged(&file, fingerprint)?;
@@ -235,6 +332,7 @@ fn decode_observed(
 }
 
 fn decode_open(
+    path: &Path,
     file: &mut File,
     fingerprint: Fingerprint,
     max_pixel: u32,
@@ -243,36 +341,87 @@ fn decode_open(
 ) -> Result<Pixels, MediaError> {
     let proceed = || proceed(cancelled);
     reached(Stage::Opened);
-    let bytes = read(file, fingerprint.size, proceed)?;
-    reached(Stage::Read);
-    proceed()?;
-    let header = Header::new(&bytes)?;
-    let source = header.size();
-    let result = fit(source, max_pixel);
-    let mut rgba = match &header {
-        Header::Jpeg(jpeg) if jpeg::is_complete(&bytes) => jpeg::decode(&bytes, jpeg, result)?,
-        Header::Png(_) if png::is_complete(&bytes) => png::decode(&bytes, result, proceed)?,
-        _ => return Err(MediaError::Corrupt),
+    let (decoded, drawing) = match previews(path, file, fingerprint.size)? {
+        Some(raw) => {
+            let mut result = Err(MediaError::Unsupported);
+            for preview in raw.covering(max_pixel) {
+                file.seek(SeekFrom::Start(preview.offset))
+                    .map_err(unavailable)?;
+                let bytes = read(file, preview.length, proceed)?;
+                reached(Stage::Read);
+                proceed()?;
+                result = picture(bytes, max_pixel, proceed).map(|decoded| {
+                    let has_profile = decoded.header.has_profile();
+                    (decoded, Some(raw.drawing(preview, has_profile)))
+                });
+                // The next larger one may be intact.
+                if !matches!(result, Err(MediaError::Corrupt)) {
+                    break;
+                }
+            }
+            result?
+        }
+        None => {
+            let bytes = read(file, fingerprint.size, proceed)?;
+            reached(Stage::Read);
+            proceed()?;
+            (picture(bytes, max_pixel, proceed)?, None)
+        }
     };
-    drop(bytes);
+    let Decoded {
+        mut rgba,
+        size: (width, height),
+        header,
+    } = decoded;
     reached(Stage::Decoded);
     proceed()?;
     if let Some(profile) = header.profile() {
-        color::to_srgb(&mut rgba, result.0 as usize, profile);
+        color::to_srgb(&mut rgba, width as usize, profile);
+    } else if drawing.is_some_and(|drawing| drawing.adobe_rgb) {
+        color::adobe_to_srgb(&mut rgba, width as usize);
     }
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    let image = RgbaImage::from_raw(result.0, result.1, rgba).ok_or(MediaError::Corrupt)?;
+    let image = RgbaImage::from_raw(width, height, rgba).ok_or(MediaError::Corrupt)?;
     // The image only moves pixels here, so it does not matter that they are BGRA.
     let mut image = DynamicImage::ImageRgba8(image);
-    image.apply_orientation(header.orientation());
+    // A preview may repeat the orientation, so its own does not count.
+    let orientation = match drawing {
+        Some(Drawing { orientation, .. }) => Orientation::from_exif(orientation),
+        None => Some(header.orientation()),
+    };
+    image.apply_orientation(orientation.unwrap_or(Orientation::NoTransforms));
     Ok(Pixels {
         width: image.width(),
         height: image.height(),
         bgra: image.into_bytes(),
         fingerprint,
     })
+}
+
+/// A picture as it is stored, before color conversion and orientation.
+struct Decoded {
+    /// Tight rows of this size.
+    rgba: Vec<u8>,
+    size: (u32, u32),
+    header: Header,
+}
+
+/// Decodes a whole file, or a preview taken out of one.
+fn picture(
+    bytes: Vec<u8>,
+    max_pixel: u32,
+    proceed: impl Fn() -> Result<(), MediaError>,
+) -> Result<Decoded, MediaError> {
+    let header = Header::new(&bytes)?;
+    let size = fit(header.size(), max_pixel);
+    let rgba = match &header {
+        Header::Jpeg(jpeg) if jpeg::is_complete(&bytes) => jpeg::decode(&bytes, jpeg, size)?,
+        Header::Png(_) if png::is_complete(&bytes) => png::decode(&bytes, size, proceed)?,
+        _ => return Err(MediaError::Corrupt),
+    };
+    Ok(Decoded { rgba, size, header })
 }
 
 /// The size with the longest side at most `max_pixel`.
@@ -343,6 +492,14 @@ impl Header {
         match self {
             Self::Jpeg(header) => header.profile.as_deref(),
             Self::Png(header) => header.profile.as_deref(),
+        }
+    }
+
+    /// Whether there is a profile, even one that cannot be used.
+    fn has_profile(&self) -> bool {
+        match self {
+            Self::Jpeg(header) => header.has_profile,
+            Self::Png(header) => header.profile.is_some(),
         }
     }
 }
