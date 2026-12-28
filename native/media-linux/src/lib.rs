@@ -34,12 +34,11 @@ use visual_manager_core::details::{exif_in_jpeg, profile_name};
 pub use visual_manager_core::{
     details::{Details, Origin, Shot, Video},
     identity::Fingerprint,
+    media::{MAX_SOURCE_PIXELS, MediaError},
 };
 
 /// Largest file that is read.
 pub const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
-/// Most pixels an image may declare, enough for a 102 megapixel camera.
-pub const MAX_SOURCE_PIXELS: u64 = 128 * 1024 * 1024;
 /// What [`probe`] reads before it falls back to the whole file.
 const HEADER_BYTES: u64 = 256 * 1024;
 /// Larger files are read whole by one [`probe`] at a time.
@@ -76,23 +75,6 @@ pub struct Pixels {
     /// not premultiplied, because GPUI's sprite pipeline multiplies by alpha.
     pub bgra: Vec<u8>,
     pub fingerprint: Fingerprint,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaError {
-    /// The file cannot be opened or read now. It may be later.
-    Unavailable(io::ErrorKind),
-    /// Not a regular file, or not in a supported [`Format`]. Links are not
-    /// followed.
-    Unsupported,
-    /// A supported format that is empty, truncated or cannot be decoded. Damage
-    /// that still decodes, such as altered pixel data, is not detected.
-    Corrupt,
-    /// Over [`MAX_ENCODED_BYTES`] or [`MAX_SOURCE_PIXELS`].
-    TooLarge,
-    /// The file changed during the call, so its result was discarded.
-    ChangedWhileReading,
-    Cancelled,
 }
 
 /// Whether the extension is one [`probe`] and [`decode`] accept. No I/O.

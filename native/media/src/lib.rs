@@ -24,8 +24,6 @@ mod details;
 mod heif;
 mod imageio;
 mod movie;
-mod raw;
-mod tiff;
 
 use std::{
     fs::{File, OpenOptions},
@@ -43,23 +41,25 @@ use std::{
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
-use visual_manager_core::details::icc_in_jpeg;
+use visual_manager_core::{
+    details::icc_in_jpeg,
+    media::same_shape,
+    raw::{self, Raw},
+    tiff,
+};
 
 pub use companion::{Evidence, Pairing, evidence};
 pub use details::details;
 use imageio::{Drawing, Header, Source};
-use raw::Raw;
 pub use visual_manager_core::{
     details::{Details, Origin, Shot, Video},
     identity::Fingerprint,
+    media::{MAX_SOURCE_PIXELS, MediaError},
+    raw::is_raw,
 };
 
 /// Largest file that is read, which holds a 16-bit RGB TIFF of 44 megapixels.
 pub const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
-/// Most pixels an image may declare, enough for a 102 megapixel camera. The
-/// working memory of some encodings, GIF for one, grows with this size rather
-/// than with the size requested.
-pub const MAX_SOURCE_PIXELS: u64 = 128 * 1024 * 1024;
 /// What is read first. It is enough for [`probe`] in most files, and holds the
 /// embedded thumbnail of every HEIC photo that was examined.
 const HEADER_BYTES: u64 = 256 * 1024;
@@ -117,34 +117,12 @@ pub struct Pixels {
     pub fingerprint: Fingerprint,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaError {
-    /// The file cannot be opened or read now. It may be later.
-    Unavailable(io::ErrorKind),
-    /// Not a regular file, not in a supported [`Format`], or a RAW file without
-    /// a usable embedded preview. Links are not followed.
-    Unsupported,
-    /// A supported format that is empty, truncated or cannot be decoded. Damage
-    /// that still decodes, such as altered pixel data, is not detected.
-    Corrupt,
-    /// Over [`MAX_ENCODED_BYTES`] or [`MAX_SOURCE_PIXELS`].
-    TooLarge,
-    /// The file changed during the call, so its result was discarded.
-    ChangedWhileReading,
-    Cancelled,
-}
-
 /// Whether the extension is one [`probe`] and [`decode`] accept. No I/O.
 pub fn supported(path: &Path) -> bool {
     const EXTENSIONS: [&str; 11] = [
         "jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "avif", "gif", "webp", "bmp",
     ];
     has_extension(path, &EXTENSIONS) || is_raw(path)
-}
-
-/// Whether the file is named like a RAW file. Its contents look like any TIFF.
-pub fn is_raw(path: &Path) -> bool {
-    has_extension(path, &["arw", "dng"])
 }
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -389,18 +367,6 @@ fn embedded_picture(
         width.max(height) == max_pixel.max(1)
             && shapes.iter().any(|&shape| same_shape(shape, image))
     }))
-}
-
-/// Whether two sizes have the same proportions to within a hundredth, or a pixel
-/// where that is more. Encoders round the sides of previews.
-fn same_shape(a: (u32, u32), b: (u32, u32)) -> bool {
-    let (a, b) = (
-        (f64::from(a.0), f64::from(a.1)),
-        (f64::from(b.0), f64::from(b.1)),
-    );
-    let scale = a.0.max(a.1) / b.0.max(b.1);
-    let allowed = (a.0.max(a.1) / 100.).max(1.);
-    (a.0 - b.0 * scale).abs() <= allowed && (a.1 - b.1 * scale).abs() <= allowed
 }
 
 /// The previews of a RAW file. A file that is only named like one is read by its

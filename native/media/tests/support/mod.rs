@@ -1,6 +1,7 @@
 //! Fixtures encoded with ImageIO at run time, so no binary media is committed.
 
 #[allow(dead_code)]
+#[path = "../../../core/tests/support/raw.rs"]
 pub mod raw;
 
 use std::{

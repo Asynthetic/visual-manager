@@ -4,11 +4,10 @@
 //! preview as well, but it needs the whole file in memory for that, and a
 //! preview of another shape than the image is not told apart.
 
+use std::path::Path;
+
 use crate::{
-    MAX_SOURCE_PIXELS, MediaError,
-    companion::Capture,
-    imageio::Drawing,
-    same_shape,
+    media::{MAX_SOURCE_PIXELS, MediaError, same_shape},
     tiff::{Directory, Entry, ReadAt, Tiff},
 };
 
@@ -104,6 +103,44 @@ impl Raw {
     }
 }
 
+/// How to draw a decoded picture.
+#[derive(Clone, Copy)]
+pub struct Drawing {
+    /// An EXIF orientation, 1 to 8, that still has to be applied.
+    pub orientation: u8,
+    /// What colors without a profile mean. They are sRGB otherwise.
+    pub adobe_rgb: bool,
+}
+
+impl Drawing {
+    pub const PLAIN: Self = Self {
+        orientation: 1,
+        adobe_rgb: false,
+    };
+}
+
+/// When and with what a picture was taken. It has no `Debug`, because it is private.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Capture {
+    /// As in EXIF, in the local time of the camera.
+    pub time: Option<String>,
+    pub fraction: Option<String>,
+    pub make: Option<String>,
+    pub model: Option<String>,
+    pub content_identifier: Option<String>,
+}
+
+/// Whether the file is named like a RAW file. Its contents look like any TIFF.
+pub fn is_raw(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["arw", "dng"]
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(extension))
+        })
+}
+
 /// Finds the previews, or returns nothing if the file is not a TIFF. It is
 /// unsupported without a usable preview, and corrupt if there would be one but
 /// the file ends before it.
@@ -192,7 +229,7 @@ pub fn capture(file: &dyn ReadAt, size: u64) -> Result<Capture, MediaError> {
         return Ok(capture);
     };
     let text = |tiff: &mut Tiff, directory: &Directory, tag| match directory.get(tag) {
-        Some(entry) => Ok(known(tiff.text(entry))?.flatten()),
+        Some(entry) => known(tiff.text(entry)).map(Option::flatten),
         None => Ok(None),
     };
     capture.make = text(&mut tiff, &main, MAKE)?;
@@ -321,7 +358,7 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     use super::{
-        fixtures::{LONG, SHORT, Tiff as Builder, arw, dng},
+        fixtures::{LONG, SHORT, Tiff as Builder, arw, dng, jpeg},
         *,
     };
     use crate::tiff::MAX_TOTAL;
@@ -349,18 +386,24 @@ mod tests {
         locate(&Memory { bytes, read }, bytes.len() as u64)
     }
 
-    fn jpeg(width: u32, height: u32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
-            .encode_image(&image::RgbImage::new(width, height))
-            .unwrap();
-        bytes
-    }
-
     fn sizes(bytes: &[u8]) -> Vec<(u32, u32)> {
         let raw = find(bytes).unwrap().unwrap();
         let size = |preview: &Preview| (preview.width, preview.height);
         raw.previews.iter().map(size).collect()
+    }
+
+    #[test]
+    fn a_raw_file_is_known_by_its_extension() {
+        for (name, expected) in [
+            ("a.arw", true),
+            ("a.b.DNG", true),
+            ("arw", false),
+            (".dng", false),
+            ("a.arw.jpg", false),
+            ("a.raf", false),
+        ] {
+            assert_eq!(is_raw(Path::new(name)), expected, "{name}");
+        }
     }
 
     #[test]

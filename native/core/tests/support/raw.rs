@@ -180,6 +180,32 @@ pub fn exif_entries() -> Vec<Entry> {
     ]
 }
 
+/// A gray baseline JPEG, written by hand because core has no encoder. Every block
+/// has the same two bits: no difference in brightness, and nothing else.
+pub fn jpeg(width: u32, height: u32) -> Vec<u8> {
+    let side = |length: u32| u16::try_from(length).unwrap().to_be_bytes();
+    let ([top, bottom], [left, right]) = (side(height), side(width));
+    let mut bytes = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+    bytes.extend([1; 64]);
+    bytes.extend([
+        0xff, 0xc0, 0, 11, 8, top, bottom, left, right, 1, 1, 0x11, 0,
+    ]);
+    // One table for the brightness and one for the rest. In both, a single zero
+    // bit stands for symbol 0.
+    for table in [0x00, 0x10] {
+        bytes.extend([0xff, 0xc4, 0, 20, table, 1]);
+        bytes.extend([0; 15 + 1]);
+    }
+    bytes.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0]);
+    let bits = 2 * width.div_ceil(8) as usize * height.div_ceil(8) as usize;
+    bytes.resize(bytes.len() + bits / 8, 0);
+    if !bits.is_multiple_of(8) {
+        bytes.push(0xff >> (bits % 8));
+    }
+    bytes.extend([0xff, 0xd9]);
+    bytes
+}
+
 /// With the terminating zero.
 pub fn text(value: &str) -> Vec<u32> {
     value.bytes().chain([0]).map(u32::from).collect()
