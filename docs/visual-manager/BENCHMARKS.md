@@ -797,4 +797,4 @@ The remediation made these slower, because what is known about a file is shared 
 | First frame, p50 | 21 ms |
 | Jump on the track, p50, p95, max | 17, 58, 92 ms |
 | Draw, p50, p99, max | 0.52, 0.82, 1.24 ms |
-| Memory, each video, from minute 3 | [+0.70 MiB per minute](CAMPAIGN-III-MACOS.md#playing-in-front-for-half-an-hour), with GPUI's logs on |
+| Memory, each video, minutes 3 to 10 | [+0.80 MiB per minute with GPUI's logs, 0.07 ± 0.10 without](CAMPAIGN-III-MACOS.md#playing-in-front-for-half-an-hour) |

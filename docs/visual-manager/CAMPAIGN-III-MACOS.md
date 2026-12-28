@@ -107,7 +107,7 @@ VISUAL_MANAGER_JOURNEY=/photos:/videos cargo +1.100.1 test --release --locked \
 Ten real videos in turn for 30 minutes: 325 plays, each with a start, a pause and five jumps on the track. **The run was not undisturbed.** The Mac was in use, the window was behind other apps for most of the time, and the operator said afterwards that they may have paused or played some videos by accident.
 
 - **Nothing failed or piled up.** Never more than one player was open, none was left closing, and no frame of the window took longer than the display waits.
-- **Memory** stayed between 214 and 353 MiB. For each video it grew by 0.57 MiB per minute until minute 24 and then not at all. That is probably the measurement itself: GPUI keeps [logs](#playing-in-front-for-half-an-hour) while tracing is on, which it only is for measuring. Two snapshots of the heap three minutes apart agree: one plain buffer more, and no kind of object that grew. One step of 45 MiB near minute 24 came with larger previews, 92 instead of 71 MiB, at about the time of the round with the wrong video below. Input in the window may have caused it, which is not confirmed.
+- **Memory** stayed between 214 and 353 MiB. For each video it grew by 0.57 MiB per minute until minute 24 and then not at all. That is the measurement itself: GPUI keeps [logs](#playing-in-front-for-half-an-hour) while tracing is on, which it only is for measuring. Two snapshots of the heap three minutes apart agree: one plain buffer more, and no kind of object that grew. One step of 45 MiB near minute 24 came with larger previews, 92 instead of 71 MiB, at about the time of the round with the wrong video below. Input in the window may have caused it, which is not confirmed.
 - **Smoothness was only measured for a short time.** The Mac was in use, and the window went behind another app after 40 seconds. GPUI draws 30 times per second then, so 60 fps videos lost every second frame, 8,722 in all. **In front, 1 of 2,101 frames was dropped**, over eleven plays in two runs, six of them at 60 fps.
 - **Four plays did not finish.** Their player was gone, and the measurement waited for it in vain. A pause alone does not do that. The app closes a player, as designed, when something else is selected or when the window has been covered completely for ten seconds. The data does not say which of these it was. Two rounds that took 83 and 151 seconds suggest that the window was covered then.
 - **In one round, another video than the chosen one played.** A click in the window would explain it.
@@ -173,7 +173,7 @@ The 30 minutes had grown by about 45 MiB in one step and by 0.57 MiB per minute 
 - **The step was previews.** They grew by 21 MiB at that moment, and [the app keeps each twice](ARCHITECTURE.md#limits). The footprint without twice the previews has the same median, 143 MiB, in the 50 plays before and after it. Why larger previews were wanted is not known. Someone resizing or zooming would explain it.
 - **The slow growth is GPUI's log at least in part.** Two sessions of four minutes without a screen, one with tracing and one without: with it, the heap grew by 1.0 MiB between second 55 and second 220. Without it, it did not grow at all, over 50 opened and closed players. A session of two minutes with one video stayed at 59 MiB from the first round to the last.
 - **Nothing of the decoder stayed.** 9 to 12 threads at any time. Surfaces for video come and go between 8 and 24 MiB with the moment.
-- **Not covered:** what Metal and the window server keep. A session without a screen has none, so for these the log is the likely and not the proven cause. The [run in front](#playing-in-front-for-half-an-hour) had the log on and did not settle it.
+- **Not covered:** what Metal and the window server keep. A session without a screen has none, so for these the log is the likely and not the proven cause. Two [runs in front](#playing-in-front-for-half-an-hour) have confirmed it since.
 
 ### Playing in front for half an hour
 
@@ -186,9 +186,14 @@ On `2ca0151`, on 2026-12-28, after the operator had freed the Mac: ten real vide
 - The source files had the same names, sizes and times before and after.
 - **Not measured:** when the display showed each frame. The session counts what the app handed over.
 
-**Memory grew by 0.70 MiB per minute, and had not stopped at the end.** From minute 3 to 30 the footprint rose from 278 to 295 MiB on average, by the same amount for each of the ten videos, while the previews stayed at 71 MiB.
+**Memory grew by 0.70 MiB per minute, and had not stopped at the end. GPUI's logs are the cause.** The app turns them on only to measure: one of up to 16 MiB for frames, and one of up to 16 MiB for the tasks of each thread. A second session in front, ten minutes on `cab55a9` with `VISUAL_MANAGER_TRACE=off`, played the same videos without them. Growth of each video's footprint from minute 3 to 10, with the 95% interval of the fit:
 
-GPUI's logs are large enough to be the reason. Tracing was on, and then there is one of up to 16 MiB for frames, and one of up to 16 MiB for the tasks of each thread. By the size of their entries, the frames drawn here fill them by about 0.7 MiB per minute. The app turns tracing on only to measure. **This is arithmetic, not proof.** Only a session in front with `VISUAL_MANAGER_TRACE=off` can show that nothing else grows.
+| | MiB per minute | Previews |
+| --- | ---: | ---: |
+| With the logs | 0.80 ± 0.08 | 71 MiB, unchanged |
+| Without | 0.07 ± 0.10 | 71 MiB, unchanged |
+
+Without them, nine of the ten videos ended within 1 MiB of where they began. The tenth ended 3 MiB higher, after going up and down by up to 6. So no growth can be told from none here. Less than about 0.2 MiB per minute would not show in ten minutes. That session was also a completed one: 132 rounds, all in front, 20,794 frames, none dropped.
 
 ### Performance
 
@@ -214,21 +219,14 @@ All of it on `23eb785`, on a Mac17,2 (Apple M5, 16 GiB) with macOS 27.3.1, unles
 | Color profiles of real RAW files | 427 read, none failed, 1.5 ms each, on `c24bc03`. All say sRGB. |
 | Playback without a screen, 60 s of real videos | 14 rounds, 2,315 frames, none dropped. This does not measure what a screen shows. |
 | Playback in front, 30 minutes of real videos, on `2ca0151` | [395 rounds](#playing-in-front-for-half-an-hour), 62,233 frames, none dropped |
+| The same without GPUI's logs, 10 minutes, on `cab55a9` | 132 rounds, 20,794 frames, none dropped, memory level |
 | Source files | 793 files with the same names, sizes and times before and after |
 
-CI passed on `5f985ed`, with macOS 15 and Linux. Linux was not run by hand. **Not run:** the frame rates of the canvas in a window, and the numbered smoke test.
+CI passed on `cab55a9`, with macOS 15 and Linux. Linux was not run by hand. **Not run:** the frame rates of the canvas in a window, and the numbered smoke test.
 
 ### What is left
 
-**Whether memory stays level in front without GPUI's logs.** Ten minutes are enough: at the rate above, 7 MiB would show. Nobody may use the Mac meanwhile.
-
-```sh
-VISUAL_MANAGER_TRACE=off native/scripts/watch-macos.sh /folder/with/videos 600
-```
-
-The report has the commit, Mac, system, power and displays, but no names. The script says whether the conditions held.
-
-The frame rates of the canvas also need a window in front. The numbers of `f7e76a7` stand until then.
+**The frame rates of the canvas** need a window in front. The numbers of `f7e76a7` stand until then.
 
 ## Findings for later work
 
@@ -251,7 +249,6 @@ So regions are fast enough to load while someone looks, and cheap enough for the
 
 | Open | Needs |
 | --- | --- |
-| Memory while playing in front, without GPUI's logs | [Ten minutes in which nobody uses the Mac](#what-is-left) |
 | Finder, Dock, permission prompts, logout, feel, color | The operator: [packaging](NATIVE-PACKAGING.md#verified) and [use](NATIVE-SMOKE.md#choosing-photos-and-playing-videos) |
 | Distribution to others | A Developer ID, which the account holder creates |
 | Sharpness of RAW files | Decoding RAW data, or larger previews. No issue covers it. |
