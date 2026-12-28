@@ -237,6 +237,7 @@ impl WorkspaceView {
                     Absence::Disconnected => "The disk of this file is not connected.",
                     Absence::Denied => "There is no permission to read this file.",
                     Absence::Unknown => "The file cannot be read at the moment.",
+                    Absence::Replaced => "Another file is in its place.",
                 });
                 None
             }

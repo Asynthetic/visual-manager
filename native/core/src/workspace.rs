@@ -6,7 +6,7 @@
 //! learned come back by themselves the next time.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -14,7 +14,7 @@ use crate::{
     canvas::{Canvas, Edit},
     discovery::{Batch, Generation, Progress, ScanEnd},
     document::{self, Document, DocumentId, Extra, Key, Link, MAX_LENGTH, Member, Root, View},
-    evidence::Content,
+    evidence::{self, Content, SAMPLE},
     geometry::{Point, Rect, Turn},
     history::{Change, History, State},
     identity::{AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision},
@@ -104,6 +104,18 @@ pub struct Applied {
     pub changed: Vec<AssetId>,
 }
 
+/// What the last survey held back, because another disk seems to be connected in the
+/// place of the one that was saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Doubts {
+    /// Known files that have another file in their place.
+    pub files: usize,
+    /// New files on such a disk.
+    pub new: usize,
+    /// A folder that shows which disk is meant.
+    pub place: PathBuf,
+}
+
 /// The scene, the assets placed in it and the discovery that feeds them.
 pub struct Workspace {
     scene: Scene<Placed>,
@@ -122,8 +134,9 @@ pub struct Workspace {
     ingestion: Ingestion,
     /// See [`Self::exchanged`].
     exchanged: usize,
-    /// The same, except that the number of the file has not changed.
-    rewritten: usize,
+    /// See [`Self::doubts`].
+    doubtful: Vec<(AssetId, Observation)>,
+    strangers: Vec<Observation>,
     id: DocumentId,
     next_key: u64,
     next_slot: usize,
@@ -152,7 +165,8 @@ impl Default for Workspace {
             generation: None,
             ingestion: Ingestion::None,
             exchanged: 0,
-            rewritten: 0,
+            doubtful: Vec::new(),
+            strangers: Vec::new(),
             id: DocumentId::random(),
             next_key: 1,
             next_slot: 0,
@@ -186,7 +200,8 @@ impl Workspace {
         self.generation = Some(generation);
         self.ingestion = Ingestion::Running(Progress::default());
         self.exchanged = 0;
-        self.rewritten = 0;
+        self.doubtful.clear();
+        self.strangers.clear();
     }
 
     /// Empties the workspace. IDs stay invalid, and every batch is ignored.
@@ -326,8 +341,120 @@ impl Workspace {
                 id,
                 locator: asset.locator.clone(),
                 revision: record.revision,
+                content: self.contents.get(&id).copied(),
             })
             .collect()
+    }
+
+    /// Files whose contents would help to recognize their disk later, for
+    /// [`evidence::read_all`]: a few of each disk, spread over all of its files. None
+    /// while a survey runs, and none of a disk that is in doubt.
+    pub fn unsampled(&self) -> Vec<Known> {
+        match &self.ingestion {
+            Ingestion::Ended(_, end) if *end != ScanEnd::Interrupted => {}
+            _ => return Vec::new(),
+        }
+        let in_doubt = self.in_doubt();
+        // How many are known already, and which ones are not.
+        let mut disks: BTreeMap<_, (usize, Vec<usize>)> = BTreeMap::new();
+        let assets = self.catalog.iter().zip(&self.records);
+        for (index, ((id, asset), record)) in assets.enumerate() {
+            let volume = asset.file_key.map(|key| key.volume);
+            if record.presence != Presence::Found || in_doubt.contains(&volume) {
+                continue;
+            }
+            let (sampled, others) = disks.entry(volume).or_default();
+            if self.contents.contains_key(&id) {
+                *sampled += 1;
+            } else if record.revision.is_some_and(|revision| revision.size > 0) {
+                others.push(index);
+            }
+        }
+        let assets: Vec<_> = self.catalog.iter().collect();
+        let known = |index: usize| {
+            let (id, asset) = assets[index];
+            Known {
+                id,
+                locator: asset.locator.clone(),
+                revision: self.records[index].revision,
+                content: None,
+            }
+        };
+        let some = disks.into_values().flat_map(|(sampled, others)| {
+            let wanted = SAMPLE.saturating_sub(sampled);
+            let some = evidence::spread(others.len(), wanted);
+            some.map(move |index| others[index]).collect::<Vec<_>>()
+        });
+        some.map(known).collect()
+    }
+
+    /// Takes note of what some files contain. This is no edit: it comes back by itself.
+    /// Leaves out files that have changed since, and disks that are in doubt.
+    pub fn learn_contents(&mut self, contents: Vec<(AssetId, Content)>) {
+        let in_doubt = self.in_doubt();
+        for (asset, content) in contents {
+            let volume = self.catalog.get(asset).map(|asset| asset.file_key);
+            let volume = volume.flatten().map(|key| key.volume);
+            let is_current = |record: &Record| {
+                record.presence == Presence::Found
+                    && record.revision.is_some_and(|it| content.is_of(&it))
+            };
+            if self.record(asset).is_some_and(is_current) && !in_doubt.contains(&volume) {
+                self.contents.insert(asset, content);
+            }
+        }
+    }
+
+    /// The disks that hold anything of [`Self::doubts`].
+    fn in_doubt(&self) -> HashSet<Option<u64>> {
+        let doubtful = self.doubtful().map(|(_, observation)| observation);
+        let all = doubtful.chain(&self.strangers);
+        all.map(|observation| observation.file_key.map(|key| key.volume))
+            .collect()
+    }
+
+    /// Files that were held back and that the user has not pointed elsewhere since.
+    fn doubtful(&self) -> impl Iterator<Item = &(AssetId, Observation)> {
+        let held = Some(Presence::Absent(Absence::Replaced));
+        let is_held = move |it: &&(AssetId, Observation)| self.presence(it.0) == held;
+        self.doubtful.iter().filter(is_held)
+    }
+
+    /// What has to wait until the user says that it is right, if there is any. Until
+    /// then, what was saved about the files stays as it is, whatever is saved
+    /// meanwhile.
+    pub fn doubts(&self) -> Option<Doubts> {
+        let first = self.doubtful().next().map(|(_, found)| &found.locator);
+        let folder = first.and_then(|locator| locator.as_path().parent());
+        let root = self.root.as_ref().map(|root| root.path.as_path());
+        let doubts = Doubts {
+            files: self.doubtful().count(),
+            new: self.strangers.len(),
+            place: folder.or(root).map(Into::into).unwrap_or_default(),
+        };
+        (doubts.files + doubts.new > 0).then_some(doubts)
+    }
+
+    /// Takes the files of [`Self::doubts`] for the right ones from now on, because the
+    /// user says so. Takes exactly what the survey has seen, in case the disk is
+    /// changed again meanwhile.
+    pub fn accept(&mut self) -> Applied {
+        let mut applied = Applied::default();
+        if self.doubts().is_none() {
+            return applied;
+        }
+        let doubtful: Vec<_> = self.doubtful().cloned().collect();
+        self.doubtful.clear();
+        for (asset, found) in doubtful {
+            self.contents.remove(&asset);
+            self.note(Finding::Present(asset, found), &mut Applied::default());
+            applied.changed.push(asset);
+        }
+        let strangers = std::mem::take(&mut self.strangers);
+        self.admit(strangers, &mut applied);
+        self.exchanged = 0;
+        self.history.record_permanent();
+        applied
     }
 
     /// Appends one object per newly observed locator, and takes note of what a
@@ -344,8 +471,25 @@ impl Workspace {
         for finding in batch.findings {
             self.note(finding, &mut applied);
         }
-        let mut slots = self.free_slots(batch.observations.len()).into_iter();
-        for observation in batch.observations {
+        self.admit(batch.observations, &mut applied);
+        if !batch.volumes.is_empty() {
+            self.volumes = batch.volumes;
+        }
+        self.ingestion = match (batch.end, &self.ingestion) {
+            (None, _) => Ingestion::Running(batch.progress),
+            // The reader vanished, so the totals received so far are the best known.
+            (Some(ScanEnd::Interrupted), Ingestion::Running(progress)) => {
+                Ingestion::Ended(progress.clone(), ScanEnd::Interrupted)
+            }
+            (Some(end), _) => Ingestion::Ended(batch.progress, end),
+        };
+        Some(applied)
+    }
+
+    /// Places files that have arrived. One that is known already stays where it is.
+    fn admit(&mut self, observations: Vec<Observation>, applied: &mut Applied) {
+        let mut slots = self.free_slots(observations.len()).into_iter();
+        for observation in observations {
             let revision = observation.revision;
             match self.catalog.observe(observation) {
                 Reconciled::New { id, .. } => {
@@ -372,9 +516,7 @@ impl Workspace {
                     applied.added.push(id);
                 }
                 reconciled @ (Reconciled::Repeated(id) | Reconciled::Replaced(id)) => {
-                    let record = self.record_mut(id);
-                    record.presence = Presence::Found;
-                    record.revision = revision.or(record.revision);
+                    self.see(id, revision);
                     if matches!(reconciled, Reconciled::Replaced(_)) {
                         applied.changed.push(id);
                     }
@@ -384,26 +526,37 @@ impl Workspace {
         if !applied.added.is_empty() && self.filter != Filter::All {
             self.hide_others();
         }
-        if !batch.volumes.is_empty() {
-            self.volumes = batch.volumes;
+    }
+
+    /// The file of an asset is there, as this revision if that is known. Returns the
+    /// one that was known before.
+    fn see(&mut self, asset: AssetId, revision: Option<Revision>) -> Option<Revision> {
+        let record = self.record_mut(asset);
+        record.presence = Presence::Found;
+        let before = record.revision;
+        record.revision = revision.or(before);
+        if let Some(revision) = revision
+            && let Some(content) = self.contents.remove(&asset)
+            && let Some(content) = content.of_rounded(&revision)
+        {
+            self.contents.insert(asset, content);
         }
-        self.ingestion = match (batch.end, &self.ingestion) {
-            (None, _) => Ingestion::Running(batch.progress),
-            // The reader vanished, so the totals received so far are the best known.
-            (Some(ScanEnd::Interrupted), Ingestion::Running(progress)) => {
-                Ingestion::Ended(progress.clone(), ScanEnd::Interrupted)
-            }
-            (Some(end), _) => Ingestion::Ended(batch.progress, end),
-        };
-        Some(applied)
+        before
     }
 
     fn note(&mut self, finding: Finding, applied: &mut Applied) {
         // The user may have pointed the asset to another file since the survey
         // began. What became of the previous one does not matter then.
         let (Finding::Present(id, Observation { locator, .. })
+        | Finding::Doubtful(id, Observation { locator, .. })
         | Finding::Absent(id, locator, _)
-        | Finding::Renamed(id, locator, _)) = &finding;
+        | Finding::Renamed(id, locator, _)) = &finding
+        else {
+            if let Finding::Stranger(observation) = finding {
+                self.strangers.push(observation);
+            }
+            return;
+        };
         let current = self.catalog.get(*id).map(|asset| &asset.locator);
         if current != Some(locator) {
             return;
@@ -414,20 +567,21 @@ impl Workspace {
                 if let Reconciled::Replaced(id) = self.catalog.observe(observation) {
                     applied.changed.push(id);
                 }
-                let record = self.record_mut(id);
-                record.presence = Presence::Found;
-                let before = record.revision;
-                record.revision = revision.or(before);
+                let before = self.see(id, revision);
                 if let Some((old, new)) = before.zip(revision)
                     && old.size != new.size
                     && old.modified_ns != new.modified_ns
+                    && old.file != new.file
                 {
-                    match old.file == new.file {
-                        true => self.rewritten += 1,
-                        false => self.exchanged += 1,
-                    }
+                    self.exchanged += 1;
                 }
             }
+            // Nothing that was saved about the file may change.
+            Finding::Doubtful(id, observation) => {
+                self.record_mut(id).presence = Presence::Absent(Absence::Replaced);
+                self.doubtful.push((id, observation));
+            }
+            Finding::Stranger(_) => {}
             Finding::Absent(id, _, absence) => {
                 self.record_mut(id).presence = Presence::Absent(absence);
             }
@@ -507,19 +661,18 @@ impl Workspace {
         &self.ingestion
     }
 
-    /// Files that the last survey found in their place, with nothing in common with
-    /// the ones that were saved but the name. An editor may have written them again,
-    /// or another disk may be connected in the place of the first one. Nothing
-    /// tells these apart for certain, so the user has to know.
-    ///
-    /// Disks that were filled in the same order number their files alike. A file
-    /// with its old number was probably edited, unless most of them changed.
+    /// The survey or scan that the contents come from.
+    pub fn generation(&self) -> Option<Generation> {
+        self.generation
+    }
+
+    /// Files that have another one in their place, as far as the last survey could
+    /// tell: those that are held, see [`Self::doubts`], and those that were taken with
+    /// nothing in common but the name. An editor has probably written the latter again.
     pub fn exchanged(&self) -> usize {
-        let all = self.exchanged + self.rewritten;
-        match self.rewritten > 1 && 2 * all > self.records.len() {
-            true => all,
-            false => self.exchanged,
-        }
+        let held = Presence::Absent(Absence::Replaced);
+        let held = self.records.iter().filter(|it| it.presence == held);
+        self.exchanged + held.count()
     }
 
     pub fn root(&self) -> Option<&Root> {
@@ -1039,6 +1192,7 @@ impl Workspace {
     /// Points an asset to the file that the user says is the right one.
     pub fn relink(&mut self, asset: AssetId, found: Observation) -> Result<(), RelocateError> {
         self.catalog.relocate(asset, found.locator.clone())?;
+        self.contents.remove(&asset);
         self.note(Finding::Present(asset, found), &mut Applied::default());
         self.history.record_permanent();
         Ok(())

@@ -5,17 +5,23 @@
 //! missing only when the disk that held it is there and says so. If the disk is
 //! not connected, or refuses to answer, the file may well still exist.
 //!
+//! Another disk can be mounted in the place of the one that was saved, with files of
+//! the same names. What is found on each disk is therefore judged as a whole, see
+//! [`crate::evidence`]. What does not belong to the workspace is held until the user
+//! says otherwise.
+//!
 //! All of this runs on a discovery thread. The findings travel through the same
 //! queue as a folder that is opened for the first time.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
 
 use crate::{
     discovery,
+    evidence::{self, Content},
     identity::{AssetId, FileKey, Locator, Observation, Revision},
 };
 
@@ -26,6 +32,19 @@ pub struct Known {
     pub locator: Locator,
     /// As it was when the workspace was saved.
     pub revision: Option<Revision>,
+    /// What that revision contained, for a few files of each disk.
+    pub content: Option<Content>,
+}
+
+/// What [`compare`] is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything that the workspace knows and all that its folder contains, which is
+    /// enough to tell one disk from another.
+    Whole,
+    /// Some files, for example those that changed while the workspace is open. That
+    /// most of them are different says nothing about the disk.
+    Part,
 }
 
 /// Why a file could not be found.
@@ -38,6 +57,8 @@ pub enum Absence {
     Denied,
     /// Another error, which says nothing about the file.
     Unknown,
+    /// Another file is in its place, probably not the one that was saved.
+    Replaced,
 }
 
 #[derive(Clone, Debug)]
@@ -49,16 +70,23 @@ pub enum Finding {
     /// its number, size and modification time, or its name is spelled
     /// differently now.
     Renamed(AssetId, Locator, Observation),
+    /// A file is at this place, but probably not the one that was saved. Observed
+    /// under the path of the asset, however its name is spelled now.
+    Doubtful(AssetId, Observation),
+    /// A new file on a disk that is not the one that was saved.
+    Stranger(Observation),
 }
 
 /// Sorts what a folder contains into known, renamed and new files, and explains
 /// the rest. Returns `None` if `is_cancelled` says so. `volumes` receives the
-/// mount points of the files that were found.
+/// mount points of the files that were found. Of a [`Scope::Part`], nothing is
+/// doubtful or strange.
 pub fn compare(
     known: Vec<Known>,
     observed: Vec<Observation>,
     volumes: &mut Vec<PathBuf>,
     is_cancelled: impl Fn() -> bool,
+    scope: Scope,
 ) -> Option<(Vec<Finding>, Vec<Observation>)> {
     let mut mounts = Mounts::default();
     let mut found: HashMap<Locator, Observation> = observed
@@ -69,11 +97,16 @@ pub fn compare(
     let mut missing = Vec::new();
     let mut in_use = HashSet::new();
     let mut unlisted = Vec::new();
+    let mut disks: BTreeMap<_, Vec<(Known, Observation)>> = BTreeMap::new();
+    let mut place = |asset, observation: Observation| {
+        let files = disks.entry(volume(&observation)).or_default();
+        files.push((asset, observation));
+    };
     for asset in known {
         match found.remove(&asset.locator) {
             Some(observation) => {
                 in_use.extend(mounts.of(asset.locator.as_path()));
-                findings.push(Finding::Present(asset.id, observation));
+                place(asset, observation);
             }
             None => unlisted.push(asset),
         }
@@ -94,15 +127,35 @@ pub fn compare(
                 let respelled = listed
                     .filter(|listed| is_same_name(path, listed.as_path()))
                     .and_then(|listed| found.remove(listed));
-                findings.push(match respelled {
-                    Some(listed) => Finding::Renamed(asset.id, asset.locator, listed),
-                    None => Finding::Present(asset.id, observation),
-                });
+                place(asset, respelled.unwrap_or(observation));
             }
             Err(error) => match absence(path, &error, volumes, &mut mounts) {
                 Absence::Missing => missing.push(asset),
                 other => findings.push(Finding::Absent(asset.id, asset.locator, other)),
             },
+        }
+    }
+
+    let (mut in_place, mut other) = (HashSet::new(), HashSet::new());
+    for (volume, files) in disks {
+        in_place.insert(volume);
+        let judgement = match scope {
+            Scope::Whole => Some(evidence::judge(&files, &is_cancelled)?),
+            Scope::Part => None,
+        };
+        if judgement.as_ref().is_some_and(|it| it.is_other) {
+            other.insert(volume);
+        }
+        let is_held = |index: usize| judgement.as_ref().is_some_and(|it| it.held[index]);
+        for (index, (asset, found)) in files.into_iter().enumerate() {
+            findings.push(if is_held(index) {
+                let locator = asset.locator;
+                Finding::Doubtful(asset.id, Observation { locator, ..found })
+            } else if asset.locator != found.locator {
+                Finding::Renamed(asset.id, asset.locator, found)
+            } else {
+                Finding::Present(asset.id, found)
+            });
         }
     }
 
@@ -116,31 +169,63 @@ pub fn compare(
         }
     }
     for observation in found.values() {
+        if other.contains(&volume(observation)) {
+            continue;
+        }
         if let Some(entry) = observation.revision.and_then(|r| candidates.get_mut(&r)) {
             entry.1.push(observation.locator.clone());
         }
     }
     for asset in missing {
+        if is_cancelled() {
+            return None;
+        }
         let candidate = asset.revision.and_then(|r| candidates.get(&r));
         let renamed = match candidate {
             Some((assets, locators)) if assets.len() == 1 && locators.len() == 1 => {
-                found.remove(&locators[0])
+                let is_same =
+                    |new: &Observation| !evidence::is_contradicted(&asset, new, &is_cancelled);
+                found.get(&locators[0]).filter(|new| is_same(new)).cloned()
             }
             _ => None,
         };
         findings.push(match renamed {
-            Some(observation) => Finding::Renamed(asset.id, asset.locator, observation),
+            Some(observation) => {
+                found.remove(&observation.locator);
+                in_place.insert(volume(&observation));
+                Finding::Renamed(asset.id, asset.locator, observation)
+            }
             None => Finding::Absent(asset.id, asset.locator, Absence::Missing),
         });
     }
 
     let mut new: Vec<_> = found.into_values().collect();
     new.sort_unstable_by(|a, b| a.locator.cmp(&b.locator));
+    if scope == Scope::Whole {
+        // Several files are gone, and nothing on this disk has to do with any of them.
+        let is_gone = |finding: &&Finding| {
+            let gone = [Absence::Missing, Absence::Disconnected];
+            matches!(finding, Finding::Absent(_, _, absence) if gone.contains(absence))
+        };
+        if findings.iter().filter(is_gone).count() > 1 {
+            let is_like_known =
+                |new: &&Observation| new.revision.is_some_and(|it| candidates.contains_key(&it));
+            in_place.extend(new.iter().filter(is_like_known).map(volume));
+            other.extend(new.iter().map(volume).filter(|it| !in_place.contains(it)));
+        }
+        let strange = new.extract_if(.., |new| other.contains(&volume(new)));
+        findings.extend(strange.map(Finding::Stranger));
+    }
     // Mounts of files that were not found now have to be remembered as well.
     in_use.extend(volumes.drain(..));
     volumes.extend(in_use);
     volumes.sort_unstable();
     Some((findings, new))
+}
+
+/// The disk of a file, if the system numbers its disks.
+fn volume(observation: &Observation) -> Option<u64> {
+    observation.file_key.map(|key| key.volume)
 }
 
 /// Whether two paths of one file are also one name. A volume may find a name in
@@ -165,7 +250,8 @@ pub fn moved_folder(from: &Path, to: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Of the files that were in the folder `old`, those which are in `new` under
-/// the same name and with the size that they had. The user still has to agree.
+/// the same name and with the size that they had, unless their contents are known to
+/// be others. The user still has to agree.
 pub fn moved_files(old: &Path, new: &Path, absent: Vec<Known>) -> Vec<(AssetId, Observation)> {
     let find = |known: Known| {
         let rest = known.locator.as_path().strip_prefix(old).ok()?;
@@ -173,6 +259,7 @@ pub fn moved_files(old: &Path, new: &Path, absent: Vec<Known>) -> Vec<(AssetId, 
         let size = |revision: Option<Revision>| revision.map(|revision| revision.size);
         let expected = size(known.revision);
         let fits = expected.is_none() || expected == size(found.revision);
+        let fits = fits && !evidence::is_contradicted(&known, &found, || false);
         fits.then_some((known.id, found))
     };
     absent.into_iter().filter_map(find).collect()

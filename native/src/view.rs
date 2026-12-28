@@ -646,12 +646,15 @@ impl WorkspaceView {
             (Absence::Disconnected, "on a disk that is not connected"),
             (Absence::Denied, "without permission to read"),
             (Absence::Unknown, "that cannot be read"),
+            (Absence::Replaced, "replaced by other files"),
         ] {
             if let Some(count) = absences.get(&absence) {
                 status.push_str(&format!(" · {count} {reason}"));
             }
         }
-        match self.workspace.exchanged() {
+        // The others are there, but share nothing with the saved ones but the name.
+        let held = absences.get(&Absence::Replaced).copied().unwrap_or(0);
+        match self.workspace.exchanged() - held {
             0 => {}
             count => status.push_str(&format!(
                 " · {} replaced since this was saved",
@@ -727,6 +730,7 @@ impl WorkspaceView {
                 Absence::Disconnected => "disk not connected",
                 Absence::Denied => "no permission",
                 Absence::Unknown => "unreadable",
+                Absence::Replaced => "another file",
             });
         }
         let failure = match self.images.contains(&asset) {

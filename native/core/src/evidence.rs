@@ -1,4 +1,18 @@
 //! What tells the files that a workspace knows from others with the same names.
+//!
+//! Cameras count from the start again, so another disk in the same place can have a
+//! file for every name that is known. Nothing proves that a file is the one that was
+//! saved, but four things speak for or against it: its size, its time, its number and
+//! a sample of its contents. Each of them fails somewhere:
+//!
+//! - Uncompressed photos all have one size.
+//! - FAT keeps times in steps of 2 s and exFAT in steps of 10 ms, archives and copies
+//!   round them or lose them, and editors can keep the time of what they change.
+//! - FAT and exFAT number their files anew whenever they are mounted. Elsewhere, two
+//!   disks that were filled in the same order have equal numbers.
+//! - Contents are known of a few files at most, and only since they were first read.
+//!
+//! So [`judge`] looks at all known files on a disk together.
 
 use std::{
     collections::HashSet,
@@ -7,12 +21,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{cache::checksum, discovery, identity::Revision};
+use crate::{
+    cache::checksum,
+    discovery,
+    identity::{AssetId, Observation, Revision},
+    survey::Known,
+};
 
-/// Files copied through FAT or an archive have times in steps of two seconds.
-const SAME_TIME_NS: u64 = 2_000_000_000;
 /// Paths that are tried to find out where the media is now.
 pub(crate) const SAMPLE: usize = 32;
+/// The step of exFAT. A disk on which every time is a multiple of it may be FAT or
+/// exFAT, whose numbers say nothing. Elsewhere, an edited file has a finer time.
+const COARSE_NS: i64 = 10_000_000;
 /// Read from the start, the middle and the end of a file to know its contents.
 const PIECE: u64 = 64 << 10;
 
@@ -26,7 +46,48 @@ pub struct Content {
     pub sum: u64,
 }
 
+/// Whether two times can be those of one revision, of which a volume or an archive has
+/// kept one in coarser steps. Two edits in quick succession are not that.
+fn is_same_time(one: i64, other: i64) -> bool {
+    /// More than any system or tool errs otherwise, and less than an edit takes.
+    const ERROR: u64 = 1_000_000;
+    // exFAT, HFS+ and most archives, FAT and ZIP.
+    const STEPS: [i64; 3] = [COARSE_NS, 1_000_000_000, 2_000_000_000];
+    let apart = one.abs_diff(other);
+    let is_rounded =
+        |step: &i64| apart < step.unsigned_abs() && (one % step == 0 || other % step == 0);
+    apart < ERROR || STEPS.iter().any(is_rounded)
+}
+
+/// This many of `count` positions, or all, spread over all of them.
+pub(crate) fn spread(count: usize, wanted: usize) -> impl Iterator<Item = usize> {
+    let wanted = wanted.min(count);
+    (0..wanted).map(move |index| index * count / wanted)
+}
+
 impl Content {
+    /// The same for a revision that has only another time because it was rounded.
+    pub fn of_rounded(self, revision: &Revision) -> Option<Self> {
+        let is_same =
+            self.size == revision.size && is_same_time(self.modified_ns, revision.modified_ns);
+        is_same.then_some(Self {
+            modified_ns: revision.modified_ns,
+            ..self
+        })
+    }
+
+    /// Whether the file has the same contents. None if it has another size, which
+    /// says enough by itself, or cannot be read.
+    fn agrees(
+        &self,
+        path: &Path,
+        found: &Revision,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Option<bool> {
+        let found = (self.size == found.size).then(|| Self::read(path, found, is_cancelled));
+        Some(found.flatten()?.sum == self.sum)
+    }
+
     pub fn is_of(&self, revision: &Revision) -> bool {
         self.size == revision.size && self.modified_ns == revision.modified_ns
     }
@@ -81,6 +142,154 @@ impl Content {
     }
 }
 
+/// Takes the contents of files that are as their revisions say. Leaves out the others,
+/// and the rest once it is cancelled.
+pub fn read_all(files: Vec<Known>, is_cancelled: impl Fn() -> bool) -> Vec<(AssetId, Content)> {
+    let read = |known: Known| {
+        let path = known.locator.as_path();
+        let content = Content::read(path, &known.revision?, &is_cancelled)?;
+        Some((known.id, content))
+    };
+    files.into_iter().filter_map(read).collect()
+}
+
+/// What comparing some contents with those that were saved has shown.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    agree: usize,
+    contradict: usize,
+}
+
+impl Tally {
+    fn add(&mut self, agrees: bool) {
+        match agrees {
+            true => self.agree += 1,
+            false => self.contradict += 1,
+        }
+    }
+
+    /// One file that was changed behind its time does not make another disk.
+    fn is_another_disk(self) -> bool {
+        self.contradict > 1 && self.contradict >= self.agree
+    }
+}
+
+/// What [`judge`] thinks of a disk.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Judgement {
+    /// For each file, whether it has to wait until the user says that it is the right
+    /// one.
+    pub held: Vec<bool>,
+    /// It is another disk than the one that was saved.
+    pub is_other: bool,
+}
+
+/// A known file and the one in its place.
+struct Pair {
+    size: u64,
+    has_size: bool,
+    has_time: bool,
+    has_number: bool,
+    has_fine_time: bool,
+    /// Whether the contents are the same, if they were compared.
+    agrees: Option<bool>,
+}
+
+/// Decides which files of one disk may be taken for those that are known. A single one
+/// that does not fit was edited. If at least half do not, this is another disk. In
+/// between, the numbers tell an original with several edited files from a copy or a
+/// collection that is only partly the same. Reads up to [`SAMPLE`] files, and returns
+/// `None` if it is cancelled meanwhile.
+pub(crate) fn judge(
+    files: &[(Known, Observation)],
+    is_cancelled: impl Fn() -> bool,
+) -> Option<Judgement> {
+    let mut pairs: Vec<_> = files
+        .iter()
+        .map(|(known, found)| {
+            let (saved, found) = known.revision.zip(found.revision)?;
+            Some(Pair {
+                size: found.size,
+                has_size: saved.size == found.size,
+                has_time: is_same_time(saved.modified_ns, found.modified_ns),
+                has_number: saved.file == found.file,
+                has_fine_time: found.modified_ns % COARSE_NS != 0,
+                agrees: None,
+            })
+        })
+        .collect();
+
+    let has_contents = |&index: &usize| {
+        files[index].0.content.is_some() && pairs[index].as_ref().is_some_and(|it| it.has_size)
+    };
+    let comparable: Vec<_> = (0..files.len()).filter(has_contents).collect();
+    let (mut tally, mut sums) = (Tally::default(), HashSet::new());
+    for index in spread(comparable.len(), SAMPLE).map(|index| comparable[index]) {
+        let (known, found) = &files[index];
+        let (Some(content), Some(revision)) = (&known.content, &found.revision) else {
+            continue;
+        };
+        let agrees = content.agrees(found.locator.as_path(), revision, &is_cancelled);
+        if is_cancelled() {
+            return None;
+        }
+        if let (Some(agrees), Some(pair)) = (agrees, &mut pairs[index]) {
+            tally.add(agrees);
+            pair.agrees = Some(agrees);
+            if agrees {
+                sums.insert(content.sum);
+            }
+        }
+    }
+
+    let known = || pairs.iter().flatten();
+    let count = known().count();
+    let sizes: HashSet<_> = known().filter(|it| it.has_size).map(|it| it.size).collect();
+    // Different files that fit by their size or contents speak for all others, too. With
+    // several other contents, it is no copy that has only lost its times.
+    let sizes_tell = sizes.len() > 1 && 2 * sizes.len() > count;
+    let contents_tell = sums.len() > 1 && tally.contradict < 2;
+    let is_another_disk = tally.is_another_disk();
+    let fits = |pair: &Pair| {
+        pair.agrees.unwrap_or(
+            !is_another_disk && pair.has_size && (pair.has_time || sizes_tell || contents_tell),
+        )
+    };
+    // No ordinary edit keeps the time, so the user should know. It says nothing about
+    // the others: tools that write a rating do that on request.
+    let is_hidden = |pair: &Pair| pair.agrees == Some(false) && pair.has_time;
+
+    let fitting = known().filter(|it| fits(it)).count();
+    let edited = known().filter(|it| !fits(it) && !is_hidden(it)).count();
+    let numbered = known().filter(|it| fits(it) && it.has_number).count();
+    let numbers_last = known().any(|it| it.has_fine_time);
+    let is_other = is_another_disk || edited > 1 && 2 * fitting <= count;
+    let is_original = edited < 2 || numbers_last && 2 * numbered > fitting;
+    let is_held = |pair: &Option<Pair>| {
+        let Some(pair) = pair else { return false };
+        !fits(pair) && (is_other || !is_original || is_hidden(pair))
+    };
+    Some(Judgement {
+        held: pairs.iter().map(is_held).collect(),
+        is_other,
+    })
+}
+
+/// Whether a file is certainly not the one that was saved.
+pub(crate) fn is_contradicted(
+    known: &Known,
+    found: &Observation,
+    is_cancelled: impl Fn() -> bool,
+) -> bool {
+    let agrees = known
+        .content
+        .zip(found.revision)
+        .and_then(|(content, revision)| {
+            content.agrees(found.locator.as_path(), &revision, is_cancelled)
+        });
+    agrees == Some(false)
+}
+
 /// Whether reading the file would fetch it from a server first, as macOS does with
 /// files in iCloud that have no local copy (`SF_DATALESS`).
 #[cfg(target_os = "macos")]
@@ -124,8 +333,8 @@ impl Evidence {
                 continue;
             };
             if found.size == revision.size {
-                let apart = found.modified_ns.abs_diff(revision.modified_ns);
-                evidence.exact += usize::from(apart < SAME_TIME_NS);
+                let is_exact = is_same_time(found.modified_ns, revision.modified_ns);
+                evidence.exact += usize::from(is_exact);
                 evidence.fits += 1;
                 evidence.sizes.insert(found.size);
             }
@@ -147,6 +356,7 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::{Catalog, Locator, Reconciled};
     use std::{
         cell::Cell,
         sync::atomic::{AtomicUsize, Ordering},
@@ -270,5 +480,117 @@ mod tests {
             assert_eq!(patience(limit), None);
             assert_eq!(asked.get(), limit + 1);
         }
+    }
+    /// Forty files as they were saved and as they are found. Nothing is read.
+    fn disk(change: impl Fn(usize, &mut Revision, &mut Revision)) -> (usize, bool) {
+        let mut catalog = Catalog::default();
+        let pair = |index: usize| {
+            let locator = Locator::new(format!("/card/{index}").into());
+            let mut saved = Revision {
+                file: Some(index as u64),
+                size: 1_000 + index as u64,
+                modified_ns: 7_000_000_123 * index as i64,
+            };
+            let mut found = saved;
+            change(index, &mut saved, &mut found);
+            let seen = |revision| Observation {
+                locator: locator.clone(),
+                file_key: None,
+                revision,
+            };
+            let Reconciled::New { id, .. } = catalog.observe(seen(None)) else {
+                panic!("one path, one file");
+            };
+            let known = Known {
+                id,
+                locator: locator.clone(),
+                revision: Some(saved),
+                content: None,
+            };
+            (known, seen(Some(found)))
+        };
+        let files: Vec<_> = (0..40).map(pair).collect();
+        let judgement = judge(&files, || false).unwrap();
+        let held = judgement.held.iter().filter(|&&held| held).count();
+        (held, judgement.is_other)
+    }
+
+    const STEPS: [i64; 2] = [2_000_000_000, 10_000_000];
+
+    /// As FAT and exFAT do.
+    #[test]
+    fn a_volume_that_numbers_anew_and_rounds_times_is_recognized() {
+        for step in STEPS {
+            for is_uncompressed in [false, true] {
+                let found = disk(|index, saved, found| {
+                    found.file = Some(1_000 - index as u64);
+                    found.modified_ns -= found.modified_ns % step;
+                    if is_uncompressed {
+                        (saved.size, found.size) = (50_000_000, 50_000_000);
+                    }
+                });
+                assert_eq!(found, (0, false), "{step} {is_uncompressed}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_edited_file_needs_no_numbers_and_several_need_ones_that_last() {
+        let edited = |count: usize, step: i64, has_numbers: bool| {
+            disk(|index, saved, found| {
+                if index < count {
+                    found.size += 1;
+                    found.modified_ns += 3_600_000_000_000;
+                }
+                for revision in [saved, &mut *found] {
+                    revision.modified_ns -= revision.modified_ns % step;
+                }
+                if !has_numbers {
+                    found.file = Some(1_000 + index as u64);
+                }
+            })
+        };
+        for (step, has_numbers) in [(1, true), (1, false), (STEPS[0], true), (STEPS[1], false)] {
+            assert_eq!(edited(1, step, has_numbers), (0, false));
+            assert_eq!(edited(20, step, has_numbers), (20, true));
+        }
+        assert_eq!(edited(5, 1, true), (0, false));
+        // A copy, or another disk with some of the same files.
+        assert_eq!(edited(5, 1, false), (5, false));
+        // Two cards that were filled in the same order have the same numbers.
+        for step in STEPS {
+            assert_eq!(edited(5, step, true), (5, false), "{step}");
+        }
+    }
+
+    #[test]
+    fn a_rounded_time_is_the_same_and_a_later_one_is_not() {
+        let time = 1_600_000_001_234_567_890;
+        for step in [
+            100,
+            1_000,
+            1_000_000,
+            10_000_000,
+            1_000_000_000,
+            2_000_000_000,
+        ] {
+            assert!(is_same_time(time, time - time % step), "{step}");
+            assert!(is_same_time(time - time % step + step, time), "{step}");
+        }
+        assert!(!is_same_time(time, time + 1_000_000));
+        assert!(!is_same_time(time, time - 1_999_999_999));
+        assert!(!is_same_time(
+            time,
+            time - time % 2_000_000_000 - 2_000_000_000
+        ));
+        assert!(!is_same_time(i64::MIN, i64::MAX));
+    }
+
+    #[test]
+    fn a_sample_is_spread_over_everything() {
+        let some = |count, wanted| spread(count, wanted).collect::<Vec<_>>();
+        assert_eq!(some(0, 4), [0; 0]);
+        assert_eq!(some(3, 4), [0, 1, 2]);
+        assert_eq!(some(10, 4), [0, 2, 5, 7]);
     }
 }
