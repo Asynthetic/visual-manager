@@ -788,4 +788,13 @@ The campaign made two of these 12 and 22% slower, by 0.07 and 0.03 ms, probably 
 
 The remediation made these slower, because what is known about a file is shared by its turns now.
 
-**Playback** is measured with [`watch-macos.sh`](../../native/scripts/watch-macos.sh), which has not been run for half an hour yet. A round says what it counts for, `front`, `back`, `interrupted` or `invalid`, and leaves empty what it did not measure. Only a session with nothing but rounds in front, and in front for as long as was asked for, is called a completed foreground session.
+**Playback** is measured with [`watch-macos.sh`](../../native/scripts/watch-macos.sh), which played ten real videos in front for half an hour on `2ca0151`. A round says what it counts for, `front`, `back`, `interrupted` or `invalid`, and leaves empty what it did not measure. Only a session with nothing but rounds in front, and in front for as long as was asked for, is called a completed foreground session.
+
+| In front, 120 Hz, 395 rounds | |
+| --- | ---: |
+| Frames advanced, dropped | 62,233, 0 |
+| Stalls, failures, late draws | 0 |
+| First frame, p50 | 21 ms |
+| Jump on the track, p50, p95, max | 17, 58, 92 ms |
+| Draw, p50, p99, max | 0.52, 0.82, 1.24 ms |
+| Memory, each video, from minute 3 | [+0.70 MiB per minute](CAMPAIGN-III-MACOS.md#playing-in-front-for-half-an-hour), with GPUI's logs on |

@@ -26,8 +26,8 @@
 //!   in the last, after everything was closed.
 //! - `draw` is how long GPUI draws one frame of the window on the main thread,
 //!   without handing it to the GPU and without what the app does between frames. It is
-//!   missing with `VISUAL_MANAGER_TRACE=off`, which saves the log of up to 16 MiB
-//!   that GPUI keeps for it.
+//!   missing with `VISUAL_MANAGER_TRACE=off`, which saves the logs that
+//!   GPUI keeps for it: up to 16 MiB for frames, and as much for each thread.
 //! - `away_s` is time with another app in front. `still_s` is time without frames of
 //!   the display, because the window was covered or the app was stuck, and `gap_max`
 //!   the longest time between two of them.
