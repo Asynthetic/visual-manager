@@ -53,6 +53,7 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
                 height,
                 origin: Origin::Embedded {
                     raw: sensor.map(turned),
+                    previews: raw.previews.len(),
                 },
                 profile: preview_profile(&mut file, &raw, cancelled)?,
                 shot: shot(&file, size)?,

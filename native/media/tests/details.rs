@@ -163,7 +163,7 @@ fn a_raw_file_tells_its_preview_from_its_sensor() {
     assert_eq!(found.format, "ARW RAW");
     assert_eq!((found.width, found.height), (400, 600));
     let raw = Some((2648, 3968));
-    assert_eq!(found.origin, Origin::Embedded { raw });
+    assert_eq!(found.origin, Origin::Embedded { raw, previews: 1 });
     assert_eq!(found.shot.camera().unwrap(), "Maker Model 1");
     // The same size that the canvas gets.
     let probe = probe(&path, &NEVER).unwrap();
@@ -361,6 +361,7 @@ fn the_largest_of_several_raw_previews_is_described() {
         let path = directory.file("a.dng", raw::dng(1, &previews, 3));
         let found = read(&path);
         assert_eq!(found.width, 1200);
+        assert!(matches!(found.origin, Origin::Embedded { previews: 2, .. }));
         assert_eq!(found.profile.as_deref(), Some("Display P3"));
     }
     let large = red(1200, 800, &[]);
