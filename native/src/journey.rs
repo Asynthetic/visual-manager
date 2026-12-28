@@ -40,7 +40,7 @@ use crate::{
 type View = Entity<WorkspaceView>;
 
 /// Everything about the files that a careless write would change.
-fn state_of(folder: &Path) -> HashMap<PathBuf, (u64, i64, i64, i64, i64)> {
+pub fn state_of(folder: &Path) -> HashMap<PathBuf, (u64, i64, i64, i64, i64)> {
     let mut all = HashMap::new();
     let mut folders = vec![folder.to_owned()];
     while let Some(folder) = folders.pop() {

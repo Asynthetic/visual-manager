@@ -36,6 +36,9 @@ mod playback;
 mod prompt;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod reopen;
+#[cfg(all(target_os = "macos", any(test, feature = "workloads")))]
+#[cfg_attr(not(feature = "workloads"), allow(dead_code))]
+mod tally;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod theme;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
