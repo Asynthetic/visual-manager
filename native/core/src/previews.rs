@@ -67,6 +67,10 @@ const ATTEMPTS: u8 = 3;
 /// is known stays until the next check. Rarely more than two in a row do. A file that
 /// is always being written would otherwise be read without end.
 const DISPUTES: u8 = 12;
+/// The same about a tier of a revision that others still find. That is a
+/// contradiction only if the file was another one for a moment, and to find out means
+/// to decode it again.
+const TIER_DISPUTES: u8 = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -319,8 +323,9 @@ struct File {
     /// Failures that may pass, since a preview was last made or the check named by
     /// `tried`. One that began before the last had returned does not count.
     attempts: u8,
-    /// Contradictions about a failure since then.
+    /// Contradictions about a failure since then, and those of them about a tier.
     disputes: u8,
+    tier_disputes: u8,
     tried: u64,
     /// The number of dispatches at the last one that counted.
     attempted: u64,
@@ -343,6 +348,7 @@ impl File {
             failed_tier: None,
             attempts: 0,
             disputes: 0,
+            tier_disputes: 0,
             tried: 0,
             attempted: 0,
             stored: 0,
@@ -361,19 +367,28 @@ impl File {
     }
 
     /// Like [`Self::doubt`], but not without end. Returns false if it was too often.
-    fn dispute(&mut self, now: u64) -> bool {
-        let is_open = self.disputes < DISPUTES;
+    fn dispute(&mut self, now: u64, is_about_tier: bool) -> bool {
+        let (count, most) = match is_about_tier {
+            true => (&mut self.tier_disputes, TIER_DISPUTES),
+            false => (&mut self.disputes, DISPUTES),
+        };
+        let is_open = *count < most;
         if is_open {
-            self.disputes += 1;
+            *count += 1;
             self.doubt(now);
         }
         is_open
     }
 
+    fn start_over(&mut self) {
+        (self.attempts, self.disputes, self.tier_disputes) = (0, 0, 0);
+    }
+
     /// Every check has attempts of its own.
     fn renew(&mut self, check: u64) {
         if self.tried < check {
-            (self.tried, self.attempts, self.disputes) = (check, 0, 0);
+            self.tried = check;
+            self.start_over();
         }
     }
 
@@ -397,7 +412,7 @@ impl File {
         };
         if !agrees && !is_newer {
             match self.failure {
-                Some(_) => _ = self.dispute(now),
+                Some(_) => _ = self.dispute(now, false),
                 None => self.doubt(now),
             }
             return false;
@@ -413,7 +428,7 @@ impl File {
         self.learn(job, now);
         if self.failure.is_some() {
             // It may be about what was there for a moment.
-            self.dispute(now);
+            self.dispute(now, self.failed_tier.is_some());
         }
         true
     }
@@ -455,7 +470,8 @@ impl File {
             }
         }
         let is_other = tier.is_some() && of != self.revision;
-        if (is_other || !self.precedes(job)) && self.dispute(now) {
+        let is_about_tier = tier.is_some() && !is_other;
+        if (is_other || !self.precedes(job)) && self.dispute(now, is_about_tier) {
             return false;
         }
         if tier.is_none() && !failure.is_temporary() {
@@ -1138,7 +1154,7 @@ impl<T, K: Subject> Previews<T, K> {
             if !(is_current && matches!(outcome, Outcome::Decoded { .. })) {
                 let is_known = file.revision.is_some() || file.failure.is_some();
                 if seen.is_some() && file.failure.is_some() {
-                    file.dispute(now);
+                    file.dispute(now, is_current && file.failed_tier.is_some());
                 } else if !is_current && seen.is_some() && is_known {
                     file.doubt(now);
                 }
@@ -1213,7 +1229,7 @@ impl<T, K: Subject> Previews<T, K> {
                 let (Work::Load(side) | Work::Decode(side)) = job.work else {
                     return false;
                 };
-                (file.attempts, file.disputes) = (0, 0);
+                file.start_over();
                 let tier = tier_for(side.into());
                 // Another revision than the one it began with is not stored.
                 if matches!(job.work, Work::Decode(_)) && job.revision == Some(fingerprint) {

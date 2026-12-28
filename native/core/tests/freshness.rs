@@ -944,3 +944,57 @@ fn files_at_rest_settle_at_the_best_there_is() {
     }
     assert!(most < 400, "{most} jobs");
 }
+/// From the third review. One turn wants a size that cannot be made. The probes of the
+/// others return while it is being decoded, and find the same file as before.
+#[test]
+fn a_damaged_size_is_not_decoded_again_and_again() {
+    let mut most = [0; 2];
+    for (failure, most) in [Failure::Crashed, Failure::Unavailable]
+        .into_iter()
+        .zip(&mut most)
+    {
+        let world = World {
+            decode: Some(failure),
+            from: 4096,
+            ..GOOD(1)
+        };
+        // How long the probe of each turn takes, and the decoder.
+        for latency in 0..4 * 4 * 4 * 4 * 3 {
+            let probes = [0, 1, 2, 3].map(|turn| [1, 2, 5, 9][latency / 4_usize.pow(turn) % 4]);
+            let decode = [1, 4, 30][latency / 256];
+            let asset = asset();
+            let pixels = |turn| if turn == Turn::None { 4000. } else { 100. };
+            let wanted = Turn::ALL.map(|turn| d(Shown { asset, turn }, pixels(turn)));
+            let mut p = P::new(LIMITS);
+            drain(&mut p, &wanted, world);
+            p.recheck();
+            frame(&mut p, &wanted);
+            let (mut now, mut count) = (0, 0);
+            let mut running: Vec<(usize, Job<Shown>)> = Vec::new();
+            loop {
+                while let Some(job) = p.dispatch() {
+                    count += usize::from(job.work == Work::Decode(4096));
+                    let time = match job.work {
+                        Work::Probe => probes[usize::from(job.asset.turn.degrees() / 90)],
+                        _ => decode,
+                    };
+                    running.push((now + time, job));
+                }
+                running.sort_by_key(|(at, _)| *at);
+                if running.is_empty() {
+                    break;
+                }
+                let (at, job) = running.remove(0);
+                now = at;
+                let outcome = read(&job, world, false);
+                complete(&mut p, &job, outcome);
+                frame(&mut p, &wanted);
+            }
+            assert!(p.is_settled());
+            assert_eq!(p.failure(wanted[0].asset), Some(failure));
+            *most = count.max(*most);
+        }
+    }
+    println!("{most:?}");
+    assert!(most[0] <= 2 && most[1] <= 4, "{most:?}");
+}
