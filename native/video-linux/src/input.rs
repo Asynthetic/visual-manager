@@ -1,0 +1,202 @@
+//! What FFmpeg reads from: one open descriptor, with a limit and a flag to stop.
+
+use std::{
+    cell::Cell,
+    ffi::{c_int, c_void},
+    fs::File,
+    ops::Deref,
+    os::unix::fs::FileExt,
+    slice,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use visual_manager_core::media::MediaError;
+
+/// What a call took, for tests and measurements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cost {
+    pub bytes: u64,
+    pub reads: u64,
+    pub seeks: u64,
+    pub packets: u64,
+    /// Without those that an edit cut away, which the decoder keeps for itself.
+    pub decoded: u64,
+}
+
+/// Counts the [`Cost`] of all handles of one call.
+#[derive(Default)]
+pub struct Meter {
+    pub bytes: AtomicU64,
+    pub reads: AtomicU64,
+    pub seeks: AtomicU64,
+    pub packets: AtomicU64,
+    pub decoded: AtomicU64,
+}
+
+impl Meter {
+    pub fn add(counter: &AtomicU64, by: u64) {
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+
+    pub fn cost(&self) -> Cost {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        Cost {
+            bytes: read(&self.bytes),
+            reads: read(&self.reads),
+            seeks: read(&self.seeks),
+            packets: read(&self.packets),
+            decoded: read(&self.decoded),
+        }
+    }
+}
+
+/// Owned by a handle. `C` is a reference for a call that waits for its result, and
+/// can be an [`Arc`] for a handle that outlives one.
+pub struct Input<C> {
+    file: Arc<File>,
+    size: u64,
+    at: Cell<u64>,
+    /// Reading ends when the meter has counted this many bytes.
+    limit: u64,
+    /// The first thing that went wrong here. FFmpeg would only say that the file
+    /// ended or is damaged. Nothing is read after it.
+    failure: Cell<Option<MediaError>>,
+    cancelled: C,
+    meter: Arc<Meter>,
+}
+
+impl<C: Deref<Target = AtomicBool>> Input<C> {
+    pub fn new(file: Arc<File>, size: u64, limit: u64, cancelled: C, meter: Arc<Meter>) -> Self {
+        Self {
+            file,
+            size,
+            at: Cell::new(0),
+            limit,
+            failure: Cell::new(None),
+            cancelled,
+            meter,
+        }
+    }
+
+    pub fn meter(&self) -> &Meter {
+        &self.meter
+    }
+
+    /// Why nothing more is read, if so.
+    pub fn proceed(&self) -> Result<(), MediaError> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            self.failure.set(Some(MediaError::Cancelled));
+        }
+        self.failure.get().map_or(Ok(()), Err)
+    }
+
+    fn read(&self, buffer: &mut [u8]) -> Result<usize, MediaError> {
+        self.proceed()?;
+        let left = self
+            .limit
+            .saturating_sub(self.meter.bytes.load(Ordering::Relaxed));
+        if left == 0 {
+            return Err(MediaError::TooLarge);
+        }
+        let wanted = buffer.len().min(left.try_into().unwrap_or(usize::MAX));
+        let buffer = buffer.get_mut(..wanted).unwrap_or_default();
+        loop {
+            match self.file.read_at(buffer, self.at.get()) {
+                Ok(count) => {
+                    self.at.set(self.at.get().saturating_add(count as u64));
+                    Meter::add(&self.meter.bytes, count as u64);
+                    Meter::add(&self.meter.reads, 1);
+                    return Ok(count);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(MediaError::Unavailable(error.kind())),
+            }
+        }
+    }
+
+    fn seek(&self, offset: i64, whence: c_int) -> Option<u64> {
+        /// Asks for the size only.
+        const AVSEEK_SIZE: c_int = 0x10000;
+        /// May be added to any of the others and means nothing here.
+        const AVSEEK_FORCE: c_int = 0x20000;
+        let from = match whence & !AVSEEK_FORCE {
+            AVSEEK_SIZE => return Some(self.size),
+            libc::SEEK_SET => 0,
+            libc::SEEK_CUR => self.at.get(),
+            libc::SEEK_END => self.size,
+            _ => return None,
+        };
+        let to = from.checked_add_signed(offset)?;
+        i64::try_from(to).ok()?;
+        self.at.set(to);
+        Meter::add(&self.meter.seeks, 1);
+        Some(to)
+    }
+}
+
+// A panic in any of these would end the process, so they index and unwrap nothing.
+
+/// Returns the number of bytes, or a negative error.
+///
+/// # Safety
+///
+/// `of` is a valid `Input<C>`, and `bytes` has room for `size` bytes that nobody
+/// else uses meanwhile.
+pub unsafe extern "C" fn read<C: Deref<Target = AtomicBool>>(
+    of: *mut c_void,
+    bytes: *mut u8,
+    size: c_int,
+) -> c_int {
+    /// `AVERROR_EOF`, the tag "EOF ".
+    const END: c_int = -c_int::from_le_bytes(*b"EOF ");
+    let size = usize::try_from(size).unwrap_or(0);
+    if size == 0 {
+        return -libc::EINVAL;
+    }
+    // SAFETY: the caller promises both.
+    let (input, buffer) = unsafe {
+        (
+            &*of.cast::<Input<C>>(),
+            slice::from_raw_parts_mut(bytes, size),
+        )
+    };
+    match input.read(buffer) {
+        Ok(0) => END,
+        // No more than `size`, which came as this type.
+        Ok(count) => count as c_int,
+        Err(error) => {
+            input.failure.set(Some(error));
+            -libc::EIO
+        }
+    }
+}
+
+/// Returns the new place, or a negative error.
+///
+/// # Safety
+///
+/// `of` is a valid `Input<C>`.
+pub unsafe extern "C" fn seek<C: Deref<Target = AtomicBool>>(
+    of: *mut c_void,
+    offset: i64,
+    whence: c_int,
+) -> i64 {
+    // SAFETY: the caller promises it.
+    let input = unsafe { &*of.cast::<Input<C>>() };
+    let to = input.seek(offset, whence).map(i64::try_from);
+    to.and_then(Result::ok).unwrap_or(-i64::from(libc::EINVAL))
+}
+
+/// Whether FFmpeg should give up. It asks between reads.
+///
+/// # Safety
+///
+/// `of` is a valid `Input<C>`.
+pub unsafe extern "C" fn stop<C: Deref<Target = AtomicBool>>(of: *mut c_void) -> c_int {
+    // SAFETY: the caller promises it.
+    let input = unsafe { &*of.cast::<Input<C>>() };
+    c_int::from(input.proceed().is_err())
+}

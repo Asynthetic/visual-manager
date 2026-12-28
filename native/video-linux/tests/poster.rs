@@ -1,0 +1,638 @@
+//! Probes and posters of small synthetic videos, checked against the colors they
+//! were made from. The constants are those of the tests for macOS.
+#![cfg(target_os = "linux")]
+
+mod support;
+
+use std::{
+    cell::Cell,
+    ffi::CString,
+    fs::{self, File},
+    io::{Seek, SeekFrom, Write},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use support::{Copy, assert_close, at, find_box, fixture, grow_boxes, poster, quarters};
+use visual_manager_core::{details::Origin, geometry::Turn};
+use visual_manager_video_linux::{
+    self as video, Codec, Color, Matrix, MediaError, Orientation, Primaries, Probe, Stage,
+    Transfer, details, poster_observed, supported, working_bytes,
+};
+
+const RED: [u8; 3] = [198, 35, 35];
+const GREEN: [u8; 3] = [35, 169, 73];
+const BLUE: [u8; 3] = [35, 72, 198];
+const GRAY: [u8; 3] = [139, 139, 139];
+const UPRIGHT: [[u8; 3]; 4] = [RED, GREEN, BLUE, GRAY];
+const BUDGET: u64 = 128 << 20;
+
+fn probe(name: &str) -> Result<Probe, MediaError> {
+    video::probe(&fixture(name), &AtomicBool::new(false))
+}
+
+#[test]
+fn only_video_extensions_are_supported() {
+    for name in ["a.mp4", "b.MOV", "c.m4v", "d.mkv", "e.WebM"] {
+        assert!(supported(name.as_ref()), "{name}");
+    }
+    for name in ["b.avi", "mp4", "c.jpg", ".mkv", ""] {
+        assert!(!supported(name.as_ref()), "{name}");
+    }
+}
+
+#[test]
+fn both_containers_describe_a_stream_the_same_way() {
+    let bt709 = Color {
+        primaries: Primaries::Bt709,
+        transfer: Transfer::Bt709,
+        matrix: Matrix::Bt709,
+        full_range: false,
+    };
+    for name in ["h264.mp4", "h264.mov", "h264.mkv"] {
+        let probe = probe(name).unwrap();
+        assert_eq!((probe.width, probe.height), (320, 192), "{name}");
+        assert_eq!((probe.coded_width, probe.coded_height), (320, 192));
+        assert_eq!((probe.codec, probe.color), (Codec::H264, bt709));
+        assert_eq!(probe.orientation, Orientation::default());
+        assert_eq!(probe.duration, Some(Duration::from_secs(2)));
+        assert!((probe.frame_rate.unwrap() - 24.0).abs() < 0.001);
+    }
+    // Only what the edit list shows counts.
+    let trimmed = probe("trimmed.mp4").unwrap().duration.unwrap();
+    assert!(trimmed.abs_diff(Duration::from_millis(1_250)) < Duration::from_millis(2));
+    // Nobody knows how long a recording is that was never finished.
+    assert_eq!(probe("live.mkv").unwrap().duration, None);
+}
+
+#[test]
+fn range_and_codec_are_recognized() {
+    assert!(probe("full-range.mp4").unwrap().color.full_range);
+    for (name, codec) in [
+        ("av1.mkv", Codec::Av1),
+        ("vp9.mkv", Codec::Vp9),
+        ("hevc10.mkv", Codec::Hevc),
+    ] {
+        assert_eq!(probe(name).unwrap().codec, codec, "{name}");
+    }
+}
+
+#[test]
+fn hdr_has_no_poster_yet_instead_of_wrong_colors() {
+    for name in ["pq.mkv", "pq.mp4", "hlg.mkv", "hlg.mp4"] {
+        let unsupported = Some(MediaError::Unsupported);
+        assert_eq!(probe(name).err(), unsupported, "{name}");
+        assert_eq!(poster(&fixture(name), 64).err(), unsupported, "{name}");
+    }
+}
+
+#[test]
+fn a_poster_skips_the_black_start_and_keeps_the_colors() {
+    for name in [
+        "h264.mp4",
+        "h264.mov",
+        "h264.mkv",
+        "live.mkv",
+        // Black until its 12th frame, and only the first is a keyframe.
+        "one-key.mp4",
+        "full-range.mp4",
+        "hevc10.mkv",
+        "untagged-wide.mp4",
+        "untagged-wide.mkv",
+        "av1.mkv",
+        "vp9.mkv",
+        "fragmented.mp4",
+        "late.mkv",
+        "late.mp4",
+    ] {
+        let picture = poster(&fixture(name), 4000).unwrap();
+        assert_close(quarters(&picture), UPRIGHT, 3, name);
+    }
+    let webm = Copy::with("vp9.webm", &fs::read(fixture("vp9.mkv")).unwrap());
+    let picture = poster(&webm.0, 4000).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 3, "vp9.webm");
+}
+
+#[test]
+fn a_good_keyframe_is_the_only_one_that_is_decoded() {
+    for name in ["count-hevc-1080p60.mov", "count-h264-1080p30.mp4"] {
+        let cancelled = AtomicBool::new(false);
+        let (picture, cost) = poster_observed(&fixture(name), 256, &cancelled, BUDGET, |_| {});
+        assert!(picture.is_ok());
+        assert_eq!((cost.packets, cost.decoded), (1, 1), "{name}");
+    }
+}
+
+#[test]
+fn a_poster_is_upright() {
+    let half = [GRAY, BLUE, GREEN, RED];
+    let left = [BLUE, RED, GRAY, GREEN];
+    let right = [GREEN, GRAY, RED, BLUE];
+    for (name, turn, size, expected) in [
+        ("turned-90.mov", Turn::Right, (192, 320), left),
+        ("turned-90.mkv", Turn::Right, (192, 320), left),
+        ("turned-180.mov", Turn::Half, (320, 192), half),
+        ("turned-270.mov", Turn::Left, (192, 320), right),
+    ] {
+        let probe = probe(name).unwrap();
+        assert_eq!((probe.width, probe.height), size, "{name}");
+        assert_eq!(probe.orientation.turn, turn, "{name}");
+        let picture = poster(&fixture(name), 4000).unwrap();
+        assert_eq!((picture.width, picture.height), size, "{name}");
+        assert_close(quarters(&picture), expected, 3, name);
+    }
+}
+
+#[test]
+fn a_mirrored_video_is_mirrored() {
+    // Reading only the angle of its matrix would turn it by half.
+    let picture = poster(&fixture("mirrored.mov"), 4000).unwrap();
+    let expected = [GREEN, RED, GRAY, BLUE];
+    assert_close(quarters(&picture), expected, 3, "mirrored.mov");
+}
+
+#[test]
+fn wide_pixels_become_square() {
+    // In the last one only the stream says so, and the container says nothing.
+    for name in ["untagged-wide.mp4", "untagged-wide.mkv", "stream-wide.mkv"] {
+        let probe = probe(name).unwrap();
+        assert_eq!((probe.width, probe.height), (512, 288), "{name}");
+        assert_eq!((probe.coded_width, probe.coded_height), (352, 288));
+        let picture = poster(&fixture(name), 256).unwrap();
+        assert_eq!((picture.width, picture.height), (256, 144));
+    }
+}
+
+#[test]
+fn the_primaries_of_pal_and_ntsc_are_told_apart() {
+    // Computed from the matrices, apart from this code.
+    let pal = [[203, 35, 35], [1, 170, 75], [33, 73, 198], GRAY];
+    let ntsc = [[194, 46, 34], [54, 167, 72], [44, 77, 200], GRAY];
+    for (name, primaries, expected) in [
+        ("pal.mp4", Primaries::Bt601Pal, pal),
+        ("pal.mkv", Primaries::Bt601Pal, pal),
+        ("ntsc.mp4", Primaries::Bt601, ntsc),
+    ] {
+        assert_eq!(probe(name).unwrap().color.primaries, primaries, "{name}");
+        let picture = poster(&fixture(name), 4000).unwrap();
+        assert_close(quarters(&picture), expected, 3, name);
+    }
+}
+
+#[test]
+fn what_the_file_crops_is_neither_shown_nor_squeezed() {
+    if cfg!(not(container_crop)) {
+        eprintln!("SKIPPED: this FFmpeg does not tell what a container crops");
+        return;
+    }
+    for name in ["cropped-full-size.mp4", "cropped.mkv"] {
+        let probe = probe(name).unwrap();
+        assert_eq!((probe.width, probe.height), (320, 192), "{name}");
+        assert_eq!((probe.coded_width, probe.coded_height), (352, 240));
+        let picture = poster(&fixture(name), 4000).unwrap();
+        assert_eq!((picture.width, picture.height), (320, 192), "{name}");
+        assert_close(quarters(&picture), UPRIGHT, 3, name);
+        // The colors reach into the corners, so the frame around them is gone.
+        let corners = [(3, 3), (316, 3), (3, 188), (316, 188)].map(|(x, y)| at(&picture, x, y));
+        assert_close(corners, UPRIGHT, 6, name);
+    }
+}
+
+#[test]
+fn a_poster_never_shows_what_was_cut_away() {
+    // The bright bars before the cut would win against a black clip.
+    for (name, expected) in [
+        ("cut-bars.mp4", UPRIGHT),
+        ("cut-to-black.mp4", [[0; 3]; 4]),
+        ("cut-end.mp4", [[0; 3]; 4]),
+    ] {
+        let picture = poster(&fixture(name), 4000).unwrap();
+        assert_close(quarters(&picture), expected, 3, name);
+    }
+    // The cut is too far from the only keyframe.
+    let result = poster(&fixture("cut-late.mp4"), 64).err();
+    assert_eq!(result, Some(MediaError::TooLarge));
+}
+
+#[test]
+fn a_frame_that_stays_during_the_whole_clip_is_shown() {
+    // It begins before the cut, so FFmpeg hides all frames. Green comes after the end.
+    let picture = poster(&fixture("hold-still.mp4"), 4000).unwrap();
+    assert_close(quarters(&picture), [RED; 4], 5, "hold-still.mp4");
+}
+
+#[test]
+fn a_recording_without_an_index_gets_no_black_poster() {
+    let name = "black-live.mkv";
+    assert_eq!(probe(name).unwrap().duration, None);
+    let picture = poster(&fixture(name), 4000).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 3, name);
+}
+
+#[test]
+fn the_longest_side_is_limited_and_never_enlarged() {
+    for (name, side, size) in [
+        ("h264.mkv", 100, (100, 60)),
+        ("turned-90.mov", 100, (60, 100)),
+        ("h264.mp4", 9000, (320, 192)),
+        ("h264.mp4", 0, (1, 1)),
+    ] {
+        let picture = poster(&fixture(name), side).unwrap();
+        assert_eq!((picture.width, picture.height), size, "{name} at {side}");
+    }
+}
+
+#[test]
+fn failures_are_told_apart() {
+    let missing = MediaError::Unavailable(std::io::ErrorKind::NotFound);
+    assert_eq!(poster(&fixture("missing.mp4"), 64).err(), Some(missing));
+    // Files with only sound or in another format are not damaged.
+    let unsupported = Some(MediaError::Unsupported);
+    for name in ["sound-only.mp4", "sound-only.mkv", "dnxhr.mov", "edit.py"] {
+        assert_eq!(probe(name).err(), unsupported, "{name}");
+        assert_eq!(poster(&fixture(name), 64).err(), unsupported, "{name}");
+    }
+    let corrupt = Some(MediaError::Corrupt);
+    let text = b"plain text, and long enough to look at";
+    let whole = fs::read(fixture("h264.mp4")).unwrap();
+    let matroska = fs::read(fixture("h264.mkv")).unwrap();
+    let (moov, _) = find_box(&whole, b"moov");
+    for (name, bytes, expected) in [
+        ("text.mkv", &text[..], unsupported),
+        ("text.mp4", text, corrupt),
+        ("empty.mkv", b"", corrupt),
+        ("empty.mov", b"", corrupt),
+        ("without-index.mp4", &whole[..moov], corrupt),
+        ("start-only.mkv", &matroska[..40], corrupt),
+        (
+            "spoiled.mp4",
+            &fs::read(fixture("spoiled.mp4")).unwrap(),
+            corrupt,
+        ),
+    ] {
+        let copy = Copy::with(name, bytes);
+        assert_eq!(poster(&copy.0, 64).err(), expected, "{name}");
+        let probed = video::probe(&copy.0, &AtomicBool::new(false));
+        assert_eq!(probed.err(), expected, "{name}");
+    }
+    let link = Copy::of("h264.mp4");
+    fs::remove_file(&link.0).unwrap();
+    std::os::unix::fs::symlink(fixture("h264.mp4"), &link.0).unwrap();
+    assert_eq!(poster(&link.0, 64).err(), unsupported);
+}
+
+#[test]
+fn a_protected_film_is_not_called_damaged() {
+    // Its frames look like damage to the decoder.
+    let unsupported = Some(MediaError::Unsupported);
+    assert_eq!(probe("protected.mp4").err(), unsupported);
+    assert_eq!(poster(&fixture("protected.mp4"), 64).err(), unsupported);
+}
+
+/// Adds an empty frame after the first `after` ones of a film without reordering,
+/// which has all of them in one piece and with the same duration at first.
+fn with_empty_frame(name: &str, after: usize) -> Vec<u8> {
+    let mut bytes = fs::read(fixture(name)).unwrap();
+    let around: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsz"];
+    grow_boxes(&mut bytes, &around, &[0; 4]);
+    let (sizes, length) = find_box(&bytes, b"stsz");
+    let entry = sizes + 20 + 4 * after;
+    bytes[entry..sizes + length].rotate_right(4);
+    let number = |bytes: &[u8], at: usize| u32::from_be_bytes(*bytes[at..].first_chunk().unwrap());
+    // How many there are, in the piece, and with the first duration.
+    let (pieces, _) = find_box(&bytes, b"stsc");
+    let (times, _) = find_box(&bytes, b"stts");
+    for at in [sizes + 16, pieces + 20, times + 16] {
+        let more = number(&bytes, at) + 1;
+        bytes[at..at + 4].copy_from_slice(&more.to_be_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn an_empty_frame_does_not_end_the_film() {
+    // FFmpeg takes a packet without bytes for the end. This film has one color at a
+    // time, so all 60 frames are looked at.
+    let copy = Copy::with("empty-frame.mp4", &with_empty_frame("hold.mp4", 20));
+    let cancelled = AtomicBool::new(false);
+    let (picture, cost) = poster_observed(&copy.0, 64, &cancelled, BUDGET, |_| {});
+    assert!(picture.is_ok());
+    assert!(cost.decoded >= 60, "{cost:?}");
+}
+
+#[test]
+fn a_film_without_an_index_is_read_twice_at_most() {
+    // One keyframe, and a length. Only the end tells that there is not another.
+    let mut bytes = fs::read(fixture("hold.mkv")).unwrap();
+    let segment = bytes
+        .windows(4)
+        .position(|id| id == [0x18, 0x53, 0x80, 0x67]);
+    let length = segment.unwrap() + 4;
+    // Unknown, so that more can follow: empty elements.
+    bytes[length..length + 8].copy_from_slice(&[1, 255, 255, 255, 255, 255, 255, 255]);
+    bytes.extend([0xEC, 0x80].repeat(1 << 20));
+    let copy = Copy::with("long.mkv", &bytes);
+    let cancelled = AtomicBool::new(false);
+    let (picture, cost) = poster_observed(&copy.0, 64, &cancelled, BUDGET, |_| {});
+    assert!(picture.is_ok());
+    assert!(cost.bytes < 2 * bytes.len() as u64 + (1 << 20), "{cost:?}");
+}
+
+#[test]
+fn a_file_that_was_cut_off_shows_what_is_there() {
+    // Its index is in front.
+    let whole = fs::read(fixture("count-h264-1080p30.mp4")).unwrap();
+    let copy = Copy::with("half.mp4", &whole[..whole.len() / 2]);
+    assert!(poster(&copy.0, 256).is_ok());
+}
+
+#[test]
+fn a_large_file_is_not_read_whole() {
+    const HOLE: u64 = 4 << 30;
+    let whole = fs::read(fixture("h264.mp4")).unwrap();
+    let (moov, _) = find_box(&whole, b"moov");
+    let copy = Copy::with("large.mp4", &whole[..moov]);
+    let mut file = File::options().append(true).open(&copy.0).unwrap();
+    // A box that nobody needs, with its length in 64 bits.
+    file.write_all(&[&1_u32.to_be_bytes()[..], b"free", &HOLE.to_be_bytes()].concat())
+        .unwrap();
+    file.set_len(moov as u64 + HOLE).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(&whole[moov..]).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
+    assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, "large.mp4");
+    assert!(cost.bytes < 1 << 20, "{cost:?}");
+}
+
+#[test]
+fn a_budget_ends_the_search() {
+    let path = fixture("count-h264-4k60.mp4");
+    let cancelled = AtomicBool::new(false);
+    let (result, cost) = poster_observed(&path, 64, &cancelled, 10 << 10, |_| {});
+    assert_eq!(result.err(), Some(MediaError::TooLarge));
+    assert!(cost.bytes <= 10 << 10, "{cost:?}");
+}
+
+#[test]
+fn a_file_that_changes_meanwhile_gives_no_poster() {
+    let append = |path: &Path| {
+        let mut file = File::options().append(true).open(path).unwrap();
+        file.write_all(&[0]).unwrap();
+    };
+    let replace = |path: &Path| {
+        let other = path.with_extension("new");
+        fs::copy(path, &other).unwrap();
+        fs::rename(&other, path).unwrap();
+    };
+    let changes: [&dyn Fn(&Path); 2] = [&append, &replace];
+    for change in changes {
+        for name in ["h264.mp4", "h264.mkv"] {
+            let copy = Copy::of(name);
+            let mut is_first = true;
+            let cancelled = AtomicBool::new(false);
+            let (result, _) = poster_observed(&copy.0, 64, &cancelled, BUDGET, |stage| {
+                if stage == Stage::Packet && std::mem::take(&mut is_first) {
+                    change(&copy.0);
+                }
+            });
+            assert_eq!(
+                result.err(),
+                Some(MediaError::ChangedWhileReading),
+                "{name}"
+            );
+            assert!(poster(&copy.0, 64).is_ok());
+        }
+    }
+}
+
+#[test]
+fn cancelling_ends_at_the_next_step() {
+    let stopped = AtomicBool::new(true);
+    for name in ["h264.mp4", "one-key.mp4", "live.mkv"] {
+        let path = fixture(name);
+        let result = video::probe(&path, &stopped);
+        assert_eq!(result.err(), Some(MediaError::Cancelled));
+        for stage in [Stage::Opened, Stage::Packet, Stage::Decoded] {
+            let (cancelled, later) = (AtomicBool::new(false), Cell::new(0));
+            let (result, cost) = poster_observed(&path, 64, &cancelled, BUDGET, |reached| {
+                later.set(later.get() + u32::from(cancelled.load(Ordering::Relaxed)));
+                if reached == stage {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+            assert_eq!(
+                result.err(),
+                Some(MediaError::Cancelled),
+                "{name} {stage:?}"
+            );
+            assert_eq!(later.get(), 0, "{name} {stage:?} went on");
+            assert_eq!(cost.decoded, u64::from(stage == Stage::Decoded), "{name}");
+        }
+    }
+}
+
+/// Names that were opened in a folder since this was made.
+struct Watch(File);
+
+impl Watch {
+    fn new(folder: &Path) -> Self {
+        let folder = CString::new(folder.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path ends with a zero, and the descriptor is new and owned.
+        unsafe {
+            let watch = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            assert!(watch >= 0);
+            assert!(libc::inotify_add_watch(watch, folder.as_ptr(), libc::IN_OPEN) >= 0);
+            Self(std::os::fd::FromRawFd::from_raw_fd(watch))
+        }
+    }
+
+    /// The names of all events, one after another.
+    fn opened(&mut self) -> String {
+        let mut events = vec![0; 64 << 10];
+        let length = std::io::Read::read(&mut self.0, &mut events).unwrap_or(0);
+        String::from_utf8_lossy(&events[..length]).into_owned()
+    }
+}
+
+#[test]
+fn only_the_given_file_is_opened() {
+    let copy = Copy::of("h264.mov");
+    let folder = copy.0.parent().unwrap();
+    let other = folder.join("other.mov");
+    fs::copy(&copy.0, &other).unwrap();
+    // An alias as QuickTime writes it, with an absolute path as the entry of kind 2.
+    let target = other.to_str().unwrap().replace('/', ":");
+    let mut alias = vec![0; 150];
+    alias.extend([0, 2]);
+    alias.extend((target.len() as u16).to_be_bytes());
+    alias.extend(target.as_bytes());
+    alias.resize(alias.len() + target.len() % 2, 0);
+    alias.extend([0xFF, 0xFF, 0, 0]);
+    let mut bytes = fs::read(&copy.0).unwrap();
+    let (at, length) = find_box(&bytes, b"dref");
+    let mut entry = ((alias.len() + 12) as u32).to_be_bytes().to_vec();
+    entry.extend(b"alis\0\0\0\0");
+    entry.extend(alias);
+    // In place of the one that says that everything is in this file.
+    let around: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"dinf", b"dref"];
+    grow_boxes(&mut bytes, &around, &entry);
+    let first = at + 16;
+    let old = at + length - first;
+    bytes.drain(first..first + old);
+    for kind in around {
+        let (at, length) = find_box(&bytes, kind);
+        bytes[at..at + 4].copy_from_slice(&((length - old) as u32).to_be_bytes());
+    }
+    fs::write(&copy.0, bytes).unwrap();
+
+    let mut watch = Watch::new(folder);
+    assert_eq!(poster(&copy.0, 64).err(), Some(MediaError::Unsupported));
+    let opened = watch.opened();
+    assert!(
+        opened.contains("h264.mov") && !opened.contains("other.mov"),
+        "{opened:?}"
+    );
+}
+
+/// Not a test. Others run it in a process of its own.
+#[test]
+#[ignore = "other tests start it with a file"]
+fn tell_about_a_file() {
+    let path = support::given();
+    let cancelled = AtomicBool::new(false);
+    let lines = details(&path, &cancelled).map(|details| details.lines());
+    println!("{lines:?}");
+    println!("{:?}", video::probe(&path, &cancelled));
+    println!("{:?}", poster(&path, 64).map(|_| ()));
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let peaks = status.lines().filter(|line| line.starts_with("VmPeak"));
+    peaks.for_each(|line| println!("{line}"));
+}
+
+#[test]
+fn the_place_where_a_video_was_taken_goes_nowhere() {
+    const PLACE: &str = "+48.8584+002.2945/";
+    let mut bytes = fs::read(fixture("h264.mov")).unwrap();
+    let mut place = (12 + PLACE.len() as u32).to_be_bytes().to_vec();
+    place.extend(b"\xA9xyz");
+    place.extend((PLACE.len() as u16).to_be_bytes());
+    place.extend([0x15, 0xC7]);
+    place.extend(PLACE.as_bytes());
+    let mut data = (8 + place.len() as u32).to_be_bytes().to_vec();
+    data.extend(b"udta");
+    data.extend(place);
+    grow_boxes(&mut bytes, &[b"moov"], &data);
+    let copy = Copy::with("taken.mov", &bytes);
+    let output = support::alone("tell_about_a_file", &copy.0);
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(
+        output.status.success() && text.contains("QuickTime video"),
+        "{text}"
+    );
+    assert!(text.contains("Ok(())"), "{text}");
+    assert!(!text.contains("48.8") && !text.contains("2.29"), "{text}");
+}
+
+#[test]
+fn an_index_that_claims_millions_of_frames_does_not_get_their_memory() {
+    let mut bytes = fs::read(fixture("h264.mp4")).unwrap();
+    let (at, _) = find_box(&bytes, b"stsz");
+    // One size for all, and how many there are.
+    bytes[at + 12..at + 16].copy_from_slice(&1_u32.to_be_bytes());
+    bytes[at + 16..at + 20].copy_from_slice(&80_000_000_u32.to_be_bytes());
+    let peak = |path: &Path| {
+        let output = support::alone("tell_about_a_file", path);
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{text}");
+        let peak = text.lines().find_map(|line| line.strip_prefix("VmPeak:"));
+        let kib: u64 = peak
+            .unwrap()
+            .trim()
+            .trim_end_matches(" kB")
+            .parse()
+            .unwrap();
+        (kib >> 10, text)
+    };
+    let copy = Copy::with("claims.mp4", &bytes);
+    let (claimed, text) = peak(&copy.0);
+    assert!(text.contains("Err(Corrupt)"), "{text}");
+    let (usual, _) = peak(&fixture("h264.mp4"));
+    // The index would take 1,831 MiB, which is less than what
+    // FFmpeg allows by itself.
+    assert!(claimed < usual + 512, "{claimed} MiB instead of {usual}");
+}
+
+/// The demuxer and the decoder may refuse or show something, but must return.
+#[test]
+fn damaged_files_end_in_an_answer() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let mut answers = [0; 2];
+    for name in [
+        "h264.mkv",
+        "hevc10.mkv",
+        "h264.mp4",
+        "one-key.mp4",
+        "fragmented.mp4",
+        "vp9.mkv",
+        "av1.mkv",
+    ] {
+        let whole = fs::read(fixture(name)).unwrap();
+        for _ in 0..60 {
+            let mut bytes = whole.clone();
+            for _ in 0..=random(12) {
+                let at = random(bytes.len());
+                bytes[at] = random(256) as u8;
+            }
+            if random(4) == 0 {
+                bytes.truncate(random(whole.len()) + 1);
+            }
+            let copy = Copy::with(name, &bytes);
+            let _ = video::probe(&copy.0, &AtomicBool::new(false));
+            answers[usize::from(poster(&copy.0, 64).is_ok())] += 1;
+        }
+    }
+    assert!(answers[0] > 20 && answers[1] > 20, "{answers:?}");
+}
+
+#[test]
+fn two_posters_of_4k_fit_into_the_memory_of_the_loader() {
+    let probe = probe("count-hevc-4k30.mkv").unwrap();
+    let mib = working_bytes(&probe, 256) >> 20;
+    assert!((90..128).contains(&mib), "{mib} MiB");
+    assert!(working_bytes(&probe, 4096) > working_bytes(&probe, 256));
+}
+
+#[test]
+fn a_video_is_described_by_its_headers() {
+    let lines = |path: &Path| {
+        let details = details(path, &AtomicBool::new(false)).unwrap();
+        assert_eq!(details.origin, Origin::Frame);
+        let lines = details.lines().into_iter();
+        let lines = lines.map(|line| format!("{}: {}", line.label, line.value.unwrap_or_default()));
+        lines.collect::<Vec<_>>().join("; ")
+    };
+    let mp4 = lines(&fixture("h264.mp4"));
+    assert!(mp4.starts_with("Kind: MPEG-4 video; Size: "), "{mp4}");
+    assert!(
+        mp4.contains("Codec: H.264") && mp4.contains("Length: 0:0"),
+        "{mp4}"
+    );
+    assert!(lines(&fixture("h264.mov")).contains("QuickTime"));
+    assert!(lines(&fixture("av1.mkv")).contains("Matroska video"));
+    let webm = Copy::with("vp9.webm", &fs::read(fixture("vp9.mkv")).unwrap());
+    let webm = lines(&webm.0);
+    assert!(
+        webm.contains("WebM video") && webm.contains("VP9"),
+        "{webm}"
+    );
+}

@@ -1,0 +1,17 @@
+#!/bin/bash
+# Writes the fixtures next to this script, with ffmpeg 9.1, from those of the macOS
+# crate and without encoding anything. They are committed, so the tests do not need
+# ffmpeg. All other fixtures are read from native/video/tests/fixtures.
+set -euo pipefail
+cd "$(dirname "$0")"
+from=../../../video/tests/fixtures
+ff() { ffmpeg -v error -y -fflags +bitexact "$@"; }
+
+# Left and right trade places when it is shown.
+ff -display_hflip:v:0 -i $from/h264.mp4 -c copy mirrored.mov
+# One part of the index for every keyframe, and nothing in front.
+ff -i $from/h264.mp4 -c copy -movflags frag_keyframe+empty_moov fragmented.mp4
+# Needs a key that nobody has.
+ff -i $from/h264.mp4 -c copy -encryption_scheme cenc-aes-ctr \
+  -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 0123456789abcdef0123456789abcdef protected.mp4
+ls -l
