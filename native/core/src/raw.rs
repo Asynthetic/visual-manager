@@ -153,7 +153,7 @@ pub fn locate(file: &dyn ReadAt, size: u64) -> Result<Option<Raw>, MediaError> {
         Some(value @ 1..=8) => value as u8,
         _ => 1,
     };
-    let adobe_rgb = shot_in_adobe_rgb(&mut tiff, &main);
+    let adobe_rgb = shot_in_adobe_rgb(&mut tiff, &main)?;
 
     let mut previews = Vec::new();
     let mut damaged = None;
@@ -234,11 +234,7 @@ pub fn capture(file: &dyn ReadAt, size: u64) -> Result<Capture, MediaError> {
     };
     capture.make = text(&mut tiff, &main, MAKE)?;
     capture.model = text(&mut tiff, &main, MODEL)?;
-    let exif = known(first_integer(&mut tiff, main.get(EXIF)))?.flatten();
-    let exif = exif
-        .map(|offset| known(tiff.directory(offset)))
-        .transpose()?;
-    if let Some(exif) = exif.flatten() {
+    if let Some(exif) = follow(&mut tiff, &main, EXIF)? {
         capture.time = text(&mut tiff, &exif, TIME)?;
         capture.fraction = text(&mut tiff, &exif, FRACTION)?;
     }
@@ -337,17 +333,30 @@ fn jpeg_size(tiff: &mut Tiff, start: u64, length: u64) -> Result<Option<(u32, u3
 }
 
 /// Whether the camera was set to Adobe RGB, which it records by the name of an
-/// interoperability rule. Damage here is no reason to give up the preview.
-fn shot_in_adobe_rgb(tiff: &mut Tiff, main: &Directory) -> bool {
-    let mut follow = |directory: &Directory, tag| {
-        let offset = first_integer(tiff, directory.get(tag)).ok()??;
-        tiff.directory(offset).ok()
+/// interoperability rule. Damage here is no reason to give up the preview, but a
+/// disk that fails is no answer.
+fn shot_in_adobe_rgb(tiff: &mut Tiff, main: &Directory) -> Result<bool, MediaError> {
+    let mut rules = None;
+    if let Some(exif) = follow(tiff, main, EXIF)? {
+        rules = follow(tiff, &exif, INTEROPERABILITY)?;
+    }
+    let Some(rule) = rules.and_then(|rules| rules.get(1)) else {
+        return Ok(false);
     };
-    let rule = follow(main, EXIF)
-        .and_then(|exif| follow(&exif, INTEROPERABILITY))
-        .and_then(|rules| rules.get(1));
-    let name = rule.and_then(|entry| tiff.text(entry).ok()?);
-    name.as_deref() == Some("R03")
+    let name = known(tiff.text(rule))?.flatten();
+    Ok(name.as_deref() == Some("R03"))
+}
+
+/// The directory that an entry refers to, unless it is missing or damaged.
+fn follow(
+    tiff: &mut Tiff,
+    directory: &Directory,
+    tag: u16,
+) -> Result<Option<Directory>, MediaError> {
+    match known(first_integer(tiff, directory.get(tag)))?.flatten() {
+        Some(offset) => known(tiff.directory(offset)),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +452,58 @@ mod tests {
             let raw = find(&tiff.finish(first)).unwrap().unwrap();
             assert_eq!(raw.largest().adobe_rgb, expected);
         }
+    }
+
+    /// A disk that fails from this offset on, up to another one.
+    struct Failing<'a>(&'a [u8], std::ops::Range<u64>);
+
+    impl ReadAt for Failing<'_> {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+            if self.1.contains(&offset) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let rest = &self.0[offset as usize..];
+            let count = rest.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&rest[..count]);
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn a_disk_that_fails_while_looking_for_adobe_rgb_is_not_taken_for_srgb() {
+        let preview = jpeg(600, 400);
+        let mut tiff = Builder::new(false);
+        // So far from everything else that it is read on its own.
+        let gap = [0; 20 * 1024];
+        tiff.data(&gap);
+        let rules = tiff.directory(&[(1, 2, fixtures::text("R03"))], 0);
+        let exif = tiff.directory(&[(INTEROPERABILITY, LONG, vec![rules])], 0);
+        tiff.data(&gap);
+        let at = tiff.data(&preview);
+        let first = tiff.directory(
+            &[
+                (COMPRESSION, SHORT, vec![6]),
+                (JPEG_OFFSET, LONG, vec![at]),
+                (JPEG_LENGTH, LONG, vec![preview.len() as u32]),
+                (EXIF, LONG, vec![exif]),
+            ],
+            0,
+        );
+        let mut bytes = tiff.finish(first);
+        let size = bytes.len() as u64;
+        let locate = |bytes: &[u8], failing| locate(&Failing(bytes, failing), size);
+        let is_adobe_rgb = |raw: Option<Raw>| raw.unwrap().largest().adobe_rgb;
+        assert_eq!(locate(&bytes, 0..0).map(is_adobe_rgb), Ok(true));
+        for place in [exif, rules] {
+            let failing = u64::from(place)..u64::from(place) + 1;
+            assert_eq!(
+                locate(&bytes, failing).map(is_adobe_rgb),
+                Err(MediaError::Unavailable(io::ErrorKind::TimedOut))
+            );
+        }
+        // Damage in the same place is no reason to give up the preview.
+        bytes[exif as usize..exif as usize + 2].fill(0xff);
+        assert_eq!(locate(&bytes, 0..0).map(is_adobe_rgb), Ok(false));
     }
 
     #[test]
