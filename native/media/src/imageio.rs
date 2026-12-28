@@ -311,10 +311,10 @@ impl Drawing {
     };
 }
 
-/// The color space that an ICC profile describes, without what may follow it.
+/// The color space that an ICC profile describes. CoreGraphics ignores what follows
+/// it, and a wrong size in it, like ImageIO.
 pub fn color_space(profile: &[u8]) -> Option<CFRetained<CGColorSpace>> {
-    let size = u32::from_be_bytes(*profile.first_chunk()?) as usize;
-    let data = CFData::from_bytes(profile.get(..size).unwrap_or(profile));
+    let data = CFData::from_bytes(profile);
     // SAFETY: the data is a profile or is refused.
     unsafe { CGColorSpace::with_icc_data(Some(&data)) }
 }

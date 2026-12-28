@@ -400,9 +400,12 @@ fn a_raw_preview_profile_in_use_is_not_called_unusable() {
         profile
     };
     let padded = [&p3[..], &[0; 2]].concat();
+    let sized = |size: usize| [&(size as u32).to_be_bytes(), &p3[4..]].concat();
     let half = p3.len() / 2;
     let cases = [
         ("padding", vec![part(1, 1, &padded)]),
+        ("no size", vec![part(1, 1, &sized(0))]),
+        ("a short size", vec![part(1, 1, &sized(p3.len() - 4))]),
         ("intent", vec![part(1, 1, &changed(67))]),
         ("flags", vec![part(1, 1, &changed(47))]),
         ("identifier", vec![part(1, 1, &changed(84))]),
