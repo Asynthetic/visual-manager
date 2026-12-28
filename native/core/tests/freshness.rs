@@ -84,11 +84,14 @@ struct World {
     rev: u64,
     probe: Option<Failure>,
     decode: Option<Failure>,
+    /// Only from this size on.
+    from: u32,
 }
 const GOOD: fn(u64) -> World = |rev| World {
     rev,
     probe: None,
     decode: None,
+    from: 0,
 };
 fn read(job: &Job<Shown>, w: World, cached: bool) -> Outcome<Img> {
     let image = |side| Img { rev: w.rev, side };
@@ -114,8 +117,8 @@ fn read(job: &Job<Shown>, w: World, cached: bool) -> Outcome<Img> {
         },
         Work::Load(_) => Outcome::Missing,
         Work::Decode(side) => match w.decode {
-            Some(f) => Outcome::Failed(f),
-            None => Outcome::Decoded {
+            Some(f) if side >= w.from => Outcome::Failed(f),
+            _ => Outcome::Decoded {
                 fingerprint: fp(w.rev),
                 bytes: 100,
                 preview: image(side),
@@ -202,57 +205,57 @@ fn steady_files_settle() {
         (
             "probe unavailable",
             World {
-                rev: 1,
                 probe: Some(Failure::Unavailable),
                 decode: None,
+                ..GOOD(1)
             },
         ),
         (
             "probe changing",
             World {
-                rev: 1,
                 probe: Some(Failure::Changing),
                 decode: None,
+                ..GOOD(1)
             },
         ),
         (
             "probe corrupt",
             World {
-                rev: 1,
                 probe: Some(Failure::Corrupt),
                 decode: None,
+                ..GOOD(1)
             },
         ),
         (
             "decode unavailable",
             World {
-                rev: 1,
                 probe: None,
                 decode: Some(Failure::Unavailable),
+                ..GOOD(1)
             },
         ),
         (
             "decode changing",
             World {
-                rev: 1,
                 probe: None,
                 decode: Some(Failure::Changing),
+                ..GOOD(1)
             },
         ),
         (
             "decode crashed",
             World {
-                rev: 1,
                 probe: None,
                 decode: Some(Failure::Crashed),
+                ..GOOD(1)
             },
         ),
         (
             "decode corrupt",
             World {
-                rev: 1,
                 probe: None,
                 decode: Some(Failure::Corrupt),
+                ..GOOD(1)
             },
         ),
     ] {
@@ -413,7 +416,8 @@ fn world(r: &mut Rng, faults: usize, old: &[World]) -> World {
         if r.below(2) == 0 {
             w.probe = Some(f)
         } else {
-            w.decode = Some(f)
+            w.decode = Some(f);
+            w.from = [0, 0, 128, 512][r.below(4)];
         }
     }
     w
@@ -644,13 +648,10 @@ fn play(seed: u64, faults: usize, ends_good: bool, trace: bool) -> Option<String
                 };
                 return Some(format!("good file shows {kind}"));
             }
+        } else if w.probe.is_some_and(is_permanent) && image.is_some() {
+            return Some("a picture of what is no longer a picture".into());
         } else if w.probe.is_none()
-            && w.decode.is_some_and(|f| {
-                matches!(
-                    f,
-                    Failure::Corrupt | Failure::Unsupported | Failure::Crashed
-                )
-            })
+            && w.decode.is_some_and(is_permanent)
             && image.is_some_and(|i| i != w.rev)
         {
             return Some(format!(
@@ -660,6 +661,9 @@ fn play(seed: u64, faults: usize, ends_good: bool, trace: bool) -> Option<String
         }
     }
     None
+}
+fn is_permanent(failure: Failure) -> bool {
+    !matches!(failure, Failure::Unavailable | Failure::Changing)
 }
 fn hunt(faults: usize, ends_good: bool, seeds: u64) {
     let offset = std::env::var("OFFSET").map_or(0, |v| v.parse::<u64>().unwrap());
@@ -700,4 +704,243 @@ fn trace() {
         "{:?}",
         play(v("SEED"), v("FAULTS") as usize, v("GOOD") == 1, true)
     );
+}
+
+// From the second review, of the fixes for the first.
+
+/// Lets everything run, one job at a time. Returns how many there were.
+fn drain(p: &mut P, wanted: &[Demand<Shown>], w: World) -> usize {
+    let mut count = 0;
+    for _ in 0..4 {
+        frame(p, wanted);
+        while let Some(job) = p.dispatch() {
+            count += 1;
+            assert!(count < 200, "endless");
+            let outcome = read(&job, w, false);
+            complete(p, &job, outcome);
+        }
+    }
+    count
+}
+/// The large size is damaged and says so. Then something else takes the place of the file.
+#[test]
+fn the_picture_of_a_replaced_file_goes_away() {
+    for turns in [1, 2] {
+        let ab = pair();
+        let all = |pixels| ab.map(|shown| d(shown, pixels))[..turns].to_vec();
+        let mut p = P::new(LIMITS);
+        let damaged = World {
+            decode: Some(Failure::Corrupt),
+            from: 512,
+            ..GOOD(1)
+        };
+        drain(&mut p, &all(100.), damaged);
+        drain(&mut p, &all(1000.), damaged);
+        assert_eq!(p.failure(ab[0]), Some(Failure::Corrupt));
+        assert!(p.paint(ab[0], 1000.).is_some());
+        p.recheck();
+        let other = World {
+            probe: Some(Failure::Corrupt),
+            ..GOOD(2)
+        };
+        drain(&mut p, &all(1000.), other);
+        assert!(p.is_settled());
+        assert_eq!(p.paint(ab[0], 1000.), None, "{turns} turns");
+        assert_eq!(p.source(ab[0]), None);
+    }
+}
+/// It was unavailable. The next check comes while it is being written for a moment.
+#[test]
+fn every_check_has_attempts_of_its_own() {
+    let [a, _] = pair();
+    let wanted = [d(a, 100.)];
+    let mut p = P::new(LIMITS);
+    let away = World {
+        probe: Some(Failure::Unavailable),
+        ..GOOD(1)
+    };
+    drain(&mut p, &wanted, away);
+    assert_eq!(p.failure(a), Some(Failure::Unavailable));
+    p.recheck();
+    frame(&mut p, &wanted);
+    let job = p.dispatch().unwrap();
+    complete(&mut p, &job, Outcome::Failed(Failure::Changing));
+    drain(&mut p, &wanted, GOOD(2));
+    assert_eq!(p.paint(a, 100.).map(|image| image.rev), Some(2));
+}
+/// Each probe finds another revision, and each decoder that the file has changed.
+#[test]
+fn a_file_that_is_being_written_is_not_decoded_without_end() {
+    let [a, b] = pair();
+    for wanted in [vec![d(a, 1000.)], vec![d(a, 1000.), d(b, 1000.)]] {
+        let mut p = P::new(LIMITS);
+        frame(&mut p, &wanted);
+        let mut rev = 1;
+        while let Some(job) = p.dispatch() {
+            rev += 1;
+            assert!(rev < 20, "{} turns", wanted.len());
+            let world = World {
+                decode: Some(Failure::Changing),
+                ..GOOD(rev)
+            };
+            let outcome = read(&job, world, false);
+            complete(&mut p, &job, outcome);
+        }
+        assert_eq!(p.failure(a), Some(Failure::Changing));
+    }
+}
+/// Every second probe gets an answer, and no decoder ever does.
+#[test]
+fn a_disk_that_answers_now_and_then_is_left_alone() {
+    let [a, _] = pair();
+    let mut p = P::new(LIMITS);
+    frame(&mut p, &[d(a, 100.)]);
+    let (mut count, mut probes) = (0, 0);
+    while let Some(job) = p.dispatch() {
+        count += 1;
+        assert!(count < 20);
+        probes += usize::from(job.work == Work::Probe);
+        let outcome = match job.work == Work::Probe && probes % 2 == 1 {
+            true => read(&job, GOOD(1), false),
+            false => Outcome::Failed(Failure::Unavailable),
+        };
+        complete(&mut p, &job, outcome);
+    }
+}
+/// Both have a tiny picture. The large size of one fails before the other gets its turn.
+#[test]
+fn a_failed_size_does_not_keep_the_other_turn_blurred() {
+    let [a, b] = pair();
+    let mut p = P::new(LIMITS);
+    let damaged = World {
+        decode: Some(Failure::Corrupt),
+        from: 4096,
+        ..GOOD(1)
+    };
+    drain(&mut p, &[d(a, 16.), d(b, 16.)], damaged);
+    let selected = Demand {
+        selected: true,
+        ..d(a, 4000.)
+    };
+    drain(&mut p, &[selected, d(b, 250.)], damaged);
+    assert!(p.is_settled());
+    assert_eq!(p.paint(b, 250.).map(|image| image.side), Some(256));
+}
+/// Files that never change, each with a fault of its own or none, on disks with steady
+/// but different speeds. Returns how many jobs there were and what was wrong.
+fn rest(seed: u64) -> (usize, Option<&'static str>) {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut catalog = Catalog::default();
+    let mut files = Vec::new();
+    for i in 0..1 + r.below(3) {
+        let seen = catalog.observe(Observation {
+            locator: Locator::new(format!("/{i}").into()),
+            file_key: None,
+            revision: None,
+        });
+        let Reconciled::New { id, .. } = seen else {
+            panic!()
+        };
+        let fault = [
+            Failure::Unavailable,
+            Failure::Changing,
+            Failure::Corrupt,
+            Failure::Crashed,
+        ][r.below(4)];
+        let (probe, decode) = match r.below(6) {
+            0 => (Some(fault), None),
+            1 => (None, None),
+            _ => (None, Some(fault)),
+        };
+        let from = [0, 128, 512, 1024][r.below(4)];
+        let world = World {
+            probe,
+            decode,
+            from,
+            ..GOOD(1)
+        };
+        files.push((id, world, r.below(3) == 0));
+    }
+    let turns = 1 + r.below(4);
+    let mut wanted = Vec::new();
+    for (asset, ..) in &files {
+        for turn in Turn::ALL.into_iter().take(turns) {
+            let pixels = [30., 100., 250., 500., 1000., 4000.][r.below(6)];
+            let visible = r.below(6) > 0;
+            let asset = *asset;
+            wanted.push(Demand {
+                visible,
+                distance: r.below(1000) as f64,
+                ..d(Shown { asset, turn }, pixels)
+            });
+        }
+    }
+    let mut p = P::new(Limits {
+        jobs: 1 + r.below(6),
+        ..LIMITS
+    });
+    let latency: [usize; 12] = std::array::from_fn(|_| [1, 1, 2, 3, 7, 20][r.below(6)]);
+    let time = |job: &Job<Shown>| {
+        let work = match job.work {
+            Work::Probe => 0,
+            Work::Load(_) => 1,
+            Work::Decode(_) => 2,
+        };
+        latency[usize::from(job.asset.turn.degrees() / 90) * 3 + work]
+    };
+    let of = |asset| files.iter().find(|file| file.0 == asset).unwrap();
+    let (mut now, mut count) = (0, 0);
+    let mut running: Vec<(usize, Vec<Job<Shown>>)> = Vec::new();
+    frame(&mut p, &wanted);
+    loop {
+        loop {
+            let jobs = p.dispatch_batch();
+            if jobs.is_empty() {
+                break;
+            }
+            count += jobs.len();
+            running.push((now + jobs.iter().map(time).sum::<usize>(), jobs));
+        }
+        if count > 2_000 {
+            return (count, Some("endless"));
+        }
+        // The first of those that return next. `sort` keeps their order.
+        running.sort_by_key(|(at, _)| *at);
+        if running.is_empty() {
+            break;
+        }
+        let (at, jobs) = running.remove(0);
+        now = at;
+        p.pace(jobs.len(), Duration::from_micros(200 * jobs.len() as u64));
+        for job in jobs {
+            let &(_, world, cached) = of(job.asset.asset);
+            let outcome = read(&job, world, cached);
+            complete(&mut p, &job, outcome);
+        }
+        frame(&mut p, &wanted);
+    }
+    if !p.is_settled() {
+        return (count, Some("stuck"));
+    }
+    for demand in wanted.iter().filter(|demand| demand.visible) {
+        let &(_, world, _) = of(demand.asset.asset);
+        let (held, tier) = p.tiers(demand.asset);
+        let tier = tier.unwrap();
+        let works = world.probe.is_none() && (world.decode.is_none() || tier < world.from);
+        if works && held.last().is_none_or(|&held| held < tier) {
+            return (count, Some("blurred or blank"));
+        }
+    }
+    (count, None)
+}
+#[test]
+fn files_at_rest_settle_at_the_best_there_is() {
+    let offset = std::env::var("OFFSET").map_or(0, |v| v.parse::<u64>().unwrap());
+    let mut most = 0;
+    for seed in offset + 1..=offset + 10_000 {
+        let (jobs, wrong) = rest(seed);
+        assert_eq!(wrong, None, "seed {seed}, {jobs} jobs");
+        most = most.max(jobs);
+    }
+    assert!(most < 400, "{most} jobs");
 }
