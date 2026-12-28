@@ -3,8 +3,8 @@
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform,
-    CGPoint, CGRect, CGSize,
+    CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+    CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGDataProvider, CGImage,
@@ -252,7 +252,7 @@ impl Source {
         }?;
         let tagged = tagged(&image, drawing);
         let space = CGImage::color_space(Some(tagged.as_deref().unwrap_or(&image)))?;
-        Some(CGColorSpace::icc_data(Some(&space))?.to_vec())
+        icc_data(&space)
     }
 
     /// Decodes the primary image with its longest side at most `max_pixel`, either
@@ -309,6 +309,18 @@ impl Drawing {
         orientation: 1,
         adobe_rgb: false,
     };
+}
+
+/// The color space that an ICC profile describes, without what may follow it.
+pub fn color_space(profile: &[u8]) -> Option<CFRetained<CGColorSpace>> {
+    let size = u32::from_be_bytes(*profile.first_chunk()?) as usize;
+    let data = CFData::from_bytes(profile.get(..size).unwrap_or(profile));
+    // SAFETY: the data is a profile or is refused.
+    unsafe { CGColorSpace::with_icc_data(Some(&data)) }
+}
+
+pub fn icc_data(space: &CGColorSpace) -> Option<Vec<u8>> {
+    Some(CGColorSpace::icc_data(Some(space))?.to_vec())
 }
 
 /// The picture with the colors it has to be drawn in, unless it has them already.

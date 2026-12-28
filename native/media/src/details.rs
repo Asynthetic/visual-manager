@@ -18,7 +18,7 @@ use visual_manager_core::details::{
 
 use crate::{
     Format, HEADER_BYTES, MAX_SOURCE_PIXELS, MediaError, SHARED_BYTES,
-    imageio::Source,
+    imageio::{Source, color_space, icc_data},
     open, previews, proceed,
     raw::{self, Raw},
     read, supported,
@@ -132,30 +132,37 @@ fn preview_profile(
     cancelled: &AtomicBool,
 ) -> Result<Option<String>, MediaError> {
     let preview = raw.largest();
-    let mut start = Vec::new();
     for limit in [HEADER_BYTES, SHARED_BYTES] {
         file.seek(SeekFrom::Start(preview.offset))
             .map_err(unavailable)?;
-        start = read(file, preview.length.min(limit), || proceed(cancelled))?;
-        if has_jpeg_header(&start) || preview.length <= limit {
-            break;
+        let start = read(file, preview.length.min(limit), || proceed(cancelled))?;
+        let complete = preview.length <= limit;
+        if !has_jpeg_header(&start) && !complete {
+            // There might be a profile further on.
+            continue;
+        }
+        let own = icc_in_jpeg(&start);
+        let drawing = raw.drawing(preview, own.is_some());
+        let name = autoreleasepool(|_| {
+            // CoreGraphics shares a color space between profiles that mean the same.
+            // So it has to exist before the preview is opened.
+            let space = own.as_deref().and_then(color_space);
+            let used = Source::new(start).ok()?.profile(drawing)?;
+            let name = profile_name(&used);
+            Some(match own {
+                Some(_) if space.as_deref().and_then(icc_data).as_ref() != Some(&used) => {
+                    name.map(|name| format!("{name} (embedded profile not usable)"))
+                }
+                Some(_) => Some(name.unwrap_or_else(|| "Embedded, without a name".into())),
+                None => name,
+            })
+        });
+        // The last bytes read may be in the middle of what ImageIO needs.
+        if name.is_some() || complete {
+            return Ok(name.flatten());
         }
     }
-    if !has_jpeg_header(&start) && (start.len() as u64) < preview.length {
-        // There might be a profile further on.
-        return Ok(None);
-    }
-    let own = icc_in_jpeg(&start);
-    let drawing = raw.drawing(preview, own.is_some());
-    let used = autoreleasepool(|_| Source::new(start).ok()?.profile(drawing));
-    Ok(used.and_then(|used| {
-        let name = profile_name(&used);
-        match own {
-            Some(own) if own != used => Some(format!("{} (embedded profile not usable)", name?)),
-            Some(_) => Some(name.unwrap_or_else(|| "Embedded, without a name".into())),
-            None => name,
-        }
-    }))
+    Ok(None)
 }
 
 /// The camera's notes in a RAW or TIFF file.

@@ -387,3 +387,75 @@ fn a_profile_far_into_a_raw_preview_is_found_or_said_to_be_unknown() {
     preview.splice(pixels..pixels, filler.repeat(70));
     assert_eq!(named(&preview), None, "nothing is claimed about the rest");
 }
+
+/// CoreGraphics uses a profile of its own for one that means the same, so that the
+/// bytes differ.
+#[test]
+fn a_raw_preview_profile_in_use_is_not_called_unusable() {
+    let directory = Directory::new();
+    let p3 = display_p3();
+    let changed = |at: usize| {
+        let mut profile = p3.clone();
+        profile[at] ^= 1;
+        profile
+    };
+    let padded = [&p3[..], &[0; 2]].concat();
+    let half = p3.len() / 2;
+    let cases = [
+        ("padding", vec![part(1, 1, &padded)]),
+        ("intent", vec![part(1, 1, &changed(67))]),
+        ("flags", vec![part(1, 1, &changed(47))]),
+        ("identifier", vec![part(1, 1, &changed(84))]),
+        ("twice", vec![part(1, 1, &p3), part(1, 1, &p3)]),
+        (
+            "two parts",
+            vec![part(1, 2, &p3[..half]), part(2, 2, &p3[half..])],
+        ),
+    ];
+    for (what, segments) in cases {
+        let preview = red(600, 400, &segments);
+        let (name, color) = seen(&directory, "a.dng", &raw::dng(1, &[&preview], 3));
+        assert_eq!(name.as_deref(), Some("Display P3"), "{what}");
+        assert_eq!(color, [219, 43, 23], "{what}");
+    }
+}
+
+#[test]
+fn the_name_of_a_profile_does_not_depend_on_what_else_is_open() {
+    let directory = Directory::new();
+    // One letter of the copyright: macOS does not know this profile.
+    let mut own = display_p3();
+    own[340] ^= 1;
+    let mut other = own.clone();
+    other[67] ^= 1;
+    let preview = red(600, 400, &[part(1, 1, &own)]);
+    let path = directory.file("a.dng", raw::dng(1, &[&preview], 2));
+    let data = objc2_core_foundation::CFData::from_bytes(&other);
+    // SAFETY: the data is a whole profile.
+    let open = unsafe { CGColorSpace::with_icc_data(Some(&data)) }.unwrap();
+    assert_eq!(read(&path).profile.as_deref(), Some("Display P3"));
+    drop(open);
+    assert_eq!(read(&path).profile.as_deref(), Some("Display P3"));
+}
+
+#[test]
+fn a_raw_preview_whose_header_ends_after_the_first_read_is_described() {
+    let directory = Directory::new();
+    let plain = red(600, 400, &[]);
+    let pixels = plain.windows(2).position(|at| at == [0xff, 0xda]).unwrap();
+    for short in 1..=16 {
+        let mut missing = 256 * 1024 - short - pixels;
+        let mut filler = Vec::new();
+        while missing > 0 {
+            let size = if missing > 65_000 { 60_000 } else { missing };
+            filler.extend([0xff, 0xe3]);
+            filler.extend((size as u16 - 2).to_be_bytes());
+            filler.resize(filler.len() + size - 4, 0);
+            missing -= size;
+        }
+        let mut preview = plain.clone();
+        preview.splice(pixels..pixels, filler);
+        let path = directory.file("a.dng", raw::dng(1, &[&preview], 3));
+        assert_eq!(read(&path).profile.as_deref(), Some(ADOBE), "{short}");
+    }
+}
