@@ -1354,6 +1354,7 @@ fn summary(progress: &Progress) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::loader::raw_files;
     use gpui::{
         Entity, Modifiers, PinchEvent, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
         point, size,
@@ -2372,6 +2373,58 @@ pub mod tests {
         cx.simulate_keystrokes("secondary-z secondary-z");
         assert_eq!(count(cx).0, 12);
         assert!(!view.read_with(cx, |view, _| view.is_edited()));
+    }
+
+    #[gpui::test]
+    fn the_panel_says_what_a_raw_file_shows(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        let (preview, thumbnail) = (raw_files::jpeg(600, 400), raw_files::jpeg(160, 120));
+        for (name, preview) in [("a.arw", &preview), ("b.arw", &thumbnail)] {
+            let bytes = raw_files::arw(1, preview, &thumbnail);
+            fs::write(fixture.0.join(name), bytes).unwrap();
+        }
+        cx.update(|cx| cx.bind_keys(crate::desktop::key_bindings()));
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        cx.simulate_keystrokes("i");
+        for (name, expected) in [
+            (
+                "a.arw",
+                &[
+                    "Kind=ARW RAW",
+                    "RAW image=3968 × 2648",
+                    "Shown at most=600 × 400, a JPEG embedded in the file. The RAW is not",
+                    "Camera=Maker Model 1",
+                    "Color=sRGB IEC61966-2.1",
+                    "Loaded preview=",
+                ][..],
+            ),
+            (
+                "b.arw",
+                &["This RAW file has no embedded preview that can be shown"],
+            ),
+        ] {
+            let index = view.read_with(cx, |view, _| {
+                let objects = view.workspace.scene().objects();
+                let named = |id| view.locator(id).unwrap().display_name() == name;
+                objects.iter().position(|object| named(object.id)).unwrap()
+            });
+            choose_objects(&view, &[index], cx);
+            view.update(cx, |_, cx| cx.notify());
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let text = loop {
+                tick(cx);
+                let text = view.read_with(cx, |view, _| view.inspected_text());
+                if !text.contains("Reading…") {
+                    break text;
+                }
+                assert!(Instant::now() < deadline, "{text}");
+            };
+            for part in expected {
+                assert!(text.contains(part), "{part} is not in {text}");
+            }
+        }
     }
 
     #[gpui::test]
