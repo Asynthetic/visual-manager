@@ -465,8 +465,8 @@ impl WorkspaceView {
         self.load_previews(cx);
     }
 
-    /// Lets what is shown turned for the first time begin with what is known about
-    /// its file, and with a small picture if there is one.
+    /// Lets what is shown turned for the first time begin with a small picture, if
+    /// there is one of the same file.
     fn turn_previews(&mut self, wanted: &[Demand<Shown>]) {
         let new = wanted.iter().map(|demand| demand.asset);
         let new: Vec<_> = new.filter(|&shown| !self.previews.knows(shown)).collect();
@@ -576,12 +576,6 @@ impl WorkspaceView {
             let (width, height) = (source.width, source.height);
             self.workspace
                 .learn_size(&mut self.canvas, shown.asset, width, height);
-        }
-        // Its other turns may still be those of an older file.
-        if let Some(source) = self.previews.source(shown).copied() {
-            for other in shown.others() {
-                self.previews.outdate(other, source.fingerprint);
-            }
         }
         if changed {
             cx.notify();

@@ -117,16 +117,6 @@ fn frame(p: &mut Previews<Img, Shown>, wanted: &[Demand<Shown>]) {
 fn work(p: &mut Previews<Img, Shown>, rev: u64) {
     while let Some(j) = p.dispatch() {
         p.complete(j.id, read(&j, rev));
-        told(p, j.asset);
-    }
-}
-
-/// What `WorkspaceView::finish_preview` does.
-fn told(p: &mut Previews<Img, Shown>, s: Shown) {
-    if let Some(f) = p.source(s).map(|s| s.fingerprint) {
-        for o in s.others() {
-            p.outdate(o, f);
-        }
     }
 }
 
@@ -325,7 +315,6 @@ fn random_turns_respect_limits_and_settle() {
                         read(&j, r)
                     };
                     p.complete(j.id, o);
-                    told(&mut p, j.asset);
                 }
                 9 if rnd(10) == 0 => {
                     rev += 1;
@@ -346,7 +335,6 @@ fn random_turns_respect_limits_and_settle() {
         p.recheck();
         for (j, r) in running.drain(..) {
             p.complete(j.id, read(&j, r));
-            told(&mut p, j.asset);
         }
         for _ in 0..5 {
             frame(&mut p, &demands);
@@ -388,7 +376,6 @@ fn a_file_that_went_away_is_not_read_again_for_every_turn() {
             while let Some(job) = p.dispatch() {
                 jobs += 1;
                 p.complete(job.id, Outcome::Failed(Failure::Unavailable));
-                told(&mut p, right);
             }
         }
         assert!(jobs < 10, "{jobs}");
@@ -401,4 +388,429 @@ fn a_file_that_went_away_is_not_read_again_for_every_turn() {
         }
         assert_eq!(p.paint(right, 1000.).unwrap().rev, 2);
     }
+}
+
+fn turns(asset: AssetId) -> [Shown; 2] {
+    [Turn::None, Turn::Right].map(|turn| Shown { asset, turn })
+}
+
+/// A probe that finds a stored preview of the file as it was.
+fn found(job: &Job<Shown>, rev: u64) -> Outcome<Img> {
+    let side = job.side.min(256);
+    Outcome::Found {
+        source: source(rev),
+        side,
+        bytes: size(side),
+        preview: Img {
+            rev,
+            turn: job.asset.turn,
+            side,
+        },
+    }
+}
+
+fn done(p: &mut Previews<Img, Shown>, job: &Job<Shown>, outcome: Outcome<Img>) -> bool {
+    p.complete(job.id, outcome)
+}
+
+/// Runs everything that is left against this revision, frame by frame.
+fn finish(p: &mut Previews<Img, Shown>, wanted: &[Demand<Shown>], rev: u64) {
+    for _ in 0..4 {
+        frame(p, wanted);
+        work(p, rev);
+    }
+    frame(p, wanted);
+    assert!(p.is_settled());
+    let stats = p.stats();
+    assert_eq!((stats.running, stats.working_bytes), (0, 0));
+}
+
+fn painted(p: &mut Previews<Img, Shown>, shown: Shown) -> Option<u64> {
+    p.paint(shown, 100.).map(|image| image.rev)
+}
+
+/// As a reviewer of the whole campaign found it. Two workers, a warm cache, and no
+/// lack of anything.
+#[test]
+fn a_late_cache_hit_cannot_bring_back_the_file_as_it_was() {
+    let [none, right] = turns(assets(1)[0]);
+    let both = [d(none, 100.), d(right, 100.)];
+    let mut p = Previews::new(Limits { jobs: 2, ..LIMITS });
+    frame(&mut p, &both);
+    let (new, old) = (p.dispatch().unwrap(), p.dispatch().unwrap());
+    assert_eq!((new.work, old.work), (Work::Probe, Work::Probe));
+    let (first, late) = (new.asset, old.asset);
+    let outcome = read(&new, 2);
+    done(&mut p, &new, outcome);
+    let decode = p.dispatch().unwrap();
+    assert_eq!((decode.asset, decode.work), (first, Work::Decode(128)));
+    let outcome = read(&decode, 2);
+    assert!(done(&mut p, &decode, outcome));
+    assert_eq!(painted(&mut p, first), Some(2));
+
+    let outcome = found(&old, 1);
+    assert!(!done(&mut p, &old, outcome), "nothing new to show");
+    assert_eq!(p.source(first), Some(&source(2)));
+    assert_eq!(p.source(late), Some(&source(2)));
+    frame(&mut p, &both);
+    assert_eq!(painted(&mut p, first), Some(2));
+    assert_ne!(painted(&mut p, late), Some(1));
+    assert!(!p.is_settled(), "one of the two was wrong");
+    finish(&mut p, &both, 2);
+    assert_eq!([none, right].map(|it| painted(&mut p, it)), [Some(2); 2]);
+}
+
+/// The same order of events, but the late one was the last to look at the file.
+#[test]
+fn a_late_result_that_is_newer_is_not_lost() {
+    let [none, right] = turns(assets(1)[0]);
+    let both = [d(none, 100.), d(right, 100.)];
+    let mut p = Previews::new(Limits { jobs: 2, ..LIMITS });
+    frame(&mut p, &both);
+    let (a, b) = (p.dispatch().unwrap(), p.dispatch().unwrap());
+    let outcome = read(&a, 1);
+    done(&mut p, &a, outcome);
+    let decode = p.dispatch().unwrap();
+    let outcome = read(&decode, 1);
+    done(&mut p, &decode, outcome);
+    let outcome = found(&b, 2);
+    done(&mut p, &b, outcome);
+    assert!(!p.is_settled());
+    finish(&mut p, &both, 2);
+    assert_eq!([none, right].map(|it| painted(&mut p, it)), [Some(2); 2]);
+}
+
+/// A decoder that began with the file as it was returns after the replacement is on
+/// screen, in either of the two turns.
+#[test]
+fn a_late_decode_cannot_bring_back_the_file_as_it_was() {
+    for index in [0, 1] {
+        let both = turns(assets(1)[0]);
+        let (slow, quick) = (both[index], both[1 - index]);
+        let mut p = Previews::new(LIMITS);
+        let small = both.map(|it| d(it, 100.));
+        frame(&mut p, &small);
+        work(&mut p, 1);
+        frame(&mut p, &[d(slow, 500.)]);
+        let old = p.dispatch().unwrap();
+        assert_eq!((old.asset, old.work), (slow, Work::Decode(512)));
+
+        p.recheck();
+        let wanted = [d(slow, 500.), d(quick, 100.)];
+        frame(&mut p, &wanted);
+        work(&mut p, 2);
+        assert_eq!(painted(&mut p, quick), Some(2));
+        assert!(!old.cancelled.load(Ordering::Relaxed), "still wanted");
+        let outcome = read(&old, 1);
+        done(&mut p, &old, outcome);
+        frame(&mut p, &wanted);
+        assert_eq!(painted(&mut p, quick), Some(2));
+        assert_eq!(p.source(slow), Some(&source(2)));
+        assert!(!p.is_settled());
+        finish(&mut p, &wanted, 2);
+        assert_eq!(both.map(|it| painted(&mut p, it)), [Some(2); 2]);
+    }
+}
+
+/// An answer about the file as it was comes back while the file is checked again.
+#[test]
+fn a_late_unchanged_does_not_count_for_a_replacement() {
+    let [none, right] = turns(assets(1)[0]);
+    let both = [d(none, 100.), d(right, 100.)];
+    let mut p = Previews::new(LIMITS);
+    frame(&mut p, &both);
+    work(&mut p, 1);
+    p.recheck();
+    frame(&mut p, &both);
+    let (a, b) = (p.dispatch().unwrap(), p.dispatch().unwrap());
+    assert_eq!(b.source, Some(source(1)));
+    let outcome = read(&a, 2);
+    done(&mut p, &a, outcome);
+    done(&mut p, &b, Outcome::Unchanged);
+    assert_eq!(p.source(none), Some(&source(2)));
+    assert_eq!(p.source(right), Some(&source(2)));
+    finish(&mut p, &both, 2);
+    assert_eq!([none, right].map(|it| painted(&mut p, it)), [Some(2); 2]);
+}
+
+/// What was read before the file went away does not bring it back, and a late
+/// failure does not hide the file that came in its place.
+#[test]
+fn late_failures_and_late_successes_are_looked_into() {
+    for failure in [Failure::Unavailable, Failure::Unsupported] {
+        let [none, right] = turns(assets(1)[0]);
+        let both = [d(none, 100.), d(right, 100.)];
+        let mut p = Previews::new(LIMITS);
+        frame(&mut p, &both);
+        let (a, b) = (p.dispatch().unwrap(), p.dispatch().unwrap());
+        done(&mut p, &a, Outcome::Failed(failure));
+        while p.failure(a.asset).is_none() {
+            let again = p.dispatch().unwrap();
+            assert_eq!(again.asset, a.asset);
+            done(&mut p, &again, Outcome::Failed(failure));
+        }
+        let outcome = found(&b, 1);
+        done(&mut p, &b, outcome);
+        let mut looked = 0;
+        while let Some(job) = p.dispatch() {
+            assert_eq!(job.work, Work::Probe);
+            done(&mut p, &job, Outcome::Failed(failure));
+            looked += 1;
+            assert!(looked < 10, "never ends");
+        }
+        assert!(looked > 0);
+        for it in [none, right] {
+            assert_eq!(p.failure(it), Some(failure));
+        }
+        assert!(p.is_settled());
+
+        // It is there again, and one job had still looked while it was not.
+        p.recheck();
+        frame(&mut p, &both);
+        let (a, b) = (p.dispatch().unwrap(), p.dispatch().unwrap());
+        let outcome = read(&a, 2);
+        done(&mut p, &a, outcome);
+        done(&mut p, &b, Outcome::Failed(failure));
+        assert_eq!(p.failure(a.asset), None);
+        finish(&mut p, &both, 2);
+        assert_eq!([none, right].map(|it| painted(&mut p, it)), [Some(2); 2]);
+    }
+}
+
+/// Fingerprints are compared, never ordered: a copy from a backup is older than
+/// what it replaces.
+#[test]
+fn every_later_revision_counts_even_one_with_an_older_date() {
+    let [none, right] = turns(assets(1)[0]);
+    let both = [d(none, 100.), d(right, 100.)];
+    let mut p = Previews::new(LIMITS);
+    for rev in [5, 6, 3, 9, 1] {
+        p.recheck();
+        finish(&mut p, &both, rev);
+        assert_eq!([none, right].map(|it| painted(&mut p, it)), [Some(rev); 2]);
+    }
+}
+
+/// One file in all four turns needs one look, whichever of them asks.
+#[test]
+fn a_file_that_has_not_changed_is_checked_once_for_all_its_turns() {
+    let asset = assets(1)[0];
+    let all = Turn::ALL.map(|turn| d(Shown { asset, turn }, 100.));
+    let mut p = Previews::new(Limits { jobs: 1, ..LIMITS });
+    finish(&mut p, &all, 1);
+    let before = p.stats();
+    p.recheck();
+    finish(&mut p, &all, 1);
+    let after = p.stats();
+    assert_eq!(after.probes, before.probes + 1);
+    assert_eq!((after.decodes, after.loads), (before.decodes, before.loads));
+}
+
+/// Jobs that are no longer wanted hold their memory and thread until they return.
+/// Whatever they return changes nothing, and everything is free afterwards.
+#[test]
+fn obsolete_jobs_give_back_what_they_had() {
+    let ids = assets(2);
+    let [none, right] = turns(ids[0]);
+    let mut p = Previews::new(LIMITS);
+    let both = [d(none, 100.), d(right, 100.)];
+    frame(&mut p, &both);
+    work(&mut p, 1);
+    frame(&mut p, &[d(none, 1000.), d(right, 1000.)]);
+    let old: Vec<_> = std::iter::from_fn(|| p.dispatch()).collect();
+    assert_eq!(old.len(), 2);
+    let reserved = p.stats().working_bytes;
+    assert!(reserved > 0);
+    frame(&mut p, &[]);
+    assert!(old.iter().all(|job| job.cancelled.load(Ordering::Relaxed)));
+    assert_eq!(
+        (p.stats().abandoned, p.stats().working_bytes),
+        (2, reserved)
+    );
+    p.recheck();
+    frame(&mut p, &both);
+    work(&mut p, 2);
+    for job in &old {
+        let outcome = read(job, 1);
+        assert!(!done(&mut p, job, outcome));
+    }
+    let stats = p.stats();
+    assert_eq!(
+        (stats.running, stats.abandoned, stats.working_bytes),
+        (0, 0, 0)
+    );
+    finish(&mut p, &both, 2);
+    assert_eq!([none, right].map(|it| painted(&mut p, it)), [Some(2); 2]);
+}
+
+/// Each job looks at the file at some moment between its start and its return, and
+/// returns whenever it likes. Whatever the order: no picture ever becomes older, and
+/// when everything is quiet, all turns show the newest revision that any job has
+/// seen.
+#[test]
+fn no_order_of_events_brings_back_an_older_revision() {
+    for seed in 1..=4_000_u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut random = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 20) % limit as u64) as usize
+        };
+        let asset = assets(1)[0];
+        let mut p = Previews::new(Limits {
+            jobs: 1 + random(4),
+            threads: 6,
+            ..LIMITS
+        });
+        let (mut rev, mut seen) = (1, 0);
+        let mut wanted: Vec<Demand<Shown>> = Vec::new();
+        let mut shown = [0; 4];
+        let mut running: Vec<(Job<Shown>, Option<Outcome<Img>>)> = Vec::new();
+        for step in 0..120 {
+            // Towards the end nothing new begins, and all jobs return.
+            let event = if step < 80 { random(9) } else { 4 + random(3) };
+            match event {
+                0 => rev += 1,
+                1 => p.recheck(),
+                2 => {
+                    let pixels = [60., 100., 500.][random(3)];
+                    let turns = Turn::ALL.into_iter().filter(|_| random(3) > 0);
+                    wanted = turns.map(|turn| d(Shown { asset, turn }, pixels)).collect();
+                }
+                3 | 4 => {
+                    if let Some(job) = p.dispatch() {
+                        running.push((job, None));
+                    }
+                }
+                5 if !running.is_empty() => {
+                    let index = random(running.len());
+                    let (job, outcome) = &mut running[index];
+                    outcome.get_or_insert_with(|| match (job.work, random(3)) {
+                        (Work::Probe, 0) if job.source.is_none() => found(job, rev),
+                        _ => read(job, rev),
+                    });
+                }
+                _ if !running.is_empty() => {
+                    let index = random(running.len());
+                    let (job, outcome) = running.swap_remove(index);
+                    let outcome = outcome.unwrap_or_else(|| read(&job, rev));
+                    seen = seen.max(match &outcome {
+                        Outcome::Probed(source) | Outcome::Found { source, .. } => {
+                            source.fingerprint.modified_ns as u64
+                        }
+                        Outcome::Decoded { fingerprint, .. } => fingerprint.modified_ns as u64,
+                        Outcome::Unchanged => job.source.unwrap().fingerprint.modified_ns as u64,
+                        _ => 0,
+                    });
+                    done(&mut p, &job, outcome);
+                }
+                _ => {}
+            }
+            frame(&mut p, &wanted);
+            let mut now = Vec::new();
+            for it in &wanted {
+                let index = Turn::ALL.iter().position(|&turn| turn == it.asset.turn);
+                let last = &mut shown[index.unwrap()];
+                let image = p.paint(it.asset, it.pixels).copied();
+                let image = image.map_or(0, |image| image.rev);
+                assert!(
+                    image >= *last,
+                    "seed {seed}, step {step}: {image} after {last}"
+                );
+                *last = image;
+                now.push(image);
+            }
+            if p.is_settled() {
+                let agree = now.iter().all(|&image| image == now[0]);
+                assert!(agree, "seed {seed}, step {step}: settled on {now:?}");
+            }
+        }
+        // The file rests now, and nobody asks for another check.
+        while let Some((job, outcome)) = running.pop() {
+            let outcome = outcome.unwrap_or_else(|| read(&job, rev));
+            done(&mut p, &job, outcome);
+        }
+        finish(&mut p, &wanted, rev);
+        for it in &wanted {
+            let image = p.paint(it.asset, it.pixels).unwrap().rev;
+            assert!(
+                (seen..=rev).contains(&image),
+                "seed {seed}: {image}, {seen}, {rev}"
+            );
+        }
+    }
+}
+
+/// Three jobs overlap. One has seen a newer file, and another that agrees with what
+/// is shown returns last. That one is older than the disagreement, so it settles
+/// nothing.
+#[test]
+fn an_older_job_does_not_settle_a_disagreement() {
+    let asset = assets(1)[0];
+    let all = Turn::ALL.map(|turn| d(Shown { asset, turn }, 100.));
+    let mut p = Previews::new(LIMITS);
+    frame(&mut p, &all[..3]);
+    let jobs: Vec<_> = std::iter::from_fn(|| p.dispatch()).collect();
+    assert_eq!(jobs.len(), 3);
+    for (job, rev) in jobs.iter().zip([1, 2, 1]) {
+        let outcome = found(job, rev);
+        done(&mut p, job, outcome);
+    }
+    assert_eq!(p.source(all[0].asset), Some(&source(1)));
+    assert!(!p.is_settled());
+    let job = p.dispatch().unwrap();
+    assert_eq!(job.work, Work::Probe);
+    let outcome = read(&job, 2);
+    done(&mut p, &job, outcome);
+    finish(&mut p, &all[..3], 2);
+    assert_eq!(painted(&mut p, all[2].asset), Some(2));
+}
+
+/// An answer to an earlier check neither undoes a later one nor speaks for a file
+/// that has been replaced.
+#[test]
+fn an_answer_counts_for_what_was_asked() {
+    let both = turns(assets(1)[0]).map(|it| d(it, 100.));
+    let mut p = Previews::new(LIMITS);
+    finish(&mut p, &both, 1);
+    p.recheck();
+    frame(&mut p, &both);
+    let early = p.dispatch().unwrap();
+    p.recheck();
+    let late = p.dispatch().unwrap();
+    done(&mut p, &late, Outcome::Unchanged);
+    done(&mut p, &early, Outcome::Unchanged);
+    assert!(p.is_settled() && p.dispatch().is_none(), "checked already");
+
+    p.recheck();
+    frame(&mut p, &both);
+    let (a, b) = (p.dispatch().unwrap(), p.dispatch().unwrap());
+    let outcome = read(&a, 2);
+    done(&mut p, &a, outcome);
+    done(&mut p, &b, Outcome::Unchanged);
+    let next = p.dispatch().unwrap();
+    assert_eq!(next.work, Work::Probe, "one of the two was wrong");
+}
+
+/// A decoder has given up on this revision. That it is still the same is no reason
+/// to try again, unless somebody asked after that.
+#[test]
+fn a_late_probe_does_not_forget_a_failure() {
+    let both = turns(assets(1)[0]).map(|it| d(it, 100.));
+    let mut p = Previews::<Img, Shown>::new(LIMITS);
+    frame(&mut p, &both);
+    let (a, b) = (p.dispatch().unwrap(), p.dispatch().unwrap());
+    let outcome = read(&a, 1);
+    done(&mut p, &a, outcome);
+    let decode = p.dispatch().unwrap();
+    assert_eq!(decode.work, Work::Decode(128));
+    done(&mut p, &decode, Outcome::Failed(Failure::Corrupt));
+    let outcome = read(&b, 1);
+    done(&mut p, &b, outcome);
+    assert_eq!(p.failure(b.asset), Some(Failure::Corrupt));
+    assert!(p.is_settled() && p.dispatch().is_none());
+    p.recheck();
+    finish(&mut p, &both, 1);
+    assert_eq!(p.failure(b.asset), None);
 }
