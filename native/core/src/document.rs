@@ -763,6 +763,51 @@ impl Document {
         }
     }
 
+    /// Whether all work in another version of a document is in this one as well, so
+    /// that the other is not needed. Says no in doubt: an offer too many is better
+    /// than lost work.
+    pub fn has_work_of(&self, other: &Self) -> bool {
+        // All fields are named here, so that nobody forgets a new one.
+        let Self {
+            id,
+            next_key: _,
+            next_slot: _,
+            view: _,
+            root,
+            volumes: _,
+            assets,
+            objects,
+            links,
+            extra,
+            view_extra,
+            root_extra,
+            record_extra,
+        } = self;
+        let same = |(asset, other): (&Asset, &Asset)| {
+            let Asset {
+                key,
+                locator,
+                revision,
+                pixels: _,
+                flagged,
+            } = asset;
+            *key == other.key
+                && *locator == other.locator
+                && *revision == other.revision
+                && *flagged == other.flagged
+        };
+        *id == other.id
+            && *root == other.root
+            && assets.len() == other.assets.len()
+            && assets.iter().zip(&other.assets).all(same)
+            && *objects == other.objects
+            && *links == other.links
+            && *extra == other.extra
+            && *view_extra == other.view_extra
+            && *root_extra == other.root_extra
+            && *record_extra == other.record_extra
+    }
+
     /// What both reading and writing insist on, so that a document which was
     /// saved can always be opened.
     pub fn check(&self) -> Result<(), DocumentError> {
@@ -1048,5 +1093,109 @@ mod tests {
         let start = format!(r#"{{"format":"{FORMAT}","#);
         let input = io::Read::chain(start.as_bytes(), Failing);
         assert!(stated_version(input).is_err());
+    }
+
+    /// Errs towards offering too much. A field that is not compared has to be listed
+    /// here as well as in [`Document::has_work_of`].
+    #[test]
+    fn work_is_the_same_only_if_every_field_of_it_is() {
+        let extra = |value: u64| Extra::from_iter([("new".into(), value.into())]);
+        let asset = |key, path: &str| Asset {
+            key: Key(key),
+            locator: Locator::new(path.into()),
+            revision: Some(Revision {
+                file: Some(1),
+                size: 2,
+                modified_ns: 3,
+            }),
+            pixels: None,
+            flagged: false,
+        };
+        let object = |key, asset| Object {
+            key: Key(key),
+            asset: Key(asset),
+            bounds: Rect::new(0., 0., 1., 1.),
+            settled: true,
+            turn: Turn::None,
+        };
+        let mut whole = Document::new();
+        whole.next_key = 10;
+        whole.root = Some(Root {
+            path: "/p".into(),
+            scan: false,
+        });
+        whole.assets = vec![asset(1, "/p/a"), asset(2, "/p/b")];
+        whole.objects = vec![object(3, 1), object(4, 2)];
+        whole.links = vec![Link {
+            id: Key(5),
+            kind: "k".into(),
+            members: vec![Member {
+                asset: Key(1),
+                role: "r".into(),
+                extra: extra(1),
+            }],
+            extra: extra(1),
+        }];
+        whole.extra = extra(1);
+        whole.root_extra = extra(1);
+        whole.view_extra = extra(1);
+        whole.record_extra = HashMap::from([(Key(1), extra(1))]);
+        assert!(whole.has_work_of(&whole.clone()));
+
+        type Change = fn(&mut Document);
+        let work: &[Change] = &[
+            |d| d.id = DocumentId(1),
+            |d| d.root = None,
+            |d| d.root.as_mut().unwrap().path = "/q".into(),
+            |d| d.root.as_mut().unwrap().scan = true,
+            |d| d.assets.truncate(1),
+            |d| d.assets.swap(0, 1),
+            |d| d.assets[1].key = Key(7),
+            |d| d.assets[1].locator = Locator::new("/p/c".into()),
+            |d| d.assets[1].revision = None,
+            |d| d.assets[1].revision.as_mut().unwrap().file = None,
+            |d| d.assets[1].revision.as_mut().unwrap().size = 9,
+            |d| d.assets[1].revision.as_mut().unwrap().modified_ns = 9,
+            |d| d.assets[1].flagged = true,
+            |d| d.objects.truncate(1),
+            |d| d.objects.swap(0, 1),
+            |d| d.objects[1].key = Key(7),
+            |d| d.objects[1].asset = Key(1),
+            |d| d.objects[1].bounds.origin.x = 0.5,
+            |d| d.objects[1].settled = false,
+            |d| d.objects[1].turn = Turn::from_degrees(90).unwrap(),
+            |d| d.links.clear(),
+            |d| d.links[0].id = Key(7),
+            |d| d.links[0].kind = "l".into(),
+            |d| d.links[0].members[0].asset = Key(2),
+            |d| d.links[0].members[0].role = "s".into(),
+            |d| d.links[0].members[0].extra.clear(),
+            |d| d.links[0].extra.clear(),
+            |d| d.extra.clear(),
+            |d| d.root_extra.clear(),
+            |d| d.view_extra.clear(),
+            |d| d.record_extra.clear(),
+        ];
+        // These come back by themselves, and do not count as unsaved work either.
+        let rest: &[Change] = &[
+            |d| {
+                d.view = Some(View {
+                    center: Point { x: 1., y: 1. },
+                    zoom: 2.,
+                });
+            },
+            |d| d.volumes.push("/disk".into()),
+            |d| d.next_key += 1,
+            |d| d.next_slot += 1,
+            |d| d.assets[1].pixels = Some((1, 2)),
+        ];
+        for (changes, same) in [(work, false), (rest, true)] {
+            for (index, change) in changes.iter().enumerate() {
+                let mut other = whole.clone();
+                change(&mut other);
+                assert_eq!(whole.has_work_of(&other), same, "{same} {index}");
+                assert_eq!(other.has_work_of(&whole), same, "{same} {index}");
+            }
+        }
     }
 }

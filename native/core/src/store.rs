@@ -566,6 +566,15 @@ fn has_no_locks(error: &io::Error) -> bool {
     is_unsupported(error)
 }
 
+/// Makes a file and its name outlast a power failure, as far as the volume can.
+pub(crate) fn settle(path: &Path) -> io::Result<()> {
+    sync(&File::open(path)?)?;
+    match sync_folder(path.parent().unwrap_or(Path::new("/"))) {
+        Err(error) if is_unsupported(&error) => Ok(()),
+        result => result,
+    }
+}
+
 #[cfg(unix)]
 fn sync_folder(folder: &Path) -> io::Result<()> {
     File::open(folder)?.sync_all()

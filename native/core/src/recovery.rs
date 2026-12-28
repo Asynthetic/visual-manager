@@ -4,12 +4,17 @@
 //! saved. Each running app keeps one lock file open, and the names of its copies
 //! begin with the name of that lock. A copy whose lock is free belongs to an app
 //! that ended without saving or discarding it.
+//!
+//! Such an app may have saved the work all the same: the save was still running, or
+//! nobody knew whether it would outlast a power failure. [`unsaved`] finds out.
 
 use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::mpsc::channel,
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde_json::{Value, json};
@@ -17,10 +22,10 @@ use serde_json::{Value, json};
 use crate::{
     document::{self, Document, DocumentId, EXTENSION},
     identity::Revision,
-    store::{self, LoadError, Replace, SaveError},
+    store::{self, Contents, LoadError, Replace, SaveError},
 };
 
-/// Copies of earlier sessions that are kept, newest first.
+/// Copies of earlier sessions with unsaved work that are kept, newest first.
 const MOST_ABANDONED: usize = 10;
 const OLDEST: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const LOCK: &str = "lock";
@@ -59,7 +64,7 @@ pub struct Abandoned {
 }
 
 impl Recovery {
-    /// Prepares the folder and removes copies that are old or too many.
+    /// Prepares the folder and removes copies that are old.
     pub fn open(folder: PathBuf) -> io::Result<Self> {
         create_private(&folder)?;
         let _turn = take_turn(&folder)?;
@@ -76,9 +81,9 @@ impl Recovery {
             current: None,
         };
         let now = SystemTime::now();
-        for (index, copy) in recovery.ended().into_iter().enumerate() {
+        for copy in recovery.ended() {
             let age = now.duration_since(copy.written).unwrap_or_default();
-            if index >= MOST_ABANDONED || age > OLDEST {
+            if age > OLDEST {
                 let _ = fs::remove_file(copy.path);
             }
         }
@@ -199,9 +204,76 @@ fn take_turn(folder: &Path) -> io::Result<File> {
     Ok(turn)
 }
 
+/// Those of the copies, newest first, whose work is not in its file, and forgets the
+/// others. Of more than ten that have such work, the oldest are forgotten too. A
+/// copy that could not be compared within this time is kept. Blocks for that long at
+/// most, even if a disk does not answer.
+pub fn unsaved(copies: Vec<Abandoned>, patience: Duration) -> Vec<Abandoned> {
+    sift(copies, patience, is_saved)
+}
+
+fn sift(
+    copies: Vec<Abandoned>,
+    patience: Duration,
+    is_saved: impl Fn(&Abandoned) -> bool + Send + 'static,
+) -> Vec<Abandoned> {
+    let deadline = Instant::now() + patience;
+    let (sender, answers) = channel();
+    let compared = copies.clone();
+    let compare = move || {
+        for copy in compared {
+            // Nobody listens any more once the time is over.
+            if sender.send(is_saved(&copy)).is_err() {
+                break;
+            }
+        }
+    };
+    let thread = thread::Builder::new().name("vm-compare".into());
+    if thread.spawn(compare).is_err() {
+        return copies;
+    }
+    let mut unsaved = 0;
+    let is_needed = |copy: &Abandoned| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match answers.recv_timeout(left) {
+            Ok(false) if unsaved < MOST_ABANDONED => {
+                unsaved += 1;
+                true
+            }
+            Ok(_) => {
+                forget(copy);
+                false
+            }
+            Err(_) => true,
+        }
+    };
+    let mut copies = copies;
+    copies.retain(is_needed);
+    copies
+}
+
+/// Whether the file that a copy belongs to has its work, and will keep it.
+fn is_saved(copy: &Abandoned) -> bool {
+    // Without asking where the media is now, which may be on a disk that is gone.
+    let parse = |contents: &Contents| Ok(document::parse(&contents.bytes)?.resolve(None));
+    let compare = || {
+        let (work, origin) = read_with(copy, parse).ok()?;
+        let file = store::read(&origin?.path).ok()?;
+        Some(parse(&file).ok()?.has_work_of(&work) && store::settle(&file.path).is_ok())
+    };
+    compare().unwrap_or(false)
+}
+
 /// Reads a copy and where its workspace had been saved, if anywhere.
 pub fn read(copy: &Abandoned) -> Result<(Document, Option<Origin>), LoadError> {
-    let mut document = store::open(&store::read(&copy.path)?)?;
+    read_with(copy, store::open)
+}
+
+fn read_with(
+    copy: &Abandoned,
+    open: impl Fn(&Contents) -> Result<Document, LoadError>,
+) -> Result<(Document, Option<Origin>), LoadError> {
+    let mut document = open(&store::read(&copy.path)?)?;
     let origin = document.extra.remove(FIELD).and_then(|mut origin| {
         let fields = origin.as_object_mut();
         if let Some(kept) = fields.and_then(|fields| fields.remove(KEPT)) {
@@ -258,6 +330,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    const PATIENCE: Duration = Duration::from_secs(20);
+
     struct Folder(PathBuf);
 
     impl Folder {
@@ -272,6 +346,15 @@ mod tests {
 
         fn open(&self) -> Recovery {
             Recovery::open(self.0.clone()).unwrap()
+        }
+
+        /// Leaves a copy as if its app had crashed that long ago.
+        fn abandon(&self, document: Document, origin: Option<&Origin>, age: Duration) {
+            let mut session = self.open();
+            session.write(document, origin).unwrap();
+            let path = session.current.as_ref().unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
         }
 
         /// Without the file that is always there.
@@ -339,24 +422,23 @@ mod tests {
         let folder = Folder::new();
         let mut newest = Vec::new();
         for index in 0..MOST_ABANDONED + 3 {
-            let mut recovery = folder.open();
             let document = Document::new();
             newest.push(document.id);
-            recovery.write(document, None).unwrap();
             // Two seconds apart, with the first one far too old.
             let age = match index {
                 0 => OLDEST + Duration::from_secs(60),
                 _ => Duration::from_secs(1000 - 2 * index as u64),
             };
-            let path = recovery.current.as_ref().unwrap();
-            let file = File::options().write(true).open(path).unwrap();
-            file.set_modified(SystemTime::now() - age).unwrap();
+            folder.abandon(document, None, age);
         }
         for name in ["notes.txt", "x-y.vmanager", "short.lock"] {
             fs::write(folder.0.join(name), "").unwrap();
         }
+        let copies = folder.open().abandoned();
+        assert_eq!(copies.len(), MOST_ABANDONED + 2, "none that is recent");
+        let left = unsaved(copies, PATIENCE);
         let recovery = folder.open();
-        let left = recovery.abandoned();
+        assert_eq!(recovery.abandoned(), left);
         let left: Vec<_> = left.iter().map(|copy| read(copy).unwrap().0.id).collect();
         newest.reverse();
         assert_eq!(left, newest[..MOST_ABANDONED]);
@@ -464,6 +546,113 @@ mod tests {
         let copies = folder.open().abandoned();
         assert_eq!(copies.len(), 1);
         assert_eq!(read(&copies[0]).unwrap().0, left);
+    }
+
+    /// A document with one file of a folder that does not exist, and where it is saved.
+    fn work(folder: &Folder, name: &str) -> (Document, Origin) {
+        let mut document = Document::new();
+        document.root = Some(document::Root {
+            path: "/no/such/media".into(),
+            scan: false,
+        });
+        document.assets.push(document::Asset {
+            key: document::Key(1),
+            locator: crate::identity::Locator::new("/no/such/media/a.jpg".into()),
+            revision: None,
+            pixels: None,
+            flagged: false,
+        });
+        document.next_key = 2;
+        let path = folder.0.join(name);
+        let origin = Origin {
+            path,
+            revision: None,
+        };
+        (document, origin)
+    }
+
+    #[test]
+    fn only_work_that_is_not_in_its_file_is_unsaved() {
+        type Change = fn(&mut Document, &Path);
+        let cases: [(&str, bool, Change); 7] = [
+            ("the same", true, |_, _| {}),
+            ("seen in another way", true, |document, _| {
+                document.assets[0].pixels = Some((3, 4));
+                document.view = Some(document::View {
+                    center: crate::geometry::Point { x: 1., y: 2. },
+                    zoom: 3.,
+                });
+            }),
+            ("edited since", false, |document, _| {
+                document.assets[0].flagged = true
+            }),
+            ("another document", false, |document, _| {
+                document.id = DocumentId::random()
+            }),
+            ("no file", false, |_, path| fs::remove_file(path).unwrap()),
+            ("damaged", false, |_, path| {
+                let bytes = fs::read(path).unwrap();
+                fs::write(path, &bytes[..bytes.len() - 1]).unwrap();
+            }),
+            ("something else", false, |_, path| {
+                fs::write(path, "a photo").unwrap()
+            }),
+        ];
+        for (name, is_saved, change) in cases {
+            let (files, folder) = (Folder::new(), Folder::new());
+            fs::create_dir(&files.0).unwrap();
+            let (mut document, origin) = work(&files, "a.vmanager");
+            document.extra.insert(FIELD.into(), json!("mine"));
+            store::save(&document, &origin.path, Replace::Nothing).unwrap();
+            change(&mut document, &origin.path);
+            folder.abandon(document, Some(&origin), Duration::ZERO);
+            fs::write(folder.0.join("notes.txt"), "").unwrap();
+            let copies = folder.open().abandoned();
+            let left = unsaved(copies.clone(), PATIENCE);
+            assert_eq!(left.is_empty(), is_saved, "{name}");
+            assert_eq!(copies[0].path.exists(), !is_saved, "{name}");
+            assert!(folder.0.join("notes.txt").exists());
+        }
+        // Work that has never had a file.
+        let folder = Folder::new();
+        folder.abandon(Document::new(), None, Duration::ZERO);
+        assert_eq!(unsaved(folder.open().abandoned(), PATIENCE).len(), 1);
+    }
+
+    #[test]
+    fn ten_copies_that_nobody_needs_do_not_push_out_lost_work() {
+        let (files, folder) = (Folder::new(), Folder::new());
+        fs::create_dir(&files.0).unwrap();
+        let (lost, _) = work(&files, "lost.vmanager");
+        folder.abandon(lost.clone(), None, Duration::from_secs(1000));
+        for index in 0..MOST_ABANDONED as u64 + 2 {
+            let (document, origin) = work(&files, &format!("{index}.vmanager"));
+            store::save(&document, &origin.path, Replace::Nothing).unwrap();
+            folder.abandon(document, Some(&origin), Duration::from_secs(500 - index));
+        }
+        let left = unsaved(folder.open().abandoned(), PATIENCE);
+        assert_eq!(left.len(), 1);
+        assert_eq!(read(&left[0]).unwrap().0, lost);
+        assert_eq!(folder.open().abandoned(), left);
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_does_not_hide_copies() {
+        let folder = Folder::new();
+        for index in 0..MOST_ABANDONED as u64 + 3 {
+            folder.abandon(Document::new(), None, Duration::from_secs(index));
+        }
+        let copies = folder.open().abandoned();
+        let (answer, disk) = channel::<()>();
+        let (compared, count) = channel();
+        let left = sift(copies.clone(), Duration::from_millis(5), move |_| {
+            compared.send(()).unwrap();
+            disk.recv().is_ok()
+        });
+        assert_eq!(left, copies);
+        assert_eq!(folder.open().abandoned(), copies, "none is removed");
+        drop(answer); // The disk answers after all.
+        assert_eq!(count.iter().count(), 1, "nothing else is compared then");
     }
 
     #[test]
