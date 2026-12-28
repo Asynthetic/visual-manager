@@ -20,9 +20,11 @@ report=${3:-$native/target/playback-$(date +%Y%m%d-%H%M%S).txt}
     exit 1
 }
 [[ ! -e $report ]] || { print -u2 "$report exists already."; exit 1; }
-# Wherever Cargo is told to build otherwise, the app that is started is this one.
+# Cargo may have been told to build for another place or system. The app that is
+# started has to be this one.
+host=$(rustc +1.100.1 -vV | sed -n 's/^host: //p')
 cargo +1.100.1 build --release --locked --features workloads \
-    --manifest-path $native/Cargo.toml --target-dir $native/target
+    --manifest-path $native/Cargo.toml --target-dir $native/target --target $host
 
 power() { pmset -g batt | sed -n "1s/.*'\(.*\)'.*/\1/p"; }
 value() { sysctl -n $1 2>/dev/null || print unknown; }
@@ -44,7 +46,7 @@ dirty=$(git -C $native status --porcelain -- .)
 print "Measuring for $seconds s. Do not touch the Mac until the window closes."
 # Keeps the display on. Otherwise the window would not be drawn.
 VISUAL_MANAGER_CACHE=off VISUAL_MANAGER_WATCH=${watched:A} VISUAL_MANAGER_SECONDS=$seconds \
-    caffeinate -diu $native/target/release/visual-manager-native >> $report || true
+    caffeinate -diu $native/target/$host/release/visual-manager-native >> $report || true
 
 verdict=$(grep -c "foreground session" $report || true)
 {

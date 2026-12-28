@@ -67,8 +67,6 @@ const PLAY: Duration = Duration::from_secs(4);
 const PAUSE: Duration = Duration::from_millis(300);
 /// Nothing may take longer than this. The round ends then.
 const PATIENCE: Duration = Duration::from_secs(20);
-/// A command takes effect with one of the next frames, and no later than this.
-const GRACE: Duration = Duration::from_millis(250);
 /// More than the two clocks can differ for any other reason.
 const ASLEEP: Duration = Duration::from_secs(2);
 /// Until threads have ended and Metal has let go of the last frames.
@@ -149,10 +147,6 @@ struct Watch {
     view_was: (Camera, Size),
     /// Where the video was on the canvas once it had its poster.
     place: Option<(Rect, Turn)>,
-    /// Since when the player has not done what the session told it last. Once it has,
-    /// nobody else has a reason to change that.
-    odd: Option<Instant>,
-    obeyed: bool,
     /// How often the player has jumped, all by order of the session.
     jumps: u64,
     /// It has to jump to the start once more, because the video was at its end.
@@ -232,8 +226,6 @@ impl Watch {
             last: None,
             view_was: (Camera::default(), Size::default()),
             place: None,
-            odd: None,
-            obeyed: false,
             jumps: 0,
             restarts: false,
             is_other: false,
@@ -262,7 +254,7 @@ impl Watch {
             let in_front = window.is_window_active();
             self.tally.frame(&mut self.measured, in_front, now);
             self.observe(cx);
-            if let Some(reason) = self.interference(now, cx) {
+            if let Some(reason) = self.interference(cx) {
                 self.finish(End::Interrupted(reason), window, cx);
                 return self.next(window);
             }
@@ -272,8 +264,8 @@ impl Watch {
         let trouble = view.playback.trouble();
         let player = view.playback.player();
         let arrived = player.is_some_and(|player| !player.is_waiting());
-        let playing = player.is_some_and(Player::is_playing);
-        let jumps = player.map_or(0, Player::generation);
+        let ordered = view.playback.session().is_playing();
+        let playing = ordered && player.is_some_and(Player::is_playing);
         match self.phase {
             Phase::Read => {
                 let read = matches!(view.workspace.ingestion(), Ingestion::Ended(..));
@@ -292,7 +284,11 @@ impl Watch {
                 }
             }
             Phase::Poster => {
-                if view.has_controls() && view.previews.is_settled() {
+                let video = self.videos[self.round % self.videos.len()];
+                let subject = view.playback.session().subject();
+                if subject.is_some_and(|subject| subject.object == video) {
+                    self.finish(End::Interrupted("somebody played"), window, cx);
+                } else if view.has_controls() && view.previews.is_settled() {
                     self.place = self.place(cx);
                     self.collector = FrameTimingCollector::new();
                     self.toggle(cx);
@@ -300,9 +296,6 @@ impl Watch {
                 } else if elapsed > PATIENCE || view.is_unplayable() {
                     self.finish(End::Invalid("no poster"), window, cx);
                 }
-            }
-            Phase::First if arrived && jumps > 0 => {
-                self.finish(End::Interrupted("somebody jumped"), window, cx);
             }
             Phase::First if arrived => {
                 self.measured.samples.first.push(elapsed);
@@ -313,7 +306,7 @@ impl Watch {
                 self.enter(Phase::Pause);
             }
             // A short one starts over.
-            Phase::Play if !self.restarts && !playing && player.is_some_and(Player::has_ended) => {
+            Phase::Play if !self.restarts && !ordered && player.is_some_and(Player::has_ended) => {
                 self.restarts = true;
                 self.toggle(cx);
             }
@@ -347,7 +340,7 @@ impl Watch {
 
     /// Notices what the session did not do itself. A player that has gone or stopped
     /// would otherwise look like one with little to report.
-    fn interference(&mut self, now: Instant, cx: &App) -> Option<&'static str> {
+    fn interference(&mut self, cx: &App) -> Option<&'static str> {
         let view = self.view.read(cx);
         let video = self.videos[self.round % self.videos.len()];
         if view.canvas.selection().ids() != [video] {
@@ -356,9 +349,7 @@ impl Watch {
         if self.view_was != (*view.canvas.camera(), view.canvas.viewport()) {
             return Some("the view was moved");
         }
-        // `Instant` stands still while the Mac sleeps.
-        let awake = self.began.0.elapsed();
-        if self.began.1.elapsed().is_ok_and(|all| all > awake + ASLEEP) {
+        if self.has_slept() {
             return Some("the Mac slept");
         }
         if self.phase == Phase::Poster || view.playback.trouble().is_some() {
@@ -367,14 +358,15 @@ impl Watch {
         if self.place != self.place(cx) {
             return Some("the video was moved or turned");
         }
-        if self.phase == Phase::First {
-            return None;
-        }
+        let session = view.playback.session();
+        let wanted = matches!(self.phase, Phase::First | Phase::Play);
         let Some(player) = view.playback.player() else {
-            return Some(match self.measured.still.is_zero() {
-                true => "the player was closed",
-                false => "the window was covered",
-            });
+            return match (self.phase, self.measured.still.is_zero()) {
+                // It is about to be opened.
+                (Phase::First, _) if session.is_playing() => None,
+                (_, true) => Some("the player was closed"),
+                (_, false) => Some("the window was covered"),
+            };
         };
         if self.restarts && player.generation() == self.jumps + 1 {
             (self.jumps, self.restarts) = (self.jumps + 1, false);
@@ -382,17 +374,20 @@ impl Watch {
         if player.generation() != self.jumps || self.is_other {
             return Some("somebody jumped");
         }
-        let wanted = self.phase == Phase::Play;
         // It stops at the end by itself.
-        if player.is_playing() == wanted || wanted && player.has_ended() && !self.restarts {
-            (self.odd, self.obeyed) = (None, true);
+        if session.is_playing() == wanted || wanted && player.has_ended() && !self.restarts {
             return None;
         }
-        let since = *self.odd.get_or_insert(now);
-        (self.obeyed || now - since > GRACE).then_some(match wanted {
+        Some(match wanted {
             true => "somebody paused",
             false => "somebody played",
         })
+    }
+
+    /// `Instant` stands still meanwhile.
+    fn has_slept(&self) -> bool {
+        let awake = self.began.0.elapsed();
+        (self.began.1.elapsed()).is_ok_and(|all| all > awake + ASLEEP)
     }
 
     fn place(&self, cx: &App) -> Option<(Rect, Turn)> {
@@ -437,13 +432,15 @@ impl Watch {
         self.view_was = (*canvas.camera(), canvas.viewport());
         (self.last, self.jumps, self.restarts) = (None, 0, false);
         self.is_other = false;
+        if self.has_slept() {
+            self.tally.interrupt();
+        }
         self.began = (Instant::now(), SystemTime::now());
         self.tally.resume(Instant::now());
         self.enter(Phase::Poster);
     }
 
     fn toggle(&mut self, cx: &mut App) {
-        (self.odd, self.obeyed) = (None, false);
         self.view.update(cx, |view, cx| view.toggle_video(cx));
     }
 
@@ -541,6 +538,7 @@ impl Watch {
                 self.refreshes.push(refresh);
             }
         }
+        measured.settle();
         let (class, round) = (
             self.tally.end(measured.clone(), end),
             self.round.to_string(),
@@ -773,13 +771,27 @@ mod tests {
         (rows.collect(), lines.last().unwrap().clone())
     }
 
+    /// Runs a session that nobody interferes with, again if the computer was too busy.
+    fn leave_alone(cx: &mut TestAppContext, clips: &[(&str, Vec<u8>)]) -> (Vec<Row>, String) {
+        let mut left = 3;
+        loop {
+            let found = run(cx, clips, |_, _, _, _| true);
+            left -= 1;
+            if left == 0 || cell(&found.0[1], "why") != "no frames of the display for a while" {
+                return found;
+            }
+        }
+    }
+
     fn cell<'a>(row: &'a HashMap<&str, String>, name: &str) -> &'a str {
         &row[name]
     }
 
     #[gpui::test]
     fn an_undisturbed_round_is_measured(cx: &mut TestAppContext) {
-        let (rows, verdict) = session(cx, None, |_, _| {});
+        let bytes = clip("count-h264-1080p30.mp4");
+        let clips = [("a.mp4", bytes.clone()), ("b.mp4", bytes)];
+        let (rows, verdict) = leave_alone(cx, &clips);
         let names: Vec<_> = rows.iter().map(|row| cell(row, "round")).collect();
         assert_eq!(names, ["before", "0", "all", "after"]);
         let round = &rows[1];
@@ -895,6 +907,57 @@ mod tests {
         });
     }
 
+    /// The command comes back later, or came before that of the session.
+    #[gpui::test]
+    fn a_player_that_somebody_else_opened_is_noticed(cx: &mut TestAppContext) {
+        let clips = [("a.mp4", clip("count-h264-1080p30.mp4"))];
+        let mut stopped = false;
+        let (rows, _) = run(cx, &clips, |view, cx, phase, since| {
+            if phase != Phase::First {
+                return false;
+            }
+            if !stopped && view.read_with(cx, |view, _| view.playback.player().is_some()) {
+                stopped = true;
+                view.update(cx, |view, _| view.playback.stop());
+            } else if stopped && since > Duration::from_millis(600) {
+                view.update(cx, |view, cx| view.toggle_video(cx));
+                return true;
+            }
+            false
+        });
+        assert_eq!(cell(&rows[1], "why"), "the player was closed");
+
+        let mut opened = None;
+        let (rows, _) = run(cx, &clips, |view, cx, phase, _| {
+            let ready = |view: &WorkspaceView| view.has_controls();
+            if opened.is_none() && phase == Phase::Poster && view.read_with(cx, |v, _| ready(v)) {
+                opened = Some(());
+                view.update(cx, |view, cx| view.toggle_video(cx));
+                cx.run_until_parked();
+            }
+            opened.is_some()
+        });
+        assert_eq!(cell(&rows[1], "result"), "interrupted", "{rows:?}");
+    }
+
+    #[gpui::test]
+    fn a_pause_that_begins_before_the_first_frame_is_noticed(cx: &mut TestAppContext) {
+        let clips = [("a.mp4", clip("count-h264-1080p30.mp4"))];
+        let mut paused = false;
+        let (rows, _) = run(cx, &clips, |view, cx, phase, since| {
+            let has_player = view.read_with(cx, |view, _| view.playback.player().is_some());
+            if phase == Phase::First && !paused && has_player {
+                paused = true;
+                view.update(cx, |view, cx| view.toggle_video(cx));
+            } else if phase == Phase::Play && since > Duration::from_millis(180) {
+                view.update(cx, |view, cx| view.toggle_video(cx));
+                return true;
+            }
+            false
+        });
+        assert_eq!(cell(&rows[1], "result"), "interrupted", "{rows:?}");
+    }
+
     #[gpui::test]
     fn a_turn_is_noticed(cx: &mut TestAppContext) {
         assert_noticed(
@@ -1006,7 +1069,7 @@ mod tests {
             "count-vfr.mp4",
             "turned-90.mov",
         ] {
-            let (rows, _) = run(cx, &[(name, clip(name))], |_, _, _, _| true);
+            let (rows, _) = leave_alone(cx, &[(name, clip(name))]);
             assert_eq!(cell(&rows[1], "result"), "front", "{name}: {rows:?}");
         }
     }

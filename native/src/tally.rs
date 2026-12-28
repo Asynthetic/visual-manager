@@ -120,6 +120,15 @@ impl Round {
         }
     }
 
+    /// Forgets frames of the window from before there was a video to see.
+    pub fn settle(&mut self) {
+        if self.counts.is_none() {
+            let samples = std::mem::take(&mut self.samples);
+            self.samples.first = samples.first;
+            self.samples.gap = samples.gap;
+        }
+    }
+
     fn class(&self, end: End) -> Class {
         match end {
             End::Interrupted(_) => Class::Interrupted,
@@ -194,6 +203,11 @@ impl Tally {
         self.broken |= gap > STILL;
     }
 
+    /// Something has happened between two rounds.
+    pub fn interrupt(&mut self) {
+        (self.front, self.broken) = (None, true);
+    }
+
     pub fn elapsed(&self, now: Instant) -> Duration {
         now - self.started
     }
@@ -230,15 +244,9 @@ impl Tally {
 
     /// Adds a round to those of its class.
     pub fn end(&mut self, mut round: Round, end: End) -> Class {
-        if round.counts.is_none() {
-            // Frames of the window from before there was a video to see.
-            round.samples = Samples {
-                first: round.samples.first,
-                gap: round.samples.gap,
-                ..Samples::default()
-            };
-        }
+        round.settle();
         let class = round.class(end);
+        self.broken |= class != Class::Front;
         self.requested += 1;
         self.opened += usize::from(!round.samples.first.is_empty());
         let sum = &mut self.sums[class as usize];
@@ -528,6 +536,21 @@ mod tests {
         session.tally.end(round, End::Done);
         assert!(session.tally.is_over(session.now));
         assert_eq!(session.tally.shortfall(), None);
+    }
+
+    /// Rounds that fail at once hardly add to the time in front.
+    #[test]
+    fn a_session_that_cannot_be_complete_ends_on_time() {
+        let mut session = Session::new(5);
+        while !session.tally.is_over(session.now) {
+            let mut round = Round::default();
+            session.now += TICK;
+            session.tally.frame(&mut round, true, session.now);
+            session.tally.end(round, End::Invalid("no poster"));
+            session.now += 4 * TICK;
+            session.tally.resume(session.now);
+        }
+        assert!(session.tally.elapsed(session.now) < Duration::from_millis(5_100));
     }
 
     #[test]

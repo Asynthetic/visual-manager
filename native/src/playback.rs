@@ -237,6 +237,12 @@ impl Playback {
 
     // The scripted session in `watch.rs` looks at the rest.
 
+    /// What was ordered last. The player follows a moment later.
+    #[cfg(feature = "workloads")]
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
     #[cfg(feature = "workloads")]
     pub fn player(&self) -> Option<&Player> {
         self.player.as_ref()
