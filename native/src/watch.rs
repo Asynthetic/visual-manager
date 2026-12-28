@@ -798,7 +798,7 @@ mod tests {
                 is_over.set(line.contains("session"));
             }
         });
-        let mut watch = requested_session(&view, folder.clone(), print);
+        let mut watch = requested_session(&view, requested().expect("a path"), print);
         watch.tally.has_screen = false;
         cx.update(|window, _| watch.next(window));
         while !is_over.get() {

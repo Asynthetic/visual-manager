@@ -2,7 +2,9 @@
 //!
 //! `cargo run --release --example documents [folder]` writes to the folder, or to
 //! a temporary one, and removes what it wrote. Run it once per size with
-//! `VISUAL_MANAGER_OBJECTS` to get the peak memory of that size alone.
+//! `VISUAL_MANAGER_OBJECTS` to get the peak memory of that size alone. With
+//! `VISUAL_MANAGER_FIELDS=20`, every asset and object also has that many fields that
+//! this version does not know, which saving has to weigh.
 //!
 //! Only `snapshot` and `show` happen on the main thread of the app.
 
@@ -43,6 +45,14 @@ fn main() {
 
 fn measure(objects: usize, file: &Path) {
     let (workspace, canvas) = arranged(objects);
+    let fields = std::env::var("VISUAL_MANAGER_FIELDS").ok();
+    let fields: usize = fields.and_then(|value| value.parse().ok()).unwrap_or(0);
+    let unknown: serde_json::Map<_, _> = (0..fields)
+        .map(|index| {
+            let value = serde_json::json!({"rating": index, "tags": ["a", "b"], "note": "text"});
+            (format!("later{index}"), value)
+        })
+        .collect();
     let view = canvas.looks_at();
     let mut times: [Vec<Duration>; 8] = Default::default();
     let (mut bytes, mut peak) = (0, String::new());
@@ -53,8 +63,17 @@ fn measure(objects: usize, file: &Path) {
             start = Instant::now();
         };
         let [snapshot, serialize, save, read, parse, restore, show, _] = &mut times;
-        let document = workspace.snapshot(view);
+        let mut document = workspace.snapshot(view);
         lap(snapshot);
+        let assets = document.assets.iter().map(|asset| asset.key);
+        let keys: Vec<_> = assets
+            .chain(document.objects.iter().map(|o| o.key))
+            .collect();
+        if !unknown.is_empty() {
+            let records = keys.into_iter().map(|key| (key, unknown.clone()));
+            document.record_extra = records.collect();
+        }
+        lap(&mut Vec::new());
         let mut sink = std::io::sink();
         document
             .write(Path::new("/media"), &mut sink)
