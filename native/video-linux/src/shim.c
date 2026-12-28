@@ -500,23 +500,34 @@ int vm_open(const VmInput *in, const char *format, int64_t max_pixels,
 // Makes the next packet the last keyframe at this time after the start, or before.
 int vm_seek(VmVideo *v, int64_t after_ns) {
     AVStream *stream = v->stream;
+    int index = stream->index;
     int64_t begin =
         stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
     int64_t time = begin + p_av_rescale_q(after_ns, (AVRational){1, 1000000000},
                                           stream->time_base);
+    // Behind the last entry of its index, the demuxer of Matroska reads all of the
+    // film to go on. That of MP4 has every frame in its index, or finds the part of
+    // the film by a list and then has the frames of that part.
+    int is_matroska = !strncmp(v->format->iformat->name, "matroska", 8);
+    int result = VM_OK;
     v->is_first = 0;
-    if (!v->is_indexed) {
-        // Reads the index of a Matroska file, which may be at its end.
-        v->is_indexed = 1;
-        p_av_seek_frame(v->format, stream->index, begin, AVSEEK_FLAG_BACKWARD);
-    }
-    // Behind the last entry the demuxer would read all of the film to go on.
+    if (!is_matroska)
+        result = code(p_av_seek_frame(v->format, index, time,
+                                      AVSEEK_FLAG_BACKWARD));
+    else if (!v->is_indexed)
+        // Reads the index, which may be at the end of the file.
+        p_av_seek_frame(v->format, index, begin, AVSEEK_FLAG_BACKWARD);
+    v->is_indexed = 1;
     int entries = p_avformat_index_get_entries_count(stream);
     const AVIndexEntry *last = p_avformat_index_get_entry(stream, entries - 1);
+    if (result)
+        return result;
     if (!last || last->timestamp <= time)
         return VM_NO_INDEX;
-    return code(p_av_seek_frame(v->format, stream->index, time,
-                                AVSEEK_FLAG_BACKWARD));
+    if (is_matroska)
+        result = code(p_av_seek_frame(v->format, index, time,
+                                      AVSEEK_FLAG_BACKWARD));
+    return result;
 }
 
 // Goes on to the next packet of the video in the order of the file.

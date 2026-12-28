@@ -126,6 +126,17 @@ fn a_good_keyframe_is_the_only_one_that_is_decoded() {
 }
 
 #[test]
+fn the_parts_of_a_film_are_found_by_their_list() {
+    // The first keyframe is black, and the second one is in the second part. Without
+    // the list, all frames up to there would be decoded.
+    let cancelled = AtomicBool::new(false);
+    let path = fixture("listed.mp4");
+    let (picture, cost) = poster_observed(&path, 4000, &cancelled, BUDGET, |_| {});
+    assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, "listed.mp4");
+    assert_eq!((cost.packets, cost.decoded), (2, 2));
+}
+
+#[test]
 fn a_poster_is_upright() {
     let half = [GRAY, BLUE, GREEN, RED];
     let left = [BLUE, RED, GRAY, GREEN];
