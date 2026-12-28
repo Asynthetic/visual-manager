@@ -146,6 +146,13 @@ impl Inspector {
         self.needed = self.file.is_some();
     }
 
+    /// Like [`Self::recheck`], if the file is one of these.
+    pub fn recheck_of(&mut self, assets: &[AssetId]) {
+        if self.file.as_ref().is_some_and(|it| assets.contains(&it.0)) {
+            self.recheck();
+        }
+    }
+
     fn cancel(&mut self) {
         for read in &self.running {
             read.cancelled.store(true, Ordering::Relaxed);
@@ -480,6 +487,18 @@ mod tests {
         assert_eq!(inspector.state, State::Reading);
         inspector.finish(read.ticket, Ok(details(3)));
         assert_eq!(inspector.state, State::Known(Box::new(details(3))));
+    }
+
+    #[test]
+    fn a_check_of_other_files_does_not_read_this_one_again() {
+        let ids = assets(2);
+        let mut inspector = Inspector::default();
+        let read = inspector.follow(file(ids[0]), None).unwrap();
+        inspector.finish(read.ticket, Ok(details(1)));
+        inspector.recheck_of(&ids[1..]);
+        assert!(inspector.follow(file(ids[0]), None).is_none());
+        inspector.recheck_of(&ids);
+        assert!(inspector.follow(file(ids[0]), None).is_some());
     }
 
     #[test]

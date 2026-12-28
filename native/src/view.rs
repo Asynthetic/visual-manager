@@ -377,9 +377,9 @@ impl WorkspaceView {
         for asset in &changed {
             self.images.remove(asset);
         }
+        self.previews.recheck_files(changed.iter().copied());
+        self.inspector.recheck_of(&changed);
         self.collect_images(changed);
-        self.previews.recheck();
-        self.inspector.recheck();
     }
 
     /// Whether an asset may have a preview.
@@ -2047,6 +2047,26 @@ pub mod tests {
         assert_eq!(remark(cx), None);
         assert!(!held(&view, 0, cx).is_empty());
         view.read_with(cx, |view, _| assert!(view.nap.is_none()));
+    }
+
+    #[gpui::test]
+    fn one_changed_file_probes_one_file(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let probes =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.previews.stats().probes);
+        let before = probes(cx);
+        view.update(cx, |view, cx| {
+            let changed = view.workspace.scene().objects()[1].payload.asset;
+            view.recheck([changed]);
+            cx.notify();
+        });
+        settle(&view, cx);
+        assert_eq!(probes(cx), before + 1);
     }
 
     #[gpui::test]

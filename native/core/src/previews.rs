@@ -322,8 +322,11 @@ struct File {
     revision: Option<Fingerprint>,
     /// What a probe found out about that revision.
     source: Option<Source>,
-    /// Files are checked again when this falls behind the current check.
+    /// The file is checked again when this falls behind the check that is `due`, or
+    /// the last one of all files.
     checked: u64,
+    /// The last check of this file in particular.
+    due: u64,
     failure: Option<Failure>,
     /// The tier that could not be made, if not even the file could be probed `None`.
     failed_tier: Option<usize>,
@@ -359,6 +362,7 @@ impl File {
             revision: None,
             source: None,
             checked: check,
+            due: 0,
             failure: None,
             failed_tier: None,
             attempts: 0,
@@ -544,8 +548,14 @@ impl File {
         }
     }
 
-    fn needs_probe(&self, check: u64) -> bool {
-        self.checked < check
+    /// Whether a check has not been answered yet, where `all` is the last one of all
+    /// files.
+    fn is_due(&self, all: u64) -> bool {
+        self.checked < self.due.max(all)
+    }
+
+    fn needs_probe(&self, all: u64) -> bool {
+        self.is_due(all)
             || self.doubted.is_some()
             || (self.source.is_none() && self.failure.is_none())
     }
@@ -613,13 +623,13 @@ impl<T> Entry<T> {
     }
 
     /// The work this subject needs next.
-    fn next(&self, file: &File, check: u64) -> Option<Work> {
+    fn next(&self, file: &File, all: u64) -> Option<Work> {
         let tier = self.want.tier?;
         if self.job.is_some() {
             return None;
         }
-        let may_read = file.checked < check || file.rest.is_none();
-        if file.needs_probe(check) && may_read {
+        let may_read = file.is_due(all) || file.rest.is_none();
+        if file.needs_probe(all) && may_read {
             return Some(Work::Probe);
         }
         if !may_read && file.failure.is_none() {
@@ -699,7 +709,7 @@ struct Running<K> {
     /// The revision that was known when it began.
     revision: Option<Fingerprint>,
     working_bytes: u64,
-    /// Value of [`Previews::check`] when it began to read.
+    /// The last check of its file when it began to read.
     check: u64,
     started: Instant,
     cancelled: Arc<AtomicBool>,
@@ -726,8 +736,10 @@ pub struct Previews<T, K: Subject = AssetId> {
     resting: BTreeSet<(Instant, usize)>,
     frame: u64,
     dispatches: u64,
-    /// Incremented to have every file checked again before it is trusted.
+    /// Incremented to have files checked again before they are trusted.
     check: u64,
+    /// The last check of every file.
+    all: u64,
     /// Highest tier that lets everything on screen fit into memory.
     cap: usize,
     /// How many cheap jobs share a thread at the moment.
@@ -753,6 +765,7 @@ impl<T, K: Subject> Previews<T, K> {
             frame: 0,
             dispatches: 0,
             check: 0,
+            all: 0,
             cap: TOP,
             batch: 1,
             uploaded_bytes: 0,
@@ -785,6 +798,17 @@ impl<T, K: Subject> Previews<T, K> {
     /// Previews stay visible until something newer replaces them.
     pub fn recheck(&mut self) {
         self.check += 1;
+        self.all = self.check;
+    }
+
+    /// Like [`Self::recheck`], but only for these files.
+    pub fn recheck_files(&mut self, files: impl IntoIterator<Item = K::File>) {
+        self.check += 1;
+        for file in files {
+            if let Some(&index) = self.file_of.get(&file) {
+                self.files[index].due = self.check;
+            }
+        }
     }
 
     /// When a file that keeps changing is due for another look. Call [`Self::wake`]
@@ -825,7 +849,7 @@ impl<T, K: Subject> Previews<T, K> {
     /// The work that a subject needs next.
     fn next(&self, asset: K) -> Option<Work> {
         let entry = &self.entries[&asset];
-        entry.next(&self.files[entry.file], self.check)
+        entry.next(&self.files[entry.file], self.all)
     }
 
     /// Whether a subject has a preview of its file as it is now, as far as is known.
@@ -1182,6 +1206,7 @@ impl<T, K: Subject> Previews<T, K> {
         let working_bytes = self.needed_bytes(asset, work);
         let file = &self.files[entry.file];
         let (source, revision) = (file.source, file.revision);
+        let check = file.due.max(self.all);
         let side = entry.want.tier.map_or(0, |tier| TIERS[tier]);
 
         self.dispatches += 1;
@@ -1196,7 +1221,7 @@ impl<T, K: Subject> Previews<T, K> {
                 work,
                 revision,
                 working_bytes,
-                check: self.check,
+                check,
                 started: Instant::now(),
                 cancelled: cancelled.clone(),
                 abandoned: false,
@@ -1223,7 +1248,9 @@ impl<T, K: Subject> Previews<T, K> {
         let changed = self.take_in(id, job, outcome);
         let after = rest(self);
         if before != after {
-            before.map(|it| self.resting.remove(&it));
+            if let Some(before) = before {
+                self.resting.remove(&before);
+            }
             self.resting.extend(after);
         }
         changed

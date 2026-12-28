@@ -1106,3 +1106,77 @@ fn a_file_that_stops_changing_is_shown_as_it_is_in_the_end() {
     }
     assert!(rests > 1_000, "{rests}: hardly any rest was tested");
 }
+
+#[test]
+fn a_check_of_one_file_leaves_the_others_alone() {
+    let ids = assets(100);
+    let wanted: Vec<_> = ids.iter().map(|&asset| d(turns(asset)[0], 100.)).collect();
+    let mut p = Previews::new(LIMITS);
+    finish(&mut p, &wanted, 1);
+    let before = p.stats();
+    p.recheck_files([ids[7]]);
+    assert!(!p.is_settled());
+    finish(&mut p, &wanted, 1);
+    assert_eq!(p.stats().probes, before.probes + 1);
+    // Files that were never asked for have nothing to check.
+    p.recheck_files(assets(200)[150..].iter().copied());
+    assert!(p.is_settled());
+
+    p.recheck_files([ids[7]]);
+    finish(&mut p, &wanted, 2);
+    for (index, it) in wanted.iter().enumerate() {
+        let rev = if index == 7 { 2 } else { 1 };
+        assert_eq!(painted(&mut p, it.asset), Some(rev));
+    }
+    let before = p.stats();
+    p.recheck();
+    finish(&mut p, &wanted, 2);
+    assert_eq!(p.stats().probes, before.probes + 100);
+}
+
+/// A job that began before the check may have read the file before it changed.
+#[test]
+fn a_check_of_one_file_is_not_answered_by_an_earlier_job() {
+    let both = turns(assets(1)[0]).map(|it| d(it, 100.));
+    let asset = both[0].asset.asset;
+    let mut p = Previews::new(Limits { jobs: 1, ..LIMITS });
+    finish(&mut p, &both, 1);
+    p.recheck_files([asset]);
+    frame(&mut p, &both);
+    let early = p.dispatch().unwrap();
+    p.recheck_files([asset]);
+    done(&mut p, &early, Outcome::Unchanged);
+    assert!(!p.is_settled());
+    finish(&mut p, &both, 2);
+    assert_eq!(both.map(|it| painted(&mut p, it.asset)), [Some(2); 2]);
+}
+
+#[test]
+fn a_new_check_ends_a_rest() {
+    let both = turns(assets(1)[0]).map(|it| d(it, 100.));
+    let asset = both[0].asset.asset;
+    for is_of_one in [true, false] {
+        let mut p = Previews::new(LIMITS);
+        frame(&mut p, &both);
+        let mut rev = 0;
+        for _ in 0..3 {
+            churn(&mut p, &mut rev, 2);
+            wake(&mut p);
+        }
+        churn(&mut p, &mut rev, 2);
+        assert!(p.wakes_at().is_some() && p.dispatch().is_none());
+        match is_of_one {
+            true => p.recheck_files([asset]),
+            false => p.recheck(),
+        }
+        finish(&mut p, &both, rev);
+        assert_eq!(p.wakes_at(), None);
+        assert_eq!(both.map(|it| painted(&mut p, it.asset)), [Some(rev); 2]);
+
+        // It begins again with a short one.
+        p.recheck_files([asset]);
+        let before = Instant::now();
+        churn(&mut p, &mut rev, 2);
+        assert!(p.wakes_at().unwrap() < before + Duration::from_secs(2));
+    }
+}
