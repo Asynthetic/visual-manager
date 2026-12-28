@@ -2,7 +2,10 @@
 //! revision of the file. Written by an independent reviewer, who found that they did
 //! not.
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use visual_manager_core::{
     geometry::Turn,
@@ -824,4 +827,282 @@ fn a_late_probe_does_not_forget_a_failure() {
     p.recheck();
     finish(&mut p, &both, 1);
     assert_eq!(p.failure(b.asset), None);
+}
+
+// A file that never stops changing. Nobody asks for another check in any of these.
+
+/// Runs what there is, `lanes` jobs at a time, each against another revision, until
+/// nothing begins any more. Returns how many probes and other jobs there were.
+fn churn(p: &mut Previews<Img, Shown>, rev: &mut u64, lanes: usize) -> (usize, usize) {
+    let (mut probes, mut others) = (0, 0);
+    loop {
+        let jobs: Vec<_> = std::iter::from_fn(|| p.dispatch()).take(lanes).collect();
+        if jobs.is_empty() {
+            return (probes, others);
+        }
+        for job in jobs {
+            match job.work {
+                Work::Probe => probes += 1,
+                _ => others += 1,
+            }
+            *rev += 1;
+            let outcome = read(&job, *rev);
+            done(p, &job, outcome);
+        }
+        assert!(probes + others <= 60, "never ends");
+    }
+}
+
+/// The file is another one for each job, whether they overlap or not.
+#[test]
+fn a_photo_in_several_turns_that_is_being_written_is_left_alone_for_a_while() {
+    let asset = assets(1)[0];
+    for count in 1..=4 {
+        let wanted: Vec<_> = Turn::ALL[..count]
+            .iter()
+            .map(|&turn| d(Shown { asset, turn }, 100.))
+            .collect();
+        for lanes in 1..=4 {
+            let mut p = Previews::new(LIMITS);
+            frame(&mut p, &wanted);
+            let mut rev = 0;
+            churn(&mut p, &mut rev, lanes);
+            assert!(p.wakes_at().is_some());
+            // Nor does another frame have it read.
+            frame(&mut p, &wanted);
+            assert!(p.dispatch().is_none());
+        }
+    }
+}
+
+/// Ends the rest of the only file, as the caller does when the time has come.
+fn wake(p: &mut Previews<Img, Shown>) {
+    let at = p.wakes_at().expect("something rests");
+    assert!(!p.wake(at - Duration::from_nanos(1)), "too early");
+    assert!(p.wake(at));
+    assert_eq!(p.wakes_at(), None);
+}
+
+#[test]
+fn a_rest_ends_with_a_fresh_look() {
+    let both = turns(assets(1)[0]).map(|it| d(it, 100.));
+    let mut p = Previews::new(LIMITS);
+    frame(&mut p, &both);
+    let mut rev = 0;
+    churn(&mut p, &mut rev, 2);
+    wake(&mut p);
+    let before = p.stats().probes;
+    // It stands still from now on.
+    work(&mut p, rev);
+    assert!(p.stats().probes - before <= 2, "one for each turn");
+    assert_eq!(p.wakes_at(), None);
+    assert!(p.is_settled());
+    assert_eq!(both.map(|it| painted(&mut p, it.asset)), [Some(rev); 2]);
+}
+
+#[test]
+fn a_file_that_changes_during_every_decode_is_tried_once_per_rest() {
+    let none = turns(assets(1)[0])[0];
+    let mut p = Previews::new(LIMITS);
+    frame(&mut p, &[d(none, 100.)]);
+    let mut rev = 0;
+    // Returns how many probes and decoders there were.
+    let mut run = |p: &mut Previews<Img, Shown>| {
+        let (mut probes, mut decodes) = (0, 0);
+        while let Some(job) = p.dispatch() {
+            rev += 1;
+            let outcome = match job.work {
+                Work::Probe => read(&job, rev),
+                _ => Outcome::Failed(Failure::Changing),
+            };
+            match job.work {
+                Work::Probe => probes += 1,
+                _ => decodes += 1,
+            }
+            done(p, &job, outcome);
+            assert!(probes + decodes < 20, "never ends");
+        }
+        (probes, decodes)
+    };
+    let mut before = Instant::now();
+    assert_eq!(run(&mut p), (3, 3));
+    for pause in [500, 1_000, 2_000, 4_000, 8_000, 16_000, 16_000] {
+        assert_eq!(p.failure(none), Some(Failure::Changing));
+        assert!(p.is_settled(), "it says why there is nothing");
+        let (at, pause) = (p.wakes_at().unwrap(), Duration::from_millis(pause));
+        assert!(at >= before + pause && at <= Instant::now() + pause);
+        wake(&mut p);
+        before = Instant::now();
+        assert_eq!(run(&mut p), (1, 1));
+    }
+    wake(&mut p);
+    work(&mut p, 100);
+    assert_eq!((p.failure(none), p.wakes_at()), (None, None));
+    assert_eq!(painted(&mut p, none), Some(100));
+}
+
+/// Jobs that nobody wants any more return while the file rests. They have seen other
+/// revisions, which is no news.
+#[test]
+fn a_late_result_does_not_end_a_rest() {
+    let asset = assets(1)[0];
+    let three: Vec<_> = Turn::ALL[..3]
+        .iter()
+        .map(|&turn| d(Shown { asset, turn }, 100.))
+        .collect();
+    let mut p = Previews::new(LIMITS);
+    frame(&mut p, &three);
+    let old: Vec<_> = std::iter::from_fn(|| p.dispatch()).collect();
+    assert_eq!(old.len(), 3);
+    frame(&mut p, &[]);
+    frame(&mut p, &three);
+    let mut rev = 10;
+    churn(&mut p, &mut rev, 3);
+    let at = p.wakes_at();
+    assert!(at.is_some());
+    for (job, rev) in old.iter().zip(1..) {
+        assert!(job.cancelled.load(Ordering::Relaxed));
+        let outcome = read(job, rev);
+        done(&mut p, job, outcome);
+        assert_eq!(p.wakes_at(), at);
+        assert!(p.dispatch().is_none());
+    }
+    wake(&mut p);
+    finish(&mut p, &three, rev);
+}
+
+/// Reading ahead waits for what is on screen, but not for a file that never stops.
+#[test]
+fn a_file_that_rests_holds_up_others_only_while_it_is_blank() {
+    let [none, right] = turns(assets(1)[0]);
+    let both = [d(none, 100.), d(right, 100.)];
+    let mut p = Previews::<Img, Shown>::new(LIMITS);
+    frame(&mut p, &both);
+    // No decoder has begun when the probes contradict each other.
+    let mut rev = 0;
+    while p.wakes_at().is_none() {
+        let jobs = [p.dispatch().unwrap(), p.dispatch().unwrap()];
+        for job in jobs {
+            rev += 1;
+            assert!(rev < 60, "never ends");
+            let outcome = read(&job, rev);
+            done(&mut p, &job, outcome);
+        }
+    }
+    assert!(p.dispatch().is_none() && p.tiers(none).0.is_empty());
+    assert!(!p.is_settled() && p.stats().waiting > 0);
+    // Each rest ends with one look, which is enough for one of the two.
+    for blank in [1, 0] {
+        wake(&mut p);
+        churn(&mut p, &mut rev, 1);
+        assert!(p.wakes_at().is_some());
+        let without = |it: &&Shown| p.tiers(**it).0.is_empty();
+        assert_eq!([none, right].iter().filter(without).count(), blank);
+        assert_eq!(p.is_settled(), blank == 0);
+    }
+}
+
+/// A download that is given up, for example.
+#[test]
+fn a_file_that_goes_away_while_it_is_written_says_so() {
+    let none = turns(assets(1)[0])[0];
+    let mut p = Previews::<Img, Shown>::new(LIMITS);
+    frame(&mut p, &[d(none, 100.)]);
+    let fail = |p: &mut Previews<Img, Shown>, failure| {
+        while let Some(job) = p.dispatch() {
+            done(p, &job, Outcome::Failed(failure));
+        }
+    };
+    fail(&mut p, Failure::Changing);
+    assert_eq!(p.failure(none), Some(Failure::Changing));
+    wake(&mut p);
+    fail(&mut p, Failure::Unavailable);
+    assert_eq!(p.failure(none), Some(Failure::Unavailable));
+    assert_eq!(p.wakes_at(), None, "only a check can tell that it is back");
+}
+
+#[test]
+fn nothing_wakes_up_for_a_workspace_that_was_closed() {
+    let none = turns(assets(1)[0])[0];
+    let mut p = Previews::new(LIMITS);
+    frame(&mut p, &[d(none, 100.)]);
+    churn(&mut p, &mut 0, 1);
+    p.clear();
+    assert_eq!(p.wakes_at(), None);
+    assert!(!p.wake(Instant::now() + Duration::from_secs(60)));
+}
+
+/// The file changes all the time while the user looks around, and then stops. Whatever
+/// the order, reading ends by itself, all turns agree, and a rest is never the end.
+#[test]
+fn a_file_that_stops_changing_is_shown_as_it_is_in_the_end() {
+    let mut rests = 0;
+    for seed in 1..=4_000_u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut random = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 20) % limit as u64) as usize
+        };
+        let asset = assets(1)[0];
+        let mut p = Previews::new(Limits {
+            jobs: 1 + random(4),
+            threads: 6,
+            ..LIMITS
+        });
+        let all = Turn::ALL.map(|turn| d(Shown { asset, turn }, 100.));
+        let mut wanted = all.to_vec();
+        frame(&mut p, &wanted);
+        let mut running: Vec<(Job<Shown>, Option<Outcome<Img>>)> = Vec::new();
+        let mut rev = 1;
+        for _ in 0..150 {
+            match random(12) {
+                0 => wanted = all.into_iter().filter(|_| random(3) > 0).collect(),
+                1 if p.wakes_at().is_some() => wake(&mut p),
+                2..=6 => running.extend(p.dispatch().map(|job| (job, None))),
+                7 | 8 if !running.is_empty() => {
+                    let index = random(running.len());
+                    let (job, outcome) = &mut running[index];
+                    outcome.get_or_insert_with(|| read(job, rev));
+                }
+                _ if !running.is_empty() => {
+                    let index = random(running.len());
+                    let (job, outcome) = running.swap_remove(index);
+                    let outcome = outcome.unwrap_or_else(|| match (job.work, random(3)) {
+                        (Work::Decode(_), 0) => Outcome::Failed(Failure::Changing),
+                        _ => read(&job, rev),
+                    });
+                    done(&mut p, &job, outcome);
+                }
+                _ => {}
+            }
+            rev += u64::from(random(3) > 0);
+            frame(&mut p, &wanted);
+            rests += u32::from(p.wakes_at().is_some());
+        }
+        for (job, outcome) in running {
+            let outcome = outcome.unwrap_or_else(|| read(&job, rev));
+            done(&mut p, &job, outcome);
+        }
+        // Nobody asks for a check, and every rest that has begun ends.
+        frame(&mut p, &all);
+        let before = p.stats().probes;
+        work(&mut p, rev);
+        let rested = p.wakes_at().is_some();
+        while p.wakes_at().is_some() {
+            wake(&mut p);
+            work(&mut p, rev);
+        }
+        assert!(p.stats().probes - before <= 12, "seed {seed}");
+        assert!(p.is_settled(), "seed {seed}");
+        let shown = all.map(|it| painted(&mut p, it.asset));
+        assert!(
+            shown.iter().all(|&it| it == shown[0]),
+            "seed {seed}: {shown:?}"
+        );
+        assert!(shown[0].is_some(), "seed {seed}");
+        assert!(!rested || shown[0] == Some(rev), "seed {seed}: an old one");
+    }
+    assert!(rests > 1_000, "{rests}: hardly any rest was tested");
 }

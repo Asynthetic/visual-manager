@@ -111,6 +111,8 @@ pub struct WorkspaceView {
     _ingesting: Option<Task<()>>,
     /// Looks for more previews to load when none has returned for a while.
     retry: Option<Task<()>>,
+    /// Looks again at files that keep changing, and when.
+    nap: Option<(Instant, Task<()>)>,
     /// Running batches of several jobs.
     batches: Vec<Arc<Batch>>,
     /// Waits to take back what a slow batch has not begun.
@@ -155,6 +157,7 @@ impl WorkspaceView {
             focus,
             _ingesting: None,
             retry: None,
+            nap: None,
             batches: Vec::new(),
             overdue: None,
             _subscriptions: [
@@ -217,6 +220,7 @@ impl WorkspaceView {
         self.inspector.reset();
         self.any_turned = false;
         self.retry = None;
+        self.nap = None;
         self.overdue = None;
     }
 
@@ -556,6 +560,27 @@ impl WorkspaceView {
                 });
             }));
         }
+        self.sleep(cx);
+    }
+
+    /// Wakes up when the first of the files that keep changing is due.
+    fn sleep(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.previews.wakes_at() else {
+            return;
+        };
+        if self.nap.as_ref().is_some_and(|(until, _)| *until <= at) {
+            return;
+        }
+        let rest = at.saturating_duration_since(Instant::now());
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(rest).await;
+            let _ = view.update(cx, |view, cx| {
+                view.nap = None;
+                view.previews.wake(at);
+                view.load_previews(cx);
+            });
+        });
+        self.nap = Some((at, task));
     }
 
     fn finish_batch(&mut self, batch: &Batch, cx: &mut Context<Self>) {
@@ -1984,6 +2009,44 @@ pub mod tests {
             view.remark(view.workspace.scene().objects()[0].id)
         });
         assert_eq!(failure, Some("unavailable"));
+    }
+
+    #[gpui::test]
+    fn a_file_that_was_being_written_is_looked_at_again_by_itself(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let remark = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.remark(view.workspace.scene().objects()[0].id)
+            })
+        };
+        view.update(cx, |view, cx| {
+            view.previews.clear();
+            view.previews.want([Demand {
+                asset: view.workspace.scene().objects()[0].payload.shown(),
+                pixels: 100.0,
+                distance: 0.0,
+                selected: false,
+                visible: true,
+            }]);
+            while let Some(job) = view.previews.dispatch() {
+                let failed = Outcome::Failed(Failure::Changing);
+                view.previews.complete(job.id, failed);
+            }
+            view.load_previews(cx);
+        });
+        settle(&view, cx);
+        assert_eq!(remark(cx), Some("being written"));
+        assert_eq!(held(&view, 0, cx), [0; 0]);
+
+        // The window stays active, and nobody asks.
+        cx.executor().advance_clock(Duration::from_millis(500));
+        settle(&view, cx);
+        assert_eq!(remark(cx), None);
+        assert!(!held(&view, 0, cx).is_empty());
+        view.read_with(cx, |view, _| assert!(view.nap.is_none()));
     }
 
     #[gpui::test]
