@@ -21,12 +21,13 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     hash::{BuildHasher, RandomState},
-    io::{self, Write},
+    io::{self, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
 use serde::{
-    Deserialize, Serialize, Serializer,
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, IgnoredAny, MapAccess, Visitor},
     ser::{Error, SerializeSeq},
 };
 use serde_json::{Map, Value};
@@ -465,6 +466,58 @@ impl<T: Serialize, I: Iterator<Item = io::Result<T>> + Clone> Serialize for Each
             list.serialize_element(&record.map_err(S::Error::custom)?)?;
         }
         list.end()
+    }
+}
+
+/// The version that a workspace states, wherever in it. Reads no further than it has
+/// to and keeps nothing. Finds it in all that [`parse`] takes for a workspace, also in
+/// one that is damaged further on. None for anything else.
+pub(crate) fn stated_version(input: impl Read) -> io::Result<Option<u64>> {
+    let mut stated = Stated::default();
+    let input = BufReader::new(input.take(MAX_BYTES));
+    let end = serde_json::Deserializer::from_reader(input).deserialize_map(&mut stated);
+    match (stated, end) {
+        (
+            Stated {
+                is_ours: true,
+                version: Some(version),
+            },
+            _,
+        ) => Ok(Some(version)),
+        (_, Err(error)) if error.is_io() => Err(error.into()),
+        _ => Ok(None),
+    }
+}
+
+/// What the top level of a file says about it.
+#[derive(Default)]
+struct Stated {
+    is_ours: bool,
+    version: Option<u64>,
+}
+
+impl<'de> Visitor<'de> for &mut Stated {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a workspace")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while !self.is_ours || self.version.is_none() {
+            let Some(name) = map.next_key::<String>()? else {
+                break;
+            };
+            match name.as_str() {
+                "format" if !self.is_ours && map.next_value::<String>()? == FORMAT => {
+                    self.is_ours = true;
+                }
+                "version" if self.version.is_none() => self.version = Some(map.next_value()?),
+                "format" | "version" => return Err(de::Error::custom("not a workspace")),
+                _ => drop(map.next_value::<IgnoredAny>()?),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -928,4 +981,72 @@ fn lexical(path: &Path) -> PathBuf {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stated(text: &str) -> Option<u64> {
+        stated_version(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_version_is_found_wherever_a_reader_finds_it() {
+        let format = format!(r#""format":"{FORMAT}""#);
+        let long = "x".repeat(8 << 10);
+        for text in [
+            format!(r#"{{{format},"version":7}}"#),
+            format!(r#" {{ "assets": [], {format}, "links": [], "version" : 7 }}"#),
+            format!(r#"{{"assets":["{long}"],{format},"version":7}}"#),
+            format!(r#"{{"new":{{"format":"other","version":3}},{format},"version":7}}"#),
+            format!(r#"{{"version":7,"note":"\"format\"",{format}}}"#),
+            format!(r#"{{"f\u006frmat":"{FORMAT}","version":7}}"#),
+            // Damaged further on, which does not matter.
+            format!(r#"{{{format},"version":7,"assets":[{{"id"#),
+            format!(r#"{{{format},"version":7,{format}}}"#),
+        ] {
+            assert_eq!(stated(&text), Some(7), "{:.80}", text);
+        }
+    }
+
+    #[test]
+    fn a_nested_format_is_no_proof() {
+        for text in [
+            &format!(r#"{{"x":{{"format":"{FORMAT}"}},"version":1}}"#),
+            &format!(r#"{{"x":"\"format\":\"{FORMAT}\"","version":1}}"#),
+            &format!(r#"[{{"format":"{FORMAT}","version":1}}]"#),
+            &format!(r#"{{"format":["{FORMAT}"],"version":1}}"#),
+            &format!(r#"{{"format":"{FORMAT}","version":"1"}}"#),
+            &format!(r#"{{"format":"{FORMAT}","version":1.5}}"#),
+            &format!(r#"{{"format":"{FORMAT}","version":-1}}"#),
+            &format!(r#"{{"format":"{FORMAT}","format":"{FORMAT}","version":1}}"#),
+            &format!(r#"{{"format":"{FORMAT}","assets":[{{"id"#),
+            r#"{"version":1,"assets":[],"forma"#,
+            &format!(r#"{{"format":"{FORMAT} 2","version":1}}"#),
+            "{}",
+            "",
+            "null",
+            "\u{feff}{}",
+        ] {
+            assert_eq!(stated(text), None, "{text}");
+        }
+        assert_eq!(
+            stated_version(&b"\xff\xd8\xff\xe0 a photo"[..]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_disk_that_fails_is_not_taken_for_a_foreign_file() {
+        struct Failing;
+        impl io::Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("the disk is gone"))
+            }
+        }
+        let start = format!(r#"{{"format":"{FORMAT}","#);
+        let input = io::Read::chain(start.as_bytes(), Failing);
+        assert!(stated_version(input).is_err());
+    }
 }

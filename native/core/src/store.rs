@@ -13,7 +13,7 @@
 //! synced afterwards, a power failure could still bring the old file back, which
 //! [`Saved::doubt`] reports.
 //!
-//! Only files that begin like a workspace are ever replaced, whatever the user
+//! Only files that say that they are workspaces are ever replaced, whatever the user
 //! has confirmed, so a mistaken choice cannot destroy a photo. That holds against
 //! any program for a name that was free: the new file never replaces one that
 //! appears in the last instant. An existing workspace is checked and replaced under
@@ -42,7 +42,7 @@ use std::{
 
 use crate::{
     discovery,
-    document::{self, Document, DocumentError, FORMAT, MAX_BYTES, VERSION},
+    document::{self, Document, DocumentError, MAX_BYTES, VERSION},
     identity::{FileKey, Revision},
 };
 
@@ -56,7 +56,8 @@ const ROUNDS: usize = 100;
 const SAME_TIME_NS: u64 = 2_000_000_000;
 /// Paths that are tried to find out where the media is now.
 const SAMPLE: usize = 32;
-/// Where the format and version of a file have to appear.
+/// What a file that is filled under its own name gets first. Holds the format and
+/// version, which tell a beginning from someone else's file.
 const HEAD: u64 = 4096;
 /// Temporary files with fixed names for each target, so that ones left behind
 /// by a crash are found and used again instead of piling up.
@@ -608,29 +609,12 @@ fn check_target(path: &Path, replace: Replace) -> Result<Option<fs::Permissions>
         Replace::Any if metadata.len() == 0 => return Err(SaveError::Empty),
         Replace::Any => {}
     }
-    let mut head = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(HEAD).read_to_end(&mut head))
-        .map_err(failed)?;
-    match version(&String::from_utf8_lossy(&head)) {
+    let version = File::open(path).and_then(document::stated_version);
+    match version.map_err(failed)? {
         Some(version) if version > VERSION => Err(SaveError::TooNew(version)),
         Some(_) => Ok(Some(metadata.permissions())),
         None => Err(SaveError::NotAWorkspace),
     }
-}
-
-/// The version that the beginning of a workspace states. Works for one that is
-/// damaged further on, which may be replaced.
-fn version(head: &str) -> Option<u64> {
-    let value = |name: &str| {
-        let (_, rest) = head.split_once(&format!("\"{name}\""))?;
-        Some(rest.trim_start().strip_prefix(':')?.trim_start())
-    };
-    let format = head.trim_start().starts_with('{')
-        && value("format")?.starts_with(&format!("\"{FORMAT}\""));
-    let digits = value("version").filter(|_| format)?;
-    let end = digits.find(|c: char| !c.is_ascii_digit())?;
-    digits[..end].parse().ok()
 }
 
 /// Refuses to write more than can be read again, and counts.
@@ -797,7 +781,7 @@ fn is_new(metadata: &fs::Metadata) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        document::{Asset, Key, Object, Root},
+        document::{Asset, FORMAT, Key, Object, Root},
         geometry::{Rect, Turn},
         identity::Locator,
     };
