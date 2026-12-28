@@ -7,6 +7,7 @@
 use crate::{
     MAX_SOURCE_PIXELS, MediaError,
     companion::Capture,
+    imageio::Drawing,
     same_shape,
     tiff::{Directory, Entry, ReadAt, Tiff},
 };
@@ -77,6 +78,15 @@ impl Raw {
         match self.orientation {
             5..=8 => (largest.height, largest.width),
             _ => (largest.width, largest.height),
+        }
+    }
+
+    /// How to draw a preview, whose own profile, even a damaged one, counts more than
+    /// what the RAW file says about its colors.
+    pub fn drawing(&self, preview: Preview, has_profile: bool) -> Drawing {
+        Drawing {
+            orientation: self.orientation,
+            adobe_rgb: preview.adobe_rgb && !has_profile,
         }
     }
 

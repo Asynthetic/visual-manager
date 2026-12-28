@@ -322,27 +322,75 @@ fn decimal(value: f64) -> String {
     text.strip_suffix(".0").map(str::to_owned).unwrap_or(text)
 }
 
-/// The EXIF in a JPEG, or in the first part of one.
-pub fn exif_in_jpeg(bytes: &[u8]) -> Option<&[u8]> {
-    let mut rest = bytes.strip_prefix(b"\xff\xd8")?;
-    loop {
+/// The segments of a JPEG file up to its pixels, as markers and contents.
+struct Segments<'a> {
+    rest: &'a [u8],
+    /// Whether all of them were there.
+    ended: bool,
+}
+
+impl<'a> Segments<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            rest: bytes.strip_prefix(b"\xff\xd8").unwrap_or_default(),
+            ended: false,
+        }
+    }
+}
+
+impl<'a> Iterator for Segments<'a> {
+    type Item = (u8, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
         // Any number of these may fill the space before a marker.
-        let filled = rest.iter().position(|&byte| byte != 0xff)?;
-        let marker = rest[filled];
-        // Pixels follow, or the end.
-        if filled == 0 || matches!(marker, 0xda | 0xd9) {
+        let filled = self.rest.iter().position(|&byte| byte != 0xff)?;
+        let marker = self.rest[filled];
+        if filled == 0 {
             return None;
         }
-        let segment = &rest[filled + 1..];
+        // Pixels follow, or the end.
+        if matches!(marker, 0xda | 0xd9) {
+            self.ended = true;
+            return None;
+        }
+        let segment = &self.rest[filled + 1..];
         let length = usize::from(u16::from_be_bytes([*segment.first()?, *segment.get(1)?]));
         let body = segment.get(2..length)?;
-        if marker == 0xe1
-            && let Some(exif) = body.strip_prefix(b"Exif\0\0")
-        {
-            return Some(exif);
-        }
-        rest = &segment[length..];
+        self.rest = &segment[length..];
+        Some((marker, body))
     }
+}
+
+/// The EXIF in a JPEG, or in the first part of one.
+pub fn exif_in_jpeg(bytes: &[u8]) -> Option<&[u8]> {
+    Segments::new(bytes)
+        .filter(|segment| segment.0 == 0xe1)
+        .find_map(|(_, body)| body.strip_prefix(b"Exif\0\0"))
+}
+
+/// Whether a JPEG file that begins with these bytes has nothing more to say before
+/// its pixels.
+pub fn has_jpeg_header(bytes: &[u8]) -> bool {
+    let mut segments = Segments::new(bytes);
+    segments.by_ref().for_each(drop);
+    segments.ended
+}
+
+/// The color profile that a JPEG file brings along for its own pixels, usable or
+/// not. Its parts are joined in the order they are in. The thumbnail in the camera's
+/// notes may have one as well, which does not count.
+pub fn icc_in_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut profile = None;
+    for (marker, body) in Segments::new(bytes) {
+        if marker == 0xe2
+            && let Some(part) = body.strip_prefix(b"ICC_PROFILE\0")
+        {
+            // Which part of how many it is comes first.
+            let part = part.get(2..).unwrap_or_default();
+            profile.get_or_insert_with(Vec::new).extend_from_slice(part);
+        }
+    }
+    profile
 }
 
 /// The name in an ICC profile.
@@ -667,6 +715,43 @@ mod tests {
         assert_eq!(exif_in_jpeg(&late), None);
         let short = [&start[..], &[0xff, 0xe0, 0, 0], &exif].concat();
         assert_eq!(exif_in_jpeg(&short), None);
+    }
+
+    #[test]
+    fn a_profile_in_a_jpeg_belongs_to_its_own_pixels() {
+        let segment = |marker: u8, body: &[u8]| {
+            let length = (body.len() as u16 + 2).to_be_bytes();
+            [&[0xff, marker], &length[..], body].concat()
+        };
+        let part = |at: u8, body: &str| {
+            segment(
+                0xe2,
+                &[b"ICC_PROFILE\0", &[at, 2][..], body.as_bytes()].concat(),
+            )
+        };
+        let file = |segments: &[Vec<u8>]| [b"\xff\xd8", &segments.concat()[..]].concat();
+        let pixels = segment(0xda, b"");
+        let own = [part(1, "one"), segment(0xe2, b"MPF\0"), part(2, "two")];
+        let whole = file(&[own.concat(), pixels.clone()]);
+        assert_eq!(icc_in_jpeg(&whole).unwrap(), b"onetwo");
+        assert!(has_jpeg_header(&whole));
+        // There may be more to come.
+        for end in 0..whole.len() - pixels.len() + 1 {
+            assert!(!has_jpeg_header(&whole[..end]));
+            icc_in_jpeg(&whole[..end]);
+        }
+
+        let thumbnail = file(&[part(1, "other"), pixels.clone()]);
+        let notes = segment(0xe1, &[b"Exif\0\0", &thumbnail[..]].concat());
+        let comment = segment(0xfe, b"ICC_PROFILE\0\x01\x01text");
+        let none = file(&[notes, comment, pixels.clone(), part(1, "late")]);
+        assert_eq!(icc_in_jpeg(&none), None);
+        // Without any contents it is one that cannot be used, and not none.
+        for body in [&b"ICC_PROFILE\0"[..], b"ICC_PROFILE\0\x01\x01"] {
+            let empty = file(&[segment(0xe2, body), pixels.clone()]);
+            assert_eq!(icc_in_jpeg(&empty).unwrap(), b"");
+        }
+        assert_eq!(icc_in_jpeg(b""), None);
     }
 
     #[test]

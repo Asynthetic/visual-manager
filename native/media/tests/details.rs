@@ -5,12 +5,17 @@ mod support;
 
 use std::{fs, path::Path, sync::atomic::AtomicBool};
 
+use objc2_core_foundation::CFString;
+use objc2_core_graphics::{
+    CGColorSpace, kCGColorSpaceAdobeRGB1998, kCGColorSpaceDisplayP3,
+    kCGColorSpaceGenericGrayGamma2_2, kCGColorSpaceSRGB,
+};
 use support::{
     Directory, Source, encode,
     raw::{self, ASCII, Entry, LONG, RATIO, SHORT, Tiff},
 };
 use visual_manager_media::{
-    Details, Format, MAX_ENCODED_BYTES, MediaError, Origin, Shot, details, probe,
+    Details, Format, MAX_ENCODED_BYTES, MediaError, Origin, Shot, decode, details, probe,
 };
 
 static NEVER: AtomicBool = AtomicBool::new(false);
@@ -215,4 +220,170 @@ fn damage_and_changes_are_errors_and_cancelling_stops() {
     assert!(matches!(missing, Err(MediaError::Unavailable(_))));
     let note = directory.file("a.txt", "text");
     assert_eq!(details(&note, &NEVER), Err(MediaError::Unsupported));
+}
+
+const SRGB: &str = "sRGB IEC61966-2.1";
+const ADOBE: &str = "Adobe RGB (1998)";
+const UNUSABLE: &str = "sRGB IEC61966-2.1 (embedded profile not usable)";
+
+/// The profile that CoreGraphics has for a color space.
+fn icc(name: &'static CFString) -> Vec<u8> {
+    let space = CGColorSpace::with_name(Some(name)).unwrap();
+    CGColorSpace::icc_data(Some(&space)).unwrap().to_vec()
+}
+
+fn display_p3() -> Vec<u8> {
+    // SAFETY: an immutable string exported by CoreGraphics.
+    icc(unsafe { kCGColorSpaceDisplayP3 })
+}
+
+/// A JPEG with the same red in all its pixels, which has other colors in other
+/// spaces, and with these segments and no others.
+fn red(width: u32, height: u32, segments: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let rgb = [200, 60, 40].repeat((width * height) as usize);
+    let mut plain = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut plain, 95)
+        .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let mut file = plain[..2].to_vec();
+    for (marker, body) in segments {
+        file.extend([0xff, *marker]);
+        file.extend((body.len() as u16 + 2).to_be_bytes());
+        file.extend(body);
+    }
+    file.extend(&plain[2..]);
+    file
+}
+
+fn part(at: u8, count: u8, profile: &[u8]) -> (u8, Vec<u8>) {
+    let body = [b"ICC_PROFILE\0", &[at, count][..], profile].concat();
+    (0xe2, body)
+}
+
+/// The name that is shown, and the color that is drawn.
+fn seen(directory: &Directory, name: &str, bytes: &[u8]) -> (Option<String>, [u8; 3]) {
+    let path = directory.file(name, bytes);
+    let pixels = decode(&path, 256, &NEVER).unwrap();
+    let color = [pixels.bgra[2], pixels.bgra[1], pixels.bgra[0]];
+    (read(&path).profile, color)
+}
+
+#[test]
+fn the_profile_of_a_raw_preview_is_the_one_it_is_drawn_with() {
+    let directory = Directory::new();
+    let thumbnail = red(160, 120, &[]);
+    let p3 = display_p3();
+    // SAFETY: immutable strings exported by CoreGraphics.
+    let (srgb, adobe, gray) = unsafe {
+        (
+            icc(kCGColorSpaceSRGB),
+            icc(kCGColorSpaceAdobeRGB1998),
+            icc(kCGColorSpaceGenericGrayGamma2_2),
+        )
+    };
+    let nameless = {
+        let mut profile = p3.clone();
+        let at = profile.windows(4).position(|tag| tag == b"desc").unwrap();
+        profile[at..at + 4].copy_from_slice(b"none");
+        profile
+    };
+    let (one, two) = p3.split_at(p3.len() / 2);
+    let notes = {
+        let small = red(16, 16, &[part(1, 1, &p3)]);
+        [b"Exif\0\0", &exif(1)[..], &small].concat()
+    };
+
+    let (as_srgb, as_adobe, as_p3) = ([201, 61, 40], [233, 58, 34], [219, 43, 23]);
+    let own = |name, color| [(name, color); 2];
+    let flag = [(SRGB, as_srgb), (ADOBE, as_adobe)];
+    for (what, segments, [srgb_flag, adobe_flag]) in [
+        ("none", vec![], flag),
+        ("P3", vec![part(1, 1, &p3)], own("Display P3", as_p3)),
+        ("sRGB", vec![part(1, 1, &srgb)], own(SRGB, as_srgb)),
+        ("Adobe RGB", vec![part(1, 1, &adobe)], own(ADOBE, as_adobe)),
+        (
+            "in parts",
+            vec![part(1, 2, one), part(2, 2, two)],
+            own("Display P3", as_p3),
+        ),
+        (
+            "without a name",
+            vec![part(1, 1, &nameless)],
+            own("Embedded, without a name", as_p3),
+        ),
+        (
+            "garbage",
+            vec![part(1, 1, &[0x41; 500])],
+            own(UNUSABLE, as_srgb),
+        ),
+        ("empty", vec![part(1, 1, &[])], own(UNUSABLE, as_srgb)),
+        ("cut short", vec![part(1, 1, one)], own(UNUSABLE, as_srgb)),
+        ("for gray", vec![part(1, 1, &gray)], own(UNUSABLE, as_srgb)),
+        // Neither of these is about the pixels.
+        ("in the thumbnail", vec![(0xe1, notes)], flag),
+        ("in a comment", vec![(0xfe, part(1, 1, &p3).1)], flag),
+    ] {
+        let preview = red(600, 400, &segments);
+        let near = |(name, color): (Option<String>, [u8; 3]), expected: (&str, [u8; 3])| {
+            assert_eq!(name.as_deref(), Some(expected.0), "{what}");
+            let is_near = (0..3).all(|at| color[at].abs_diff(expected.1[at]) <= 3);
+            assert!(is_near, "{what}: {color:?} instead of {:?}", expected.1);
+        };
+        let dng = |space| raw::dng(1, &[&preview], space);
+        near(seen(&directory, "a.dng", &dng(2)), srgb_flag);
+        near(seen(&directory, "b.dng", &dng(3)), adobe_flag);
+        // This one has no flag, which means sRGB.
+        let arw = raw::arw(1, &preview, &thumbnail);
+        near(seen(&directory, "c.arw", &arw), srgb_flag);
+    }
+
+    // The same as for the picture on its own.
+    let photo = red(600, 400, &[part(1, 1, &p3)]);
+    let arw = raw::arw(6, &photo, &thumbnail);
+    assert_eq!(
+        seen(&directory, "a.jpg", &photo),
+        seen(&directory, "a.arw", &arw)
+    );
+}
+
+#[test]
+fn the_largest_of_several_raw_previews_is_described() {
+    let directory = Directory::new();
+    let p3 = red(1200, 800, &[part(1, 1, &display_p3())]);
+    let plain = red(600, 400, &[]);
+    for previews in [[&p3[..], &plain], [&plain, &p3]] {
+        let path = directory.file("a.dng", raw::dng(1, &previews, 3));
+        let found = read(&path);
+        assert_eq!(found.width, 1200);
+        assert_eq!(found.profile.as_deref(), Some("Display P3"));
+    }
+    let large = red(1200, 800, &[]);
+    let small = red(600, 400, &[part(1, 1, &display_p3())]);
+    let path = directory.file("a.dng", raw::dng(1, &[&small, &large], 3));
+    assert_eq!(read(&path).profile.as_deref(), Some(ADOBE));
+}
+
+#[test]
+fn a_profile_far_into_a_raw_preview_is_found_or_said_to_be_unknown() {
+    let directory = Directory::new();
+    let named = |preview: &[u8]| {
+        let path = directory.file("a.dng", raw::dng(1, &[preview], 2));
+        read(&path).profile
+    };
+    let mut segments = vec![(0xe3, vec![0; 65_000]); 10];
+    segments.push(part(1, 1, &display_p3()));
+    assert_eq!(
+        named(&red(600, 400, &segments)).as_deref(),
+        Some("Display P3")
+    );
+
+    // More than is read, between the size and the pixels.
+    let mut preview = red(600, 400, &[]);
+    let pixels = preview
+        .windows(2)
+        .position(|at| at == [0xff, 0xda])
+        .unwrap();
+    let filler = [&[0xff, 0xe3, 0xff, 0xff][..], &[0; 0xfffd]].concat();
+    preview.splice(pixels..pixels, filler.repeat(70));
+    assert_eq!(named(&preview), None, "nothing is claimed about the rest");
 }

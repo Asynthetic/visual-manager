@@ -4,15 +4,24 @@
 //! needed in nearly all of them, and TIFF and RAW files are read in small pieces.
 //! What lies elsewhere is reported as missing.
 
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{
+    fs::File,
+    io::{Seek, SeekFrom},
+    path::Path,
+    sync::atomic::AtomicBool,
+};
 
 use objc2::rc::autoreleasepool;
-use visual_manager_core::details::{Details, Origin, Shot, profile_name};
+use visual_manager_core::details::{
+    Details, Origin, Shot, has_jpeg_header, icc_in_jpeg, profile_name,
+};
 
 use crate::{
     Format, HEADER_BYTES, MAX_SOURCE_PIXELS, MediaError, SHARED_BYTES,
     imageio::Source,
-    open, previews, proceed, raw, read, supported,
+    open, previews, proceed,
+    raw::{self, Raw},
+    read, supported,
     tiff::{ReadAt, Tiff},
     unavailable, unchanged,
 };
@@ -37,10 +46,6 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
                 _ => (width, height),
             };
             let sensor = Some(raw.image).filter(|image| image.0 > 0 && image.1 > 0);
-            let profile = match raw.largest().adobe_rgb {
-                true => "Adobe RGB (1998)",
-                false => "sRGB",
-            };
             return Ok(Details {
                 fingerprint,
                 format: raw_name(path),
@@ -49,14 +54,14 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
                 origin: Origin::Embedded {
                     raw: sensor.map(turned),
                 },
-                profile: Some(profile.into()),
+                profile: preview_profile(&mut file, &raw, cancelled)?,
                 shot: shot(&file, size)?,
                 video: None,
             });
         }
         let mut found = Err(MediaError::Corrupt);
         for limit in [HEADER_BYTES, SHARED_BYTES] {
-            std::io::Seek::rewind(&mut file).map_err(unavailable)?;
+            file.rewind().map_err(unavailable)?;
             let start = read(&mut file, size.min(limit), || proceed(cancelled))?;
             if start.starts_with(b"II*\0") || start.starts_with(b"MM\0*") {
                 let (width, height, profile, shot) = tiff(&file, size)?;
@@ -116,6 +121,41 @@ fn name(format: Format) -> &'static str {
 fn raw_name(path: &Path) -> String {
     let kind = path.extension().unwrap_or_default().to_string_lossy();
     format!("{} RAW", kind.to_uppercase())
+}
+
+/// The name of the profile that the colors of the largest preview are converted from.
+/// It comes from the same place as in [`crate::decode`], but only the start of the
+/// preview is read.
+fn preview_profile(
+    file: &mut File,
+    raw: &Raw,
+    cancelled: &AtomicBool,
+) -> Result<Option<String>, MediaError> {
+    let preview = raw.largest();
+    let mut start = Vec::new();
+    for limit in [HEADER_BYTES, SHARED_BYTES] {
+        file.seek(SeekFrom::Start(preview.offset))
+            .map_err(unavailable)?;
+        start = read(file, preview.length.min(limit), || proceed(cancelled))?;
+        if has_jpeg_header(&start) || preview.length <= limit {
+            break;
+        }
+    }
+    if !has_jpeg_header(&start) && (start.len() as u64) < preview.length {
+        // There might be a profile further on.
+        return Ok(None);
+    }
+    let own = icc_in_jpeg(&start);
+    let drawing = raw.drawing(preview, own.is_some());
+    let used = autoreleasepool(|_| Source::new(start).ok()?.profile(drawing));
+    Ok(used.and_then(|used| {
+        let name = profile_name(&used);
+        match own {
+            Some(own) if own != used => Some(format!("{} (embedded profile not usable)", name?)),
+            Some(_) => Some(name.unwrap_or_else(|| "Embedded, without a name".into())),
+            None => name,
+        }
+    }))
 }
 
 /// The camera's notes in a RAW or TIFF file.

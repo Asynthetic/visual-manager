@@ -237,6 +237,24 @@ impl Source {
         }
     }
 
+    /// The color profile that the colors of the primary image are converted from when
+    /// it is drawn like this. Pixels are not decoded, and may be missing.
+    ///
+    /// This is not always the profile in the file, whose name ImageIO gives even if
+    /// it does not use it.
+    pub fn profile(&self, drawing: Drawing) -> Option<Vec<u8>> {
+        // SAFETY: the options have the boolean value ImageIO documents.
+        let image = unsafe {
+            let options =
+                Dictionary::from_slices(&[kCGImageSourceShouldCache], &[CFBoolean::new(false)]);
+            self.source
+                .image_at_index(self.source.primary_image_index(), Some(options.as_opaque()))
+        }?;
+        let tagged = tagged(&image, drawing);
+        let space = CGImage::color_space(Some(tagged.as_deref().unwrap_or(&image)))?;
+        Some(CGColorSpace::icc_data(Some(&space))?.to_vec())
+    }
+
     /// Decodes the primary image with its longest side at most `max_pixel`, either
     /// oriented for display or as it is stored. An embedded thumbnail is never
     /// used: it may be smaller than requested, stale or cropped.
@@ -293,6 +311,16 @@ impl Drawing {
     };
 }
 
+/// The picture with the colors it has to be drawn in, unless it has them already.
+fn tagged(image: &CGImage, drawing: Drawing) -> Option<CFRetained<CGImage>> {
+    if !drawing.adobe_rgb {
+        return None;
+    }
+    // SAFETY: the name is an immutable string exported by CoreGraphics.
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceAdobeRGB1998 }))?;
+    CGImage::new_copy_with_color_space(Some(image), Some(&space))
+}
+
 /// Draws into tight sRGB rows and undoes the premultiplication that a bitmap
 /// context requires.
 pub fn straight_srgb(image: &CGImage, drawing: Drawing) -> Result<(u32, u32, Vec<u8>), MediaError> {
@@ -301,12 +329,7 @@ pub fn straight_srgb(image: &CGImage, drawing: Drawing) -> Result<(u32, u32, Vec
         5..=8 => (stored_height, stored_width),
         _ => (stored_width, stored_height),
     };
-    let tagged = match drawing.adobe_rgb {
-        // SAFETY: the name is an immutable string exported by CoreGraphics.
-        true => CGColorSpace::with_name(Some(unsafe { kCGColorSpaceAdobeRGB1998 }))
-            .and_then(|space| CGImage::new_copy_with_color_space(Some(image), Some(&space))),
-        false => None,
-    };
+    let tagged = tagged(image, drawing);
     let image = tagged.as_deref().unwrap_or(image);
     let mut bgra = vec![0; width * height * 4];
     // SAFETY: the name is an immutable string exported by CoreGraphics.
