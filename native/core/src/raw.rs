@@ -7,6 +7,8 @@
 use std::path::Path;
 
 use crate::{
+    details::{Details, Origin, Shot},
+    identity::Fingerprint,
     media::{MAX_SOURCE_PIXELS, MediaError, same_shape},
     tiff::{Directory, Entry, ReadAt, Tiff},
 };
@@ -51,6 +53,8 @@ pub struct Preview {
     pub height: u32,
     /// Its colors are Adobe RGB unless the JPEG has a profile that says otherwise.
     pub adobe_rgb: bool,
+    /// It has to be in memory as a whole while it is decoded.
+    pub progressive: bool,
 }
 
 impl Preview {
@@ -74,9 +78,13 @@ impl Raw {
     /// The size of the largest preview after orientation.
     pub fn shown(&self) -> (u32, u32) {
         let largest = self.largest();
+        self.upright((largest.width, largest.height))
+    }
+
+    fn upright(&self, (width, height): (u32, u32)) -> (u32, u32) {
         match self.orientation {
-            5..=8 => (largest.height, largest.width),
-            _ => (largest.width, largest.height),
+            5..=8 => (height, width),
+            _ => (width, height),
         }
     }
 
@@ -241,6 +249,51 @@ pub fn capture(file: &dyn ReadAt, size: u64) -> Result<Capture, MediaError> {
     Ok(capture)
 }
 
+/// What the inspector says about a RAW file. `profile` names the one of its largest
+/// preview. The notes of the camera are read here, and what is damaged is left out.
+pub fn describe(
+    raw: &Raw,
+    path: &Path,
+    file: &dyn ReadAt,
+    fingerprint: Fingerprint,
+    profile: Option<String>,
+) -> Result<Details, MediaError> {
+    let (width, height) = raw.shown();
+    let sensor = Some(raw.image).filter(|image| image.0 > 0 && image.1 > 0);
+    let kind = path.extension().unwrap_or_default().to_string_lossy();
+    Ok(Details {
+        fingerprint,
+        format: format!("{} RAW", kind.to_uppercase()),
+        width,
+        height,
+        origin: Origin::Embedded {
+            raw: sensor.map(|image| raw.upright(image)),
+            previews: raw.previews.len(),
+        },
+        profile,
+        shot: shot(file, fingerprint.size)?,
+        video: None,
+    })
+}
+
+fn shot(file: &dyn ReadAt, size: u64) -> Result<Shot, MediaError> {
+    let Some((mut tiff, _)) = Tiff::open(file, size)? else {
+        return Ok(Shot::default());
+    };
+    let mut failed = None;
+    let shot = Shot::read(&mut |at, length| match tiff.bytes(at, length) {
+        Ok(bytes) => Some(bytes.to_vec()),
+        Err(error) => {
+            // What is damaged is left out, but a disk that fails is no gap.
+            if error != MediaError::Corrupt {
+                failed.get_or_insert(error);
+            }
+            None
+        }
+    });
+    failed.map_or(Ok(shot), Err)
+}
+
 /// Turns damage into nothing, but keeps the failure to read.
 pub fn known<T>(result: Result<T, MediaError>) -> Result<Option<T>, MediaError> {
     match result {
@@ -282,7 +335,7 @@ fn preview(
         return Ok(None);
     }
     let (offset, length) = (u64::from(offset), u64::from(length));
-    let Some((width, height)) = jpeg_size(tiff, offset, length)? else {
+    let Some((width, height, progressive)) = jpeg_size(tiff, offset, length)? else {
         return Ok(None);
     };
     let fits = u64::from(width) * u64::from(height) <= MAX_SOURCE_PIXELS;
@@ -292,12 +345,17 @@ fn preview(
         width,
         height,
         adobe_rgb: color_space.map_or(shot_in_adobe_rgb, |space| space == 3),
+        progressive,
     }))
 }
 
-/// The size of an 8-bit gray or color JPEG that ImageIO decodes, or nothing for
-/// lossless RAW data and whatever else is there.
-fn jpeg_size(tiff: &mut Tiff, start: u64, length: u64) -> Result<Option<(u32, u32)>, MediaError> {
+/// The size of an 8-bit gray or color JPEG that the decoders accept, and whether it
+/// is progressive, or nothing for lossless RAW data and whatever else is there.
+fn jpeg_size(
+    tiff: &mut Tiff,
+    start: u64,
+    length: u64,
+) -> Result<Option<(u32, u32, bool)>, MediaError> {
     let end = start + length;
     // All of it has to be in the file, not only the part that is read here.
     if end > tiff.size {
@@ -318,10 +376,11 @@ fn jpeg_size(tiff: &mut Tiff, start: u64, length: u64) -> Result<Option<(u32, u3
         let pair = |index| u32::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
         match bytes[..2] {
             [0xff, 0xff] => at += 1,
-            [0xff, 0xc0..=0xc2] => {
+            [0xff, kind @ 0xc0..=0xc2] => {
                 let (height, width, components) = (pair(5), pair(7), bytes[9]);
                 let known = bytes[4] == 8 && matches!(components, 1 | 3);
-                return Ok((known && width > 0 && height > 0).then_some((width, height)));
+                let found = (width, height, kind == 0xc2);
+                return Ok((known && width > 0 && height > 0).then_some(found));
             }
             // Other encodings, or pixels before a size.
             [0xff, 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xda] => break,
@@ -451,6 +510,86 @@ mod tests {
             );
             let raw = find(&tiff.finish(first)).unwrap().unwrap();
             assert_eq!(raw.largest().adobe_rgb, expected);
+        }
+    }
+
+    #[test]
+    fn a_progressive_preview_is_told_apart() {
+        let (large, mut small) = (jpeg(600, 400), jpeg(300, 200));
+        let frame = small.windows(2).position(|at| at == [0xff, 0xc0]).unwrap();
+        small[frame + 1] = 0xc2;
+        let raw = find(&dng(1, &[&large, &small], 2)).unwrap().unwrap();
+        let progressive: Vec<_> = raw.previews.iter().map(|it| it.progressive).collect();
+        assert_eq!(progressive, [true, false]);
+    }
+
+    #[test]
+    fn a_raw_file_is_described_from_its_directories() {
+        let preview = jpeg(600, 400);
+        for (orientation, shown, sensor) in [
+            (1, "600 × 400", "6048 × 4024"),
+            (8, "400 × 600", "4024 × 6048"),
+        ] {
+            let mut tiff = Builder::new(true);
+            let at = tiff.data(&preview);
+            let image = [(WIDTH, LONG, vec![6048]), (HEIGHT, LONG, vec![4024])];
+            let image = tiff.directory(&image, 0);
+            let exif = tiff.directory(&fixtures::exif_entries(), 0);
+            // Latitude and longitude, which nobody is to learn from here.
+            let degrees = |degrees| vec![degrees, 1, 24, 1, 0, 1];
+            let place = tiff.directory(
+                &[
+                    (2, fixtures::RATIO, degrees(37)),
+                    (4, fixtures::RATIO, degrees(122)),
+                ],
+                0,
+            );
+            let first = tiff.directory(
+                &[
+                    (COMPRESSION, SHORT, vec![6]),
+                    (MAKE, 2, fixtures::text("Maker")),
+                    (MODEL, 2, fixtures::text("Model 1")),
+                    (ORIENTATION, SHORT, vec![orientation]),
+                    (SUBDIRECTORIES, LONG, vec![image]),
+                    (JPEG_OFFSET, LONG, vec![at]),
+                    (JPEG_LENGTH, LONG, vec![preview.len() as u32]),
+                    (EXIF, LONG, vec![exif]),
+                    (0x8825, LONG, vec![place]),
+                ],
+                0,
+            );
+            let bytes = tiff.finish(first);
+            let fingerprint = Fingerprint {
+                volume: 1,
+                file: 2,
+                size: bytes.len() as u64,
+                modified_ns: 3,
+                changed_ns: 4,
+            };
+            let raw = find(&bytes).unwrap().unwrap();
+            let file = Failing(&bytes, 0..0);
+            let profile = Some("A profile".into());
+            let path = Path::new("a.arw");
+            let details = describe(&raw, path, &file, fingerprint, profile).unwrap();
+            assert_eq!(details.fingerprint, fingerprint);
+            assert!(details.shot.has_location);
+            assert!(matches!(
+                details.origin,
+                Origin::Embedded { previews: 1, .. }
+            ));
+            let lines = details.lines();
+            let value = |label| {
+                let line = lines.iter().find(|line| line.label == label);
+                line.and_then(|line| line.value.as_deref()).unwrap()
+            };
+            assert_eq!(value("Kind"), "ARW RAW");
+            assert_eq!(value("RAW image"), sensor);
+            assert!(value("Shown at most").starts_with(shown));
+            assert_eq!(value("Taken"), "2026-01-02 03:04:05");
+            assert_eq!(value("Camera"), "Maker Model 1");
+            assert_eq!(value("Color"), "A profile");
+            assert_eq!(value("Location"), "In the file, not shown here");
+            assert!(!format!("{details:?} {lines:?}").contains("122"));
         }
     }
 
