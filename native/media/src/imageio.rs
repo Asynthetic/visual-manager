@@ -3,8 +3,8 @@
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint,
-    CGRect, CGSize,
+    CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType,
+    CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGDataProvider, CGImage,
@@ -12,13 +12,19 @@ use objc2_core_graphics::{
 };
 use objc2_image_io::{
     CGImageSource, kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifDictionary,
-    kCGImagePropertyExifSubsecTimeOriginal, kCGImagePropertyHasAlpha,
+    kCGImagePropertyExifExposureTime, kCGImagePropertyExifFNumber,
+    kCGImagePropertyExifFocalLenIn35mmFilm, kCGImagePropertyExifFocalLength,
+    kCGImagePropertyExifISOSpeedRatings, kCGImagePropertyExifLensModel,
+    kCGImagePropertyExifOffsetTimeOriginal, kCGImagePropertyExifSubsecTimeOriginal,
+    kCGImagePropertyGPSDictionary, kCGImagePropertyGPSLatitude, kCGImagePropertyHasAlpha,
     kCGImagePropertyMakerAppleDictionary, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
-    kCGImagePropertyPixelWidth, kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFMake,
-    kCGImagePropertyTIFFModel, kCGImageSourceCreateThumbnailFromImageAlways,
-    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCache,
-    kCGImageSourceThumbnailMaxPixelSize,
+    kCGImagePropertyPixelWidth, kCGImagePropertyProfileName, kCGImagePropertyTIFFDictionary,
+    kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel,
+    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
+    kCGImageSourceShouldCache, kCGImageSourceThumbnailMaxPixelSize,
 };
+
+use visual_manager_core::details::{Shot, clean, measured};
 
 use crate::{Format, MAX_SOURCE_PIXELS, MediaError, companion::Capture};
 
@@ -152,6 +158,69 @@ impl Source {
         }
     }
 
+    /// Reads what the camera noted, and the name of the color profile.
+    pub fn notes(&self) -> (Shot, Option<String>) {
+        // SAFETY: ImageIO documents string keys, and every value is a CFType.
+        let properties = unsafe {
+            self.source
+                .properties_at_index(self.source.primary_image_index(), None)
+                .map(|properties| CFRetained::cast_unchecked::<Dictionary>(properties))
+        };
+        let Some(properties) = properties else {
+            return Default::default();
+        };
+        let group = |key: &CFString| {
+            let group = properties.get(key)?.downcast::<CFDictionary>().ok()?;
+            // SAFETY: as above. The groups are dictionaries with string keys.
+            Some(unsafe { CFRetained::cast_unchecked::<Dictionary>(group) })
+        };
+        let text = |group: &Option<CFRetained<Dictionary>>, key: &CFString| {
+            let value = group.as_ref()?.get(key)?;
+            clean(&value.downcast_ref::<CFString>()?.to_string())
+        };
+        let number = |group: &Option<CFRetained<Dictionary>>, key: &CFString| {
+            let value = group.as_ref()?.get(key)?;
+            measured(value.downcast_ref::<CFNumber>()?.as_f64()?)
+        };
+        // SAFETY: the keys are immutable strings exported by ImageIO.
+        unsafe {
+            let camera = group(kCGImagePropertyTIFFDictionary);
+            let exif = group(kCGImagePropertyExifDictionary);
+            let place = group(kCGImagePropertyGPSDictionary);
+            // One number for each of the ways to measure it.
+            let iso = exif.as_ref().and_then(|exif| {
+                let all = exif.get(kCGImagePropertyExifISOSpeedRatings)?;
+                let all = all.downcast::<CFArray>().ok()?;
+                let first = CFRetained::cast_unchecked::<CFArray<CFType>>(all).get(0)?;
+                u32::try_from(first.downcast_ref::<CFNumber>()?.as_i64()?).ok()
+            });
+            let whole = |value: f64| (value <= f64::from(u32::MAX)).then_some(value as u32);
+            let orientation = integer(&properties, kCGImagePropertyOrientation);
+            let shot = Shot {
+                orientation: orientation
+                    .filter(|value| (1..=8).contains(value))
+                    .map(|value| value as u8),
+                taken: text(&exif, kCGImagePropertyExifDateTimeOriginal),
+                zone: text(&exif, kCGImagePropertyExifOffsetTimeOriginal),
+                make: text(&camera, kCGImagePropertyTIFFMake),
+                model: text(&camera, kCGImagePropertyTIFFModel),
+                lens: text(&exif, kCGImagePropertyExifLensModel),
+                exposure: number(&exif, kCGImagePropertyExifExposureTime),
+                f_number: number(&exif, kCGImagePropertyExifFNumber),
+                iso: iso.filter(|&iso| iso > 0),
+                focal_length: number(&exif, kCGImagePropertyExifFocalLength),
+                equivalent: number(&exif, kCGImagePropertyExifFocalLenIn35mmFilm)
+                    .and_then(whole)
+                    .filter(|&length| length > 0),
+                has_location: place.is_some_and(|p| p.get(kCGImagePropertyGPSLatitude).is_some()),
+            };
+            let profile = properties.get(kCGImagePropertyProfileName);
+            let profile =
+                profile.and_then(|name| clean(&name.downcast_ref::<CFString>()?.to_string()));
+            (shot, profile)
+        }
+    }
+
     pub fn format(&self) -> Option<Format> {
         // SAFETY: the source is valid, and the returned string is retained.
         let kind = unsafe { self.source.r#type() }?;
@@ -166,6 +235,24 @@ impl Source {
             "com.microsoft.bmp" => Some(Format::Bmp),
             _ => None,
         }
+    }
+
+    /// The color profile that the colors of the primary image are converted from when
+    /// it is drawn like this. Pixels are not decoded, and may be missing.
+    ///
+    /// This is not always the profile in the file, whose name ImageIO gives even if
+    /// it does not use it.
+    pub fn profile(&self, drawing: Drawing) -> Option<Vec<u8>> {
+        // SAFETY: the options have the boolean value ImageIO documents.
+        let image = unsafe {
+            let options =
+                Dictionary::from_slices(&[kCGImageSourceShouldCache], &[CFBoolean::new(false)]);
+            self.source
+                .image_at_index(self.source.primary_image_index(), Some(options.as_opaque()))
+        }?;
+        let tagged = tagged(&image, drawing);
+        let space = CGImage::color_space(Some(tagged.as_deref().unwrap_or(&image)))?;
+        icc_data(&space)
     }
 
     /// Decodes the primary image with its longest side at most `max_pixel`, either
@@ -224,6 +311,28 @@ impl Drawing {
     };
 }
 
+/// The color space that an ICC profile describes. CoreGraphics ignores what follows
+/// it, and a wrong size in it, like ImageIO.
+pub fn color_space(profile: &[u8]) -> Option<CFRetained<CGColorSpace>> {
+    let data = CFData::from_bytes(profile);
+    // SAFETY: the data is a profile or is refused.
+    unsafe { CGColorSpace::with_icc_data(Some(&data)) }
+}
+
+pub fn icc_data(space: &CGColorSpace) -> Option<Vec<u8>> {
+    Some(CGColorSpace::icc_data(Some(space))?.to_vec())
+}
+
+/// The picture with the colors it has to be drawn in, unless it has them already.
+fn tagged(image: &CGImage, drawing: Drawing) -> Option<CFRetained<CGImage>> {
+    if !drawing.adobe_rgb {
+        return None;
+    }
+    // SAFETY: the name is an immutable string exported by CoreGraphics.
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceAdobeRGB1998 }))?;
+    CGImage::new_copy_with_color_space(Some(image), Some(&space))
+}
+
 /// Draws into tight sRGB rows and undoes the premultiplication that a bitmap
 /// context requires.
 pub fn straight_srgb(image: &CGImage, drawing: Drawing) -> Result<(u32, u32, Vec<u8>), MediaError> {
@@ -232,12 +341,7 @@ pub fn straight_srgb(image: &CGImage, drawing: Drawing) -> Result<(u32, u32, Vec
         5..=8 => (stored_height, stored_width),
         _ => (stored_width, stored_height),
     };
-    let tagged = match drawing.adobe_rgb {
-        // SAFETY: the name is an immutable string exported by CoreGraphics.
-        true => CGColorSpace::with_name(Some(unsafe { kCGColorSpaceAdobeRGB1998 }))
-            .and_then(|space| CGImage::new_copy_with_color_space(Some(image), Some(&space))),
-        false => None,
-    };
+    let tagged = tagged(image, drawing);
     let image = tagged.as_deref().unwrap_or(image);
     let mut bgra = vec![0; width * height * 4];
     // SAFETY: the name is an immutable string exported by CoreGraphics.

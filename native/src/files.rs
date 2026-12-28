@@ -6,9 +6,11 @@
 //! with unsaved work.
 
 use std::{
+    cell::RefCell,
     collections::{HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
+    rc::{Rc, Weak},
     sync::mpsc::{Sender, channel},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
@@ -55,6 +57,15 @@ pub struct Files {
     /// What waits until the panel or question on screen is gone.
     waiting: VecDeque<Then>,
     opening: Option<Task<()>>,
+    /// What has been read and waits to be shown, for a later choice to empty it.
+    /// Whatever will show it owns it.
+    read: Weak<RefCell<Option<Read>>>,
+    /// Counts what was chosen to replace the workspace or to close the window. Only
+    /// the last choice happens.
+    choice: u64,
+    /// The contents that the user does not want to save, and the choice that they
+    /// give way to. If it comes to nothing, they count as edited like before.
+    unwanted: Option<(u64, State)>,
     keeper: Option<Keeper>,
     /// Copies from sessions that crashed, newest first.
     abandoned: Vec<Abandoned>,
@@ -70,8 +81,21 @@ pub struct Files {
 }
 
 enum Next {
-    Save(Target, Option<Then>),
-    Leave(Then),
+    Save(Target, Option<Departure>),
+    Leave(Departure),
+}
+
+impl Next {
+    fn leaves(&self) -> bool {
+        matches!(self, Self::Leave(_))
+    }
+}
+
+/// Replaces the workspace or closes the window, unless something else has been
+/// chosen since.
+struct Departure {
+    choice: u64,
+    then: Then,
 }
 
 /// Where a save goes.
@@ -85,6 +109,12 @@ enum Target {
 enum Opened {
     Folder(PathBuf),
     Workspace(Box<Ready>),
+}
+
+struct Read {
+    opened: Opened,
+    /// The file of the workspace on screen before anything was read.
+    before: Option<Origin>,
 }
 
 /// A workspace that has been read completely and only has to be shown.
@@ -131,9 +161,10 @@ enum Order {
         Box<Document>,
         Option<Origin>,
         Option<Abandoned>,
-        Sender<io::Result<()>>,
+        Sender<Result<(), SaveError>>,
     ),
     Discard,
+    Leave,
 }
 
 impl Keeper {
@@ -148,9 +179,10 @@ impl Keeper {
                             recovery::forget(&copy);
                         }
                         // Nobody listens when the app is about to quit.
-                        let _ = answer.send(written.map_err(io::Error::other));
+                        let _ = answer.send(written);
                     }
                     Order::Discard => recovery.discard(),
+                    Order::Leave => recovery.leave(),
                 }
             }
         };
@@ -265,8 +297,19 @@ impl WorkspaceView {
         self.files.saving.is_some()
     }
 
+    /// A panel or question is on screen.
+    pub fn is_asking(&self) -> bool {
+        self.files.asking.is_some()
+    }
+
+    /// Something is being read that will replace the workspace.
+    pub fn is_opening(&self) -> bool {
+        self.files.opening.is_some()
+    }
+
     /// Takes note that another workspace is in the window now.
     pub fn arrived(&mut self, file: Option<Origin>) {
+        self.let_go();
         self.files.workspace += 1;
         self.files.file = file;
         self.files.saved = Some(self.workspace.state());
@@ -276,6 +319,12 @@ impl WorkspaceView {
         self.files.opening = None;
         self.files.recovered = None;
         self.files.backed_up = None;
+        self.files.unwanted = None;
+    }
+
+    /// The user has chosen to go on without saving what is on screen.
+    fn is_unwanted(&self) -> bool {
+        self.files.unwanted == Some((self.files.choice, self.workspace.state()))
     }
 
     /// Keeps the title of the window up to date, and a copy of unsaved work.
@@ -320,7 +369,9 @@ impl WorkspaceView {
         let Some(keeper) = self.files.keeper.as_ref().filter(|_| unsaved) else {
             return;
         };
-        let document = self.workspace.snapshot(self.canvas.looks_at());
+        let document = self
+            .workspace
+            .snapshot(self.workspace.looks_at(&self.canvas));
         let (origin, recovered) = (self.files.file.clone(), self.files.recovered.clone());
         let (sender, answer) = channel();
         keeper.order(Order::Write(Box::new(document), origin, recovered, sender));
@@ -341,8 +392,9 @@ impl WorkspaceView {
                     }
                     Err(error) => {
                         view.files.unprotected = Some(error.to_string());
-                        // The next frame starts another attempt.
-                        if view.files.backed_up == Some(state) {
+                        // The next frame starts another attempt, unless only other
+                        // contents could be written.
+                        if !error.is_about_contents() && view.files.backed_up == Some(state) {
                             view.files.backed_up = None;
                         }
                     }
@@ -357,6 +409,15 @@ impl WorkspaceView {
     pub fn unprotected(&self) -> Option<&str> {
         let reason = self.files.unprotected.as_deref();
         reason.filter(|_| self.is_edited())
+    }
+
+    /// The workspace leaves the screen now, and the user has agreed to that. Nobody
+    /// learns how a save in progress ends, so the next start offers the copy.
+    pub fn let_go(&mut self) {
+        match &self.files.keeper {
+            Some(keeper) if self.is_saving() => keeper.order(Order::Leave),
+            _ => self.discard_copies(),
+        }
     }
 
     /// Unsaved work has been saved or is not wanted.
@@ -374,7 +435,9 @@ impl WorkspaceView {
     /// happens when macOS logs out.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         self.release();
-        self.back_up(cx);
+        if !self.is_unwanted() || self.is_saving() {
+            self.back_up(cx);
+        }
         self.files.keeper = None;
     }
 
@@ -399,7 +462,10 @@ impl WorkspaceView {
                     view.files.keeper = Keeper::new(recovery);
                     view.files.abandoned = abandoned;
                     if !quietly {
-                        view.offer_recovery(window, cx);
+                        let offer = |view: &mut Self, window: &mut Window, cx: &mut Context<_>| {
+                            view.offer_recovery(window, cx);
+                        };
+                        view.when_free(Box::new(offer), window, cx);
                     }
                     cx.notify();
                 }
@@ -418,6 +484,9 @@ impl WorkspaceView {
 
     /// Asks what to do with the newest copy from a session that crashed.
     pub fn offer_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files.asking.is_some() {
+            return;
+        }
         let Some(copy) = self.files.abandoned.first().cloned() else {
             return;
         };
@@ -499,42 +568,96 @@ impl WorkspaceView {
         }));
     }
 
-    fn explain(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn explain(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.ask(what, why, &["OK"], window, cx, |_, _, _, _| {});
     }
 
-    /// Goes on with `then` when nothing would be lost by it.
+    /// Takes note that the user has chosen something that replaces the workspace or
+    /// closes the window. What was chosen before does not happen any more.
+    fn choose_anew(&mut self) -> u64 {
+        self.files.choice += 1;
+        self.files.opening = None;
+        if let Some(read) = self.files.read.upgrade() {
+            read.take();
+        }
+        self.files.choice
+    }
+
+    /// Goes on with `then` when nothing would be lost by it. It has to replace the
+    /// workspace or to close the window.
     pub fn leave(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
         if self.files.asking.is_some() {
+            return;
+        }
+        let choice = self.choose_anew();
+        self.depart(Departure { choice, then }, window, cx);
+    }
+
+    fn depart_when_free(
+        &mut self,
+        departure: Departure,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let depart = |view: &mut Self, window: &mut Window, cx: &mut Context<_>| {
+            view.depart(departure, window, cx);
+        };
+        self.when_free(Box::new(depart), window, cx);
+    }
+
+    fn depart(&mut self, departure: Departure, window: &mut Window, cx: &mut Context<Self>) {
+        if departure.choice != self.files.choice {
             return;
         }
         self.release();
         // Whether anything is unsaved, and in which file, depends on this save. It
         // was asked for, so it is not cut off either.
         if self.is_saving() {
-            let waits = |next: &Next| matches!(next, Next::Leave(_));
-            if !self.files.next.iter().any(waits) {
-                self.files.next.push_back(Next::Leave(then));
+            if !self.files.next.iter().any(Next::leaves) {
+                self.files.next.push_back(Next::Leave(departure));
                 return;
             }
+            // It waits for the answer instead of the earlier one.
+            self.files.next.retain(|next| !next.leaves());
             let question = format!("“{}” is still being saved", self.name);
+            let state = self.workspace.state();
+            let is_whole = self.files.saving.as_ref().is_some_and(|it| it.0 == state);
+            let later = match (is_whole, &self.files.keeper) {
+                (true, _) => "",
+                (false, Some(_)) => {
+                    " If you do not wait, what you have changed since it began is only in a \
+                     copy, which is offered at the next start."
+                }
+                (false, None) => " If you do not wait, what you have changed since is lost.",
+            };
+            let detail = format!(
+                "The disk may be slow or not answer. The file keeps its previous \
+                 contents if it cannot be saved completely.{later}"
+            );
             return self.ask(
                 &question,
-                "The disk may be slow or not answer. The file keeps its previous \
-                 contents if it cannot be saved completely.",
+                &detail,
                 &["Keep Waiting", "Don’t Wait"],
                 window,
                 cx,
                 move |view, answer, window, cx| {
-                    if answer == 1 {
-                        then(view, window, cx);
+                    if !view.is_saving() {
+                        // After what there is to say about the save.
+                        let depart = |view: &mut Self, window: &mut Window, cx: &mut Context<_>| {
+                            view.depart(departure, window, cx);
+                        };
+                        view.files.waiting.push_back(Box::new(depart));
+                    } else if answer != 1 {
+                        view.files.next.push_back(Next::Leave(departure));
+                    } else if departure.choice == view.files.choice {
+                        view.back_up(cx);
+                        (departure.then)(view, window, cx);
                     }
                 },
             );
         }
-        if !self.is_edited() {
-            self.discard_copies();
-            return then(self, window, cx);
+        if !self.is_edited() || self.is_unwanted() {
+            return (departure.then)(self, window, cx);
         }
         let question = format!("Save the changes to “{}”?", self.name);
         self.ask(
@@ -544,10 +667,11 @@ impl WorkspaceView {
             window,
             cx,
             move |view, answer, window, cx| match answer {
-                0 => view.save(Some(then), window, cx),
+                0 => view.save_and(Some(departure), window, cx),
                 1 => {
-                    view.files.saved = Some(view.workspace.state());
-                    view.leave(then, window, cx);
+                    // It is also the answer for what was chosen meanwhile.
+                    view.files.unwanted = Some((view.files.choice, view.workspace.state()));
+                    view.depart(departure, window, cx);
                 }
                 _ => {}
             },
@@ -630,34 +754,30 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Choosing something else drops this task and its result, also while the
+        // result waits for an answer or a save.
+        let choice = self.choose_anew();
+        let before = self.files.file.clone();
         let work = cx.background_executor().spawn(async move { load() });
-        // Choosing something else meanwhile drops this task and its result.
         self.files.opening = Some(cx.spawn_in(window, async move |view, cx| {
             let opened = work.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.files.opening = None;
                 match opened {
                     Ok(opened) => {
-                        let before = view.files.file.clone();
-                        let show: Then = Box::new(move |view, window, cx| {
-                            // It has just been saved, so what was read is outdated.
-                            if let Opened::Workspace(ready) = &opened
-                                && let (None, Some(file)) = (&ready.recovered, &ready.file)
-                                && let Some(now) = &view.files.file
-                                && now.path == file.path
-                                && view.files.file != before
-                            {
-                                let path = file.path.clone();
-                                return view.open_path(path, window, cx);
-                            }
-                            view.show(opened, window, cx);
-                        });
-                        let leave = |view: &mut Self, window: &mut Window, cx: &mut Context<_>| {
-                            view.leave(show, window, cx);
-                        };
-                        view.when_free(Box::new(leave), window, cx);
+                        let read = Rc::new(RefCell::new(Some(Read { opened, before })));
+                        view.files.read = Rc::downgrade(&read);
+                        let show =
+                            move |view: &mut Self, window: &mut Window, cx: &mut Context<_>| {
+                                if let Some(read) = read.take() {
+                                    view.show_read(read, window, cx);
+                                }
+                            };
+                        let then = Box::new(show);
+                        view.depart_when_free(Departure { choice, then }, window, cx);
                     }
                     Err(error) => {
+                        view.files.unwanted = None; // Nothing takes its place.
                         let why = format!("{error}.");
                         view.explain("The file could not be opened", &why, window, cx);
                     }
@@ -666,6 +786,24 @@ impl WorkspaceView {
             });
         }));
         cx.notify();
+    }
+
+    fn show_read(&mut self, read: Read, window: &mut Window, cx: &mut Context<Self>) {
+        // If it has been saved since, what was read is outdated.
+        if let Opened::Workspace(ready) = &read.opened
+            && let (None, Some(file)) = (&ready.recovered, &ready.file)
+            && let Some(now) = &self.files.file
+            && now.path == file.path
+            && self.files.file != read.before
+        {
+            // The answer about unsaved work holds for the second attempt as well.
+            let is_unwanted = self.is_unwanted();
+            self.open_path(file.path.clone(), window, cx);
+            let now = (self.files.choice, self.workspace.state());
+            self.files.unwanted = is_unwanted.then_some(now);
+            return;
+        }
+        self.show(read.opened, window, cx);
     }
 
     fn show(&mut self, opened: Opened, window: &mut Window, cx: &mut Context<Self>) {
@@ -693,14 +831,27 @@ impl WorkspaceView {
         }
     }
 
-    pub fn save(&mut self, then: Option<Then>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_and(None, window, cx);
+    }
+
+    pub fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_as_and(None, window, cx);
+    }
+
+    fn save_and(&mut self, then: Option<Departure>, window: &mut Window, cx: &mut Context<Self>) {
         match self.files.file {
             Some(_) => self.write(Target::Same, then, window, cx),
-            None => self.save_as(then, window, cx),
+            None => self.save_as_and(then, window, cx),
         }
     }
 
-    pub fn save_as(&mut self, then: Option<Then>, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_as_and(
+        &mut self,
+        then: Option<Departure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.files.asking.is_some() || !self.can_save() {
             return;
         }
@@ -740,7 +891,7 @@ impl WorkspaceView {
     fn write(
         &mut self,
         target: Target,
-        then: Option<Then>,
+        then: Option<Departure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -749,8 +900,7 @@ impl WorkspaceView {
             // It has to include what has changed since the one in progress began,
             // and to come before the window closes.
             let next = &mut self.files.next;
-            let leaves = |next: &Next| matches!(next, Next::Leave(_));
-            let place = next.iter().position(leaves).unwrap_or(next.len());
+            let place = next.iter().position(Next::leaves).unwrap_or(next.len());
             next.insert(place, Next::Save(target, then));
             return;
         }
@@ -763,7 +913,9 @@ impl WorkspaceView {
             (Target::Same, None) => return,
         };
         let state = self.workspace.state();
-        let document = self.workspace.snapshot(self.canvas.looks_at());
+        let document = self
+            .workspace
+            .snapshot(self.workspace.looks_at(&self.canvas));
         let workspace = self.files.workspace;
         let to = path.clone();
         let work = cx.background_executor().spawn(async move {
@@ -793,7 +945,7 @@ impl WorkspaceView {
         path: PathBuf,
         state: State,
         saved: Saved,
-        then: Option<Then>,
+        then: Option<Departure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -831,12 +983,7 @@ impl WorkspaceView {
         {
             match next {
                 Next::Save(target, then) => self.write(target, then, window, cx),
-                Next::Leave(then) => {
-                    let leave = |view: &mut Self, window: &mut Window, cx: &mut Context<_>| {
-                        view.leave(then, window, cx);
-                    };
-                    self.when_free(Box::new(leave), window, cx);
-                }
+                Next::Leave(departure) => self.depart_when_free(departure, window, cx),
             }
         }
     }
@@ -846,12 +993,13 @@ impl WorkspaceView {
         &mut self,
         path: PathBuf,
         error: SaveError,
-        then: Option<Then>,
+        then: Option<Departure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Another file may still work. Everything else would fail again, or lose
         // the changes.
+        self.files.unwanted = None;
         let elsewhere = |next: &Next| matches!(next, Next::Save(Target::Other(..), _));
         self.files.next.retain(elsewhere);
         self.go_on(window, cx);
@@ -865,6 +1013,13 @@ impl WorkspaceView {
                 format!("“{name}” exists already"),
                 "Replacing it discards its contents.".into(),
             ),
+            SaveError::TooLarge => (
+                format!("“{name}” could not be saved"),
+                "The workspace holds more than Visual Manager could open again. Undo the \
+                 last step or remove some objects from the canvas, then save again. The \
+                 file is as it was, and your changes are still here."
+                    .into(),
+            ),
             _ => (
                 format!("“{name}” could not be saved"),
                 format!("{error}. Your changes are still here."),
@@ -873,13 +1028,17 @@ impl WorkspaceView {
         let can_replace = matches!(error, SaveError::Changed | SaveError::Exists);
         let answers: &[&str] = match can_replace {
             true => &["Save As…", "Cancel", "Replace"],
+            // It would be too much for any other file as well.
+            false if matches!(error, SaveError::TooLarge) => {
+                return self.explain(&question, &detail, window, cx);
+            }
             false => &["Save As…", "Cancel"],
         };
         let answered = move |view: &mut Self,
                              answer: usize,
                              window: &mut Window,
                              cx: &mut Context<Self>| match answer {
-            0 => view.save_as(then, window, cx),
+            0 => view.save_as_and(then, window, cx),
             2 => view.write(Target::Other(path, Replace::Any), then, window, cx),
             _ => {}
         };
@@ -1184,7 +1343,7 @@ mod tests {
 
         // Both saves and the change come before the first one has finished.
         view.update_in(cx, |view, window, cx| {
-            view.save(None, window, cx);
+            view.save(window, cx);
             assert!(view.is_saving());
             view.canvas.select_all(view.workspace.scene());
             view.workspace.duplicate(&mut view.canvas);
@@ -1193,9 +1352,9 @@ mod tests {
         assert!(edited(&view, cx), "the copies are not in the file");
 
         view.update_in(cx, |view, window, cx| {
-            view.save(None, window, cx);
+            view.save(window, cx);
             view.workspace.duplicate(&mut view.canvas);
-            view.save(None, window, cx);
+            view.save(window, cx);
         });
         cx.run_until_parked();
         assert!(!edited(&view, cx), "the second save has everything");
@@ -1428,7 +1587,7 @@ mod tests {
         assert!(edited(&view, cx), "it has never been saved");
         assert_eq!(copies(), 1, "kept until it is saved");
         let file = elsewhere.0.join("a.vmanager");
-        view.update_in(cx, |view, window, cx| view.save(None, window, cx));
+        view.update_in(cx, |view, window, cx| view.save(window, cx));
         let to = file.clone();
         cx.simulate_new_path_selection(|_| Some(to));
         cx.run_until_parked();
@@ -1436,6 +1595,106 @@ mod tests {
         view.update(cx, |view, _| view.files.keeper = None);
         assert_eq!(copies(), 0);
         assert!(file.exists());
+    }
+
+    /// Copies of an object with a lot of data from a later version make more than can
+    /// be opened again. The file, the unsaved work and its last copy all stay.
+    #[gpui::test]
+    fn a_workspace_that_could_not_be_opened_again_replaces_nothing(cx: &mut TestAppContext) {
+        let (media, elsewhere) = (Fixture::new(1), Fixture::new(0));
+        let folder = elsewhere.0.join("Recovery");
+        let (file, other) = (
+            elsewhere.0.join("a.vmanager"),
+            elsewhere.0.join("b.vmanager"),
+        );
+        {
+            let (view, cx) = open(media.0.clone(), cx);
+            save_to(&file, cx);
+            let _ = view;
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        value["objects"][0]["later"] = vec![json!([]); 1_100_000].into();
+        fs::write(&file, value.to_string()).unwrap();
+        let bytes = fs::read(&file).unwrap();
+
+        let (view, cx) = open(file.clone(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.recover_from(folder.clone(), true, window, cx);
+        });
+        cx.run_until_parked();
+        // The keeper writes in a thread of its own, and its answer is waited for.
+        let back_up = |view: &View, cx: &mut VisualTestContext| {
+            cx.executor().allow_parking();
+            view.update(cx, |view, cx| view.back_up(cx));
+            cx.run_until_parked();
+        };
+        let copy = || {
+            let entries = fs::read_dir(&folder).unwrap().flatten().map(|e| e.path());
+            let mut copies = entries.filter(|path| path.extension() == Some(EXTENSION.as_ref()));
+            let copy = copies.next().expect("a copy");
+            assert_eq!(copies.next(), None);
+            fs::read(copy).unwrap()
+        };
+        move_object(&view, 0, (300., 200.), cx);
+        back_up(&view, cx);
+        assert!(view.read_with(cx, |view, _| view.unprotected().is_none()));
+        let kept = copy();
+
+        view.update(cx, |view, cx| {
+            view.canvas.select_all(view.workspace.scene());
+            assert!(view.workspace.duplicate(&mut view.canvas));
+            cx.notify();
+        });
+        back_up(&view, cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.unprotected().is_some());
+            let tried = view.files.backed_up == Some(view.workspace.state());
+            assert!(tried, "the same contents would be refused again and again");
+        });
+        assert!(copy() == kept, "the last one that could be written");
+
+        // Save, Save As and closing all end in the same explanation.
+        let refused = |view: &View, cx: &mut VisualTestContext| {
+            let (question, detail) = cx.pending_prompt().expect("an explanation");
+            assert!(question.contains("could not be saved"), "{question}");
+            assert!(detail.contains("Undo the last step"), "{detail}");
+            answer("OK", cx);
+            assert!(!cx.has_pending_prompt());
+            assert!(edited(view, cx));
+            assert!(fs::read(&file).unwrap() == bytes);
+            assert!(copy() == kept);
+        };
+        view.update_in(cx, |view, window, cx| view.save(window, cx));
+        cx.run_until_parked();
+        refused(&view, cx);
+        view.update_in(cx, |view, window, cx| view.save_as(window, cx));
+        let to = other.clone();
+        cx.simulate_new_path_selection(|_| Some(to));
+        cx.run_until_parked();
+        refused(&view, cx);
+        assert!(!other.exists());
+        view.update_in(cx, |view, window, cx| {
+            let never = |_: &mut WorkspaceView, _: &mut Window, _: &mut Context<_>| {
+                panic!("closed with unsaved work")
+            };
+            view.leave(Box::new(never), window, cx);
+        });
+        cx.run_until_parked();
+        answer("Save", cx);
+        refused(&view, cx);
+
+        // What it says helps.
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.workspace.undo(&mut view.canvas));
+            view.save(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!edited(&view, cx));
+        assert!(!cx.has_pending_prompt());
+        store::open(&store::read(&file).unwrap()).expect("it opens again");
+        view.update(cx, |view, _| view.files.keeper = None);
+        assert_eq!(Recovery::open(folder.clone()).unwrap().abandoned(), []);
     }
 
     #[gpui::test]
@@ -1573,7 +1832,7 @@ mod tests {
         cx.simulate_keystrokes("secondary-shift-s"); // The panel is on screen and not modal.
         let to = b.clone();
         view.update_in(cx, |view, window, cx| {
-            view.save(None, window, cx); // Command S, on a slow disk.
+            view.save(window, cx); // Command S, on a slow disk.
             view.canvas.select_all(view.workspace.scene());
             view.workspace.duplicate(&mut view.canvas); // Only meant for b.
             // What the panel's task does with the answer.
@@ -1605,7 +1864,7 @@ mod tests {
         save_to(&a, cx);
         move_object(&view, 0, (300., 0.), cx);
         cx.simulate_keystrokes("secondary-shift-s");
-        view.update_in(cx, |view, window, cx| view.save(None, window, cx));
+        view.update_in(cx, |view, window, cx| view.save(window, cx));
         let to = b.clone();
         cx.simulate_new_path_selection(|_| Some(to));
         cx.run_until_parked();
@@ -1698,7 +1957,7 @@ mod tests {
         let start = arrangement(&view, cx);
         move_object(&view, 0, (300., 0.), cx);
         let left = view.update_in(cx, |view, window, cx| {
-            view.save(None, window, cx);
+            view.save(window, cx);
             view.workspace.undo(&mut view.canvas);
             let left = std::rc::Rc::new(std::cell::Cell::new(false));
             let flag = left.clone();
@@ -1725,9 +1984,11 @@ mod tests {
         save_to(&file, cx);
         fs::write(&file, "changed by another program").unwrap();
         move_object(&view, 0, (300., 0.), cx);
+        let left = Rc::new(std::cell::Cell::new(false));
+        let flag = left.clone();
         view.update_in(cx, |view, window, cx| {
-            view.leave(Box::new(|_, _, _| {}), window, cx);
-            view.save(None, window, cx); // Command S does not ask what is on screen.
+            view.leave(Box::new(move |_, _, _| flag.set(true)), window, cx);
+            view.save(window, cx); // Command S does not ask what is on screen.
         });
         cx.run_until_parked();
         assert!(question(cx).starts_with("Save the changes"));
@@ -1736,7 +1997,7 @@ mod tests {
         };
         assert!(asking(&view, cx));
         answer("Don’t Save", cx);
-        assert!(!edited(&view, cx), "the answer had no effect");
+        assert!(left.get(), "the answer had no effect");
         assert!(
             question(cx).contains("changed by another program"),
             "it only waited"
@@ -1768,7 +2029,7 @@ mod tests {
         let before = fs::read(&file).unwrap();
         move_object(&view, 0, (300., 0.), cx);
         view.update_in(cx, |view, window, cx| {
-            view.save(None, window, cx);
+            view.save(window, cx);
             view.canvas.select_all(view.workspace.scene());
             view.workspace.duplicate(&mut view.canvas);
             view.leave(Box::new(|view, _, cx| view.empty(cx)), window, cx);
@@ -1794,9 +2055,9 @@ mod tests {
         let left = std::rc::Rc::new(std::cell::Cell::new(false));
         let flag = left.clone();
         view.update_in(cx, |view, window, cx| {
-            view.save(None, window, cx);
+            view.save(window, cx);
             view.leave(Box::new(move |_, _, _| flag.set(true)), window, cx);
-            view.save(None, window, cx);
+            view.save(window, cx);
         });
         cx.run_until_parked();
         assert!(
@@ -1826,6 +2087,245 @@ mod tests {
             offered,
             "the menu item is gone although the copy is still there"
         );
+    }
+
+    /// Whoever only starts the app from the Finder is never asked.
+    #[gpui::test]
+    fn work_that_was_not_offered_is_a_click_away(cx: &mut TestAppContext) {
+        let (media, elsewhere) = (Fixture::new(3), Fixture::new(0));
+        let folder = elsewhere.0.join("Recovery");
+        let mut earlier = Recovery::open(folder.clone()).unwrap();
+        earlier.write(Document::new(), None).unwrap();
+        drop(earlier);
+        let (view, cx) = open(media.0.clone(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.recover_from(folder.clone(), true, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            !cx.has_pending_prompt(),
+            "it was started for something else"
+        );
+        let button = cx.debug_bounds("RECOVER").expect("a button");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        answer("Delete", cx);
+        assert!(cx.debug_bounds("RECOVER").is_none());
+    }
+
+    /// Work that crashes have left, and workspaces beside it. They are told apart by
+    /// how far they are zoomed in.
+    struct Crashed {
+        folder: Fixture,
+        copies: PathBuf,
+    }
+
+    impl Crashed {
+        /// The last one is the newest.
+        fn new(zooms: &[f64]) -> Self {
+            let folder = Fixture::new(0);
+            let copies = folder.0.join("Recovery");
+            for &zoom in zooms {
+                let mut earlier = Recovery::open(copies.clone()).unwrap();
+                earlier.write(zoomed(zoom), None).unwrap();
+            }
+            Self { folder, copies }
+        }
+
+        fn paths(&self) -> Vec<PathBuf> {
+            let entries = fs::read_dir(&self.copies).unwrap().flatten();
+            let paths = entries.map(|entry| entry.path());
+            let copies = paths.filter(|path| path.extension() == Some(EXTENSION.as_ref()));
+            copies.collect()
+        }
+
+        fn workspace(&self, zoom: f64) -> PathBuf {
+            let path = self.folder.0.join(format!("{zoom}.vmanager"));
+            store::save(&zoomed(zoom), &path, Replace::Nothing).unwrap();
+            path
+        }
+
+        /// Copies unsaved work to the folder from now on.
+        fn keep(&self, view: &View, cx: &mut VisualTestContext) {
+            let copies = self.copies.clone();
+            view.update_in(cx, |view, window, cx| {
+                view.recover_from(copies, false, window, cx)
+            });
+            cx.run_until_parked();
+        }
+
+        fn offer(&self, view: &View, cx: &mut VisualTestContext) {
+            self.keep(view, cx);
+            assert!(question(cx).starts_with("Recover"));
+        }
+    }
+
+    fn zoomed(zoom: f64) -> Document {
+        let center = Point { x: 0., y: 0. };
+        Document {
+            view: Some(visual_manager_core::document::View { center, zoom }),
+            ..Document::new()
+        }
+    }
+
+    fn zoom(view: &View, cx: &mut VisualTestContext) -> f64 {
+        finish(view, cx);
+        view.read_with(cx, |view, _| view.canvas.camera().zoom())
+    }
+
+    fn start_opening(view: &View, path: &Path, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, window, cx| {
+            view.open_path(path.into(), window, cx)
+        });
+    }
+
+    /// A workspace may have been read by the time that the question is answered, or
+    /// not. The answer is the later wish.
+    #[gpui::test(iterations = 10)]
+    fn recovering_wins_over_a_workspace_that_was_being_opened(cx: &mut TestAppContext) {
+        for is_read in [true, false] {
+            let crashed = Crashed::new(&[2.]);
+            let (view, cx) = open_view(None, cx);
+            crashed.offer(&view, cx);
+            start_opening(&view, &crashed.workspace(3.), cx);
+            if is_read {
+                cx.run_until_parked();
+            }
+            answer("Recover", cx);
+            assert_eq!(zoom(&view, cx), 2., "read before: {is_read}");
+            assert!(edited(&view, cx), "it has never been saved");
+            assert!(!cx.has_pending_prompt());
+            view.read_with(cx, |view, _| {
+                assert!(view.files.file.is_none() && view.files.recovered.is_some());
+                assert!(!view.can_recover() && !view.is_opening());
+            });
+            assert_eq!(crashed.paths().len(), 1, "kept until it is saved");
+        }
+    }
+
+    #[gpui::test(iterations = 10)]
+    fn what_was_being_opened_is_shown_if_nothing_is_recovered(cx: &mut TestAppContext) {
+        for (chosen, left) in [("Not Now", 1), ("Delete", 0)] {
+            for is_read in [true, false] {
+                let crashed = Crashed::new(&[2.]);
+                let (view, cx) = open_view(None, cx);
+                crashed.offer(&view, cx);
+                start_opening(&view, &crashed.workspace(3.), cx);
+                if is_read {
+                    cx.run_until_parked();
+                }
+                answer(chosen, cx);
+                assert_eq!(zoom(&view, cx), 3., "{chosen}, read before: {is_read}");
+                assert!(!edited(&view, cx) && !cx.has_pending_prompt());
+                assert_eq!(crashed.paths().len(), left);
+                view.read_with(cx, |view, _| assert_eq!(view.can_recover(), left > 0));
+            }
+        }
+    }
+
+    /// Two copies, a workspace that has been read, and unsaved changes. Each is asked
+    /// about once, and only what was refused is gone.
+    #[gpui::test(iterations = 10)]
+    fn recovering_asks_about_everything_once(cx: &mut TestAppContext) {
+        let crashed = Crashed::new(&[4., 2.]);
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        move_object(&view, 0, (300., 0.), cx);
+        crashed.offer(&view, cx);
+        start_opening(&view, &crashed.workspace(3.), cx);
+        cx.run_until_parked();
+        answer("Delete", cx);
+        assert!(question(cx).starts_with("Recover"), "the other copy");
+        answer("Recover", cx);
+        assert!(question(cx).starts_with("Save the changes"));
+        assert_eq!(tiles(&view, cx), 3, "nothing has been replaced yet");
+        answer("Cancel", cx);
+        assert!(!cx.has_pending_prompt() && edited(&view, cx));
+        assert_eq!(tiles(&view, cx), 3);
+        view.read_with(cx, |view, _| {
+            assert!(view.files.read.upgrade().is_none(), "it still takes memory");
+        });
+        assert_eq!(crashed.paths().len(), 1);
+
+        view.update_in(cx, |view, window, cx| view.offer_recovery(window, cx));
+        answer("Recover", cx);
+        answer("Don’t Save", cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(zoom(&view, cx), 4.);
+        assert!(edited(&view, cx));
+    }
+
+    #[gpui::test]
+    fn a_copy_that_cannot_be_read_is_said_to_be_and_stays(cx: &mut TestAppContext) {
+        let crashed = Crashed::new(&[2.]);
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        crashed.offer(&view, cx);
+        start_opening(&view, &crashed.workspace(3.), cx);
+        cx.run_until_parked();
+        fs::write(&crashed.paths()[0], "damaged").unwrap();
+        answer("Recover", cx);
+        assert_eq!(question(cx), "The file could not be opened");
+        answer("OK", cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(tiles(&view, cx), 3, "what was there is still there");
+        assert!(view.read_with(cx, |view, _| view.can_recover() && !view.is_opening()));
+        assert_eq!(crashed.paths().len(), 1);
+    }
+
+    /// The menu can be used while a question is on screen.
+    #[gpui::test]
+    fn recovery_is_not_offered_twice_at_once(cx: &mut TestAppContext) {
+        let crashed = Crashed::new(&[2.]);
+        let (view, cx) = open_view(None, cx);
+        // Looking for copies takes a moment, and something may be on screen by then.
+        view.update_in(cx, |view, window, cx| {
+            view.explain("Something else", "", window, cx);
+            view.recover_from(crashed.copies.clone(), false, window, cx);
+        });
+        cx.run_until_parked();
+        answer("OK", cx);
+        assert!(question(cx).starts_with("Recover"));
+        view.update_in(cx, |view, window, cx| view.offer_recovery(window, cx));
+        answer("Delete", cx);
+        assert!(!cx.has_pending_prompt(), "about a copy that is gone");
+    }
+
+    /// The same with the file panel instead of the question, and with a save that the
+    /// first workspace has to wait for.
+    #[gpui::test(iterations = 10)]
+    fn the_last_workspace_that_was_chosen_is_shown(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let (first, second) = (folder.workspace(3.), folder.workspace(4.));
+        let (view, cx) = open_view(None, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.choose(true, window, cx);
+            view.open_path(first.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(zoom(&view, cx), 1., "it waits for the panel");
+        cx.simulate_path_prompt_response(|_| Some(vec![second.clone()]));
+        cx.run_until_parked();
+        assert_eq!(zoom(&view, cx), 4.);
+
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        save_to(&folder.folder.0.join("a.vmanager"), cx);
+        view.update_in(cx, |view, window, cx| {
+            // A save that takes until the second one has been chosen.
+            let state = view.workspace.state();
+            view.files.saving = Some((state, cx.spawn(async |_, _| std::future::pending().await)));
+            view.open_path(first.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.open_path(second.clone(), window, cx);
+            // The first one is next in line, and the second one has not been read.
+            view.files.saving = None;
+            view.go_on(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(zoom(&view, cx), 4.);
+        assert!(!cx.has_pending_prompt());
     }
 
     /// The disk is full once; the work must be copied as soon as it is possible.
@@ -1862,6 +2362,40 @@ mod tests {
         );
     }
 
+    /// Whoever chooses a second workspace during a slow save and goes on waiting for
+    /// it still gets that one.
+    #[gpui::test]
+    fn waiting_for_a_save_keeps_what_was_chosen_last(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let workspaces = [3., 4.].map(|zoom| folder.workspace(zoom));
+        let media = Fixture::new(3);
+        for patience in ["Keep Waiting", "Don’t Wait"] {
+            let (view, cx) = open(media.0.clone(), cx);
+            save_to(&folder.folder.0.join(format!("{patience}.vmanager")), cx);
+            view.update_in(cx, |view, _, cx| {
+                let state = view.workspace.state();
+                let hangs = cx.spawn(async |_, _| std::future::pending().await);
+                view.files.saving = Some((state, hangs));
+            });
+            for path in &workspaces {
+                start_opening(&view, path, cx);
+                cx.run_until_parked();
+            }
+            assert!(question(cx).ends_with("is still being saved"));
+            answer(patience, cx);
+            if patience == "Keep Waiting" {
+                assert_eq!(tiles(&view, cx), 3);
+                view.update_in(cx, |view, window, cx| {
+                    view.files.saving = None;
+                    view.go_on(window, cx);
+                });
+                cx.run_until_parked();
+            }
+            assert_eq!(zoom(&view, cx), 4., "{patience}");
+            assert!(!cx.has_pending_prompt());
+        }
+    }
+
     /// A disk that never answers must not keep the window open for good.
     #[gpui::test]
     fn closing_need_not_wait_for_a_save(cx: &mut TestAppContext) {
@@ -1886,5 +2420,410 @@ mod tests {
         assert_eq!(left.get(), 0);
         answer("Don’t Wait", cx);
         assert_eq!(left.get(), 1);
+    }
+
+    /// A save that does not end by itself.
+    fn hang(view: &View, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, _, cx| {
+            let state = view.workspace.state();
+            view.files.saving = Some((state, cx.spawn(async |_, _| std::future::pending().await)));
+        });
+    }
+    fn io_failure() -> SaveError {
+        SaveError::Io("write the file", io::Error::other("the disk is gone"))
+    }
+
+    /// Save (to go on to A), edit meanwhile, choose B, which cannot be read, "Don't Save".
+    #[gpui::test]
+    fn not_saving_for_something_that_cannot_be_opened_loses_nothing(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let a = folder.workspace(3.);
+        let bad = folder.folder.0.join("bad.vmanager");
+        fs::write(&bad, "damaged").unwrap();
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        save_to(&folder.folder.0.join("w.vmanager"), cx);
+        move_object(&view, 0, (300., 0.), cx);
+        start_opening(&view, &a, cx);
+        cx.run_until_parked();
+        assert!(question(cx).starts_with("Save the changes"));
+        cx.simulate_prompt_answer("Save");
+        // The save is in progress. Another edit, and another choice.
+        for _ in 0..10_000 {
+            if view.read_with(cx, |v, _| v.is_saving()) {
+                break;
+            }
+            assert!(cx.executor().tick());
+        }
+        assert!(
+            view.read_with(cx, |v, _| v.is_saving() && !v.is_asking()),
+            "reachable by the menu"
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.canvas.select_all(view.workspace.scene());
+            view.workspace.duplicate(&mut view.canvas);
+            view.open_path(bad.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let mut asked = Vec::new();
+        while let Some((q, _)) = cx.pending_prompt() {
+            answer(
+                if q.starts_with("Save") {
+                    "Don’t Save"
+                } else {
+                    "OK"
+                },
+                cx,
+            );
+            asked.push(q);
+        }
+        assert_eq!(
+            tiles(&view, cx),
+            6,
+            "the unsaved copies are still on screen; {asked:?}"
+        );
+        assert!(
+            edited(&view, cx),
+            "unsaved work counts as saved after {asked:?}"
+        );
+    }
+
+    /// Question about closing, Command S, "Don't Save", and then that save fails.
+    #[gpui::test]
+    fn not_saving_while_a_save_fails_loses_nothing(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        let file = folder.folder.0.join("w.vmanager");
+        save_to(&file, cx);
+        move_object(&view, 0, (300., 0.), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.leave(Box::new(|view, _, cx| view.empty(cx)), window, cx);
+        });
+        hang(&view, cx); // Command S.
+        answer("Don’t Save", cx);
+        view.update_in(cx, |view, window, cx| {
+            view.files.saving = None;
+            view.failed(file.clone(), io_failure(), None, window, cx);
+        });
+        cx.run_until_parked();
+        let said = cx.pending_prompt().unwrap();
+        answer("Cancel", cx);
+        assert_eq!(tiles(&view, cx), 3, "still on screen");
+        assert!(
+            edited(&view, cx),
+            "counts as saved although it says {said:?}"
+        );
+    }
+
+    /// Closing twice during a save; it fails while "Keep Waiting / Don't Wait" is shown.
+    #[gpui::test]
+    fn a_save_that_failed_behind_a_question_is_told_first(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        let file = folder.folder.0.join("w.vmanager");
+        save_to(&file, cx);
+        move_object(&view, 0, (300., 0.), cx);
+        hang(&view, cx);
+        for _ in 0..2 {
+            view.update_in(cx, |view, window, cx| {
+                view.leave(Box::new(|view, _, cx| view.empty(cx)), window, cx);
+            });
+        }
+        assert!(question(cx).ends_with("is still being saved"));
+        view.update_in(cx, |view, window, cx| {
+            view.files.saving = None;
+            view.failed(file.clone(), io_failure(), None, window, cx);
+        });
+        cx.run_until_parked();
+        answer("Don’t Wait", cx);
+        assert!(
+            tiles(&view, cx) == 3 || cx.has_pending_prompt(),
+            "the work is gone, and nobody said that saving had failed"
+        );
+    }
+
+    /// The same, but the save works and there was an edit after it began.
+    #[gpui::test]
+    fn what_was_changed_during_a_save_is_asked_about(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let (a, b) = (folder.workspace(3.), folder.workspace(4.));
+        let file = folder.folder.0.join("w.vmanager");
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        save_to(&file, cx);
+        move_object(&view, 0, (300., 0.), cx);
+        let before = view.read_with(cx, |v, _| v.workspace.state());
+        hang(&view, cx);
+        start_opening(&view, &a, cx);
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            view.canvas.select_all(view.workspace.scene());
+            view.workspace.duplicate(&mut view.canvas);
+        });
+        start_opening(&view, &b, cx);
+        cx.run_until_parked();
+        assert!(question(cx).ends_with("is still being saved"));
+        view.update_in(cx, |view, window, cx| {
+            view.files.saving = None;
+            let saved = Saved {
+                revision: None,
+                bytes: 1,
+                doubt: None,
+            };
+            view.wrote(file.clone(), before, saved, None, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            edited(&view, cx),
+            "the copies are not saved, and nothing is being saved"
+        );
+        answer("Don’t Wait", cx);
+        assert!(
+            tiles(&view, cx) == 6 || cx.has_pending_prompt(),
+            "dropped without a question"
+        );
+    }
+
+    /// A file is being read; the user chooses New instead, and "Save".
+    #[gpui::test]
+    fn a_new_workspace_wins_over_one_that_is_still_being_read(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let a = folder.workspace(3.);
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        save_to(&folder.folder.0.join("w.vmanager"), cx);
+        move_object(&view, 0, (300., 0.), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.open_path(a.clone(), window, cx);
+            view.new_workspace(window, cx);
+        });
+        cx.run_until_parked();
+        answer("Save", cx);
+        assert_eq!(
+            zoom(&view, cx),
+            1.,
+            "A is shown although New was chosen after it"
+        );
+    }
+
+    /// Open A during a save, then New (or close), and go on waiting.
+    #[gpui::test]
+    fn waiting_for_a_save_keeps_the_last_choice_of_any_kind(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let a = folder.workspace(3.);
+        let media = Fixture::new(3);
+        let mut wrong = Vec::new();
+        for new_first in [false, true] {
+            let (view, cx) = open(media.0.clone(), cx);
+            save_to(&folder.folder.0.join(format!("w{new_first}.vmanager")), cx);
+            hang(&view, cx);
+            let new = |view: &View, cx: &mut VisualTestContext| {
+                view.update_in(cx, |v, w, cx| v.new_workspace(w, cx))
+            };
+            if new_first {
+                new(&view, cx);
+            }
+            start_opening(&view, &a, cx);
+            cx.run_until_parked();
+            if !new_first {
+                new(&view, cx);
+            }
+            answer("Keep Waiting", cx);
+            view.update_in(cx, |view, window, cx| {
+                view.files.saving = None;
+                view.go_on(window, cx);
+            });
+            cx.run_until_parked();
+            let got = zoom(&view, cx);
+            if got != if new_first { 3. } else { 1. } {
+                wrong.push((new_first, got));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(New chosen first, zoom shown): {wrong:?}"
+        );
+    }
+
+    /// Command S, and at once the same file is opened again.
+    #[gpui::test(iterations = 50)]
+    fn a_file_that_is_saved_and_opened_at_once_shows_what_was_saved(cx: &mut TestAppContext) {
+        let (media, elsewhere) = (Fixture::new(3), Fixture::new(0));
+        let file = elsewhere.0.join("a.vmanager");
+        let (view, cx) = open(media.0.clone(), cx);
+        save_to(&file, cx);
+        move_object(&view, 0, (300., 0.), cx);
+        let moved = arrangement(&view, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.save(window, cx);
+            view.open_path(file.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        finish(&view, cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(
+            arrangement(&view, cx),
+            moved,
+            "shows what the file held before the save"
+        );
+    }
+
+    /// Command S on a slow disk, Command O for the same file, an edit, "Don't Save".
+    /// What was read is outdated, so it is read again, but nobody is asked again.
+    #[gpui::test]
+    fn not_saving_is_answered_once_and_keeps_the_copy_until_then(cx: &mut TestAppContext) {
+        for crashes in [false, true] {
+            let folder = Crashed::new(&[]);
+            let media = Fixture::new(3);
+            let (view, cx) = open(media.0.clone(), cx);
+            folder.keep(&view, cx);
+            let file = folder.folder.0.join("w.vmanager");
+            save_to(&file, cx);
+            let file = file.canonicalize().unwrap();
+            let state = view.read_with(cx, |view, _| view.workspace.state());
+            hang(&view, cx);
+            start_opening(&view, &file, cx);
+            cx.run_until_parked();
+            move_object(&view, 0, (300., 0.), cx);
+            cx.executor().advance_clock(BACKUP_DELAY);
+            cx.run_until_parked();
+            for _ in 0..200 {
+                if folder.paths().len() == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(folder.paths().len(), 1);
+            view.update_in(cx, |view, window, cx| {
+                view.files.saving = None;
+                let saved = Saved {
+                    revision: None,
+                    bytes: 1,
+                    doubt: None,
+                };
+                view.wrote(file.clone(), state, saved, None, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(question(cx).starts_with("Save the changes"));
+            cx.simulate_prompt_answer("Don’t Save");
+            if crashes {
+                assert!(edited(&view, cx));
+                view.update(cx, |view, _| view.files.keeper = None);
+                assert_eq!(folder.paths().len(), 1, "nothing has replaced the work");
+                continue;
+            }
+            cx.run_until_parked();
+            assert!(!cx.has_pending_prompt(), "asked twice");
+            assert!(!edited(&view, cx));
+            view.update(cx, |view, _| view.files.keeper = None);
+            assert_eq!(folder.paths().len(), 0);
+        }
+    }
+
+    /// The choice came to nothing, and then macOS logs out.
+    #[gpui::test]
+    fn work_that_stayed_after_all_is_copied_before_quitting(cx: &mut TestAppContext) {
+        let folder = Crashed::new(&[]);
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        folder.keep(&view, cx);
+        let file = folder.folder.0.join("w.vmanager");
+        save_to(&file, cx);
+        move_object(&view, 0, (300., 0.), cx);
+        view.update_in(cx, |view, window, cx| view.new_workspace(window, cx));
+        hang(&view, cx);
+        answer("Don’t Save", cx);
+        view.update_in(cx, |view, window, cx| {
+            view.files.saving = None;
+            view.failed(file.clone(), io_failure(), None, window, cx);
+        });
+        cx.run_until_parked();
+        answer("Cancel", cx);
+        view.update(cx, |view, cx| view.quit(cx));
+        assert_eq!(folder.paths().len(), 1);
+    }
+
+    /// Whatever happens next in the same session.
+    #[gpui::test]
+    fn not_waiting_leaves_a_copy_for_the_next_start(cx: &mut TestAppContext) {
+        for closes in [false, true] {
+            let folder = Crashed::new(&[]);
+            let media = Fixture::new(3);
+            let (view, cx) = open(media.0.clone(), cx);
+            folder.keep(&view, cx);
+            save_to(&folder.folder.0.join("w.vmanager"), cx);
+            hang(&view, cx);
+            // The last edit is made too late for any copy but the one of leaving.
+            move_object(&view, 0, (300., 0.), cx);
+            for _ in 0..2 {
+                match closes {
+                    true => cx.simulate_keystrokes("secondary-w"),
+                    false => view.update_in(cx, |view, window, cx| view.new_workspace(window, cx)),
+                }
+            }
+            answer("Don’t Wait", cx);
+            if !closes {
+                assert_eq!(tiles(&view, cx), 0);
+                view.update_in(cx, |view, window, cx| view.new_workspace(window, cx));
+                cx.run_until_parked();
+            }
+            view.update(cx, |view, _| view.files.keeper = None);
+            assert_eq!(folder.paths().len(), 1, "closes: {closes}");
+        }
+    }
+
+    #[gpui::test]
+    fn not_waiting_says_what_is_lost(cx: &mut TestAppContext) {
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        for moves in [false, true] {
+            hang(&view, cx);
+            if moves {
+                move_object(&view, 0, (300., 0.), cx);
+            }
+            for _ in 0..2 {
+                view.update_in(cx, |view, window, cx| view.new_workspace(window, cx));
+            }
+            let (_, detail) = cx.pending_prompt().unwrap();
+            assert_eq!(detail.contains("what you have changed since"), moves);
+            answer("Keep Waiting", cx);
+            view.update(cx, |view, _| view.files.next.clear());
+        }
+    }
+
+    /// The same as the first, with work that was recovered after a crash.
+    #[gpui::test]
+    fn not_saving_keeps_the_copy_until_something_else_is_shown(cx: &mut TestAppContext) {
+        let crashed = Crashed::new(&[2.]);
+        let a = crashed.workspace(3.);
+        let bad = crashed.folder.0.join("bad.vmanager");
+        fs::write(&bad, "damaged").unwrap();
+        let (view, cx) = open_view(None, cx);
+        crashed.offer(&view, cx);
+        answer("Recover", cx);
+        assert_eq!(zoom(&view, cx), 2.);
+        assert!(edited(&view, cx));
+        // A was chosen during a save, which has just succeeded for an earlier state.
+        start_opening(&view, &a, cx);
+        cx.run_until_parked();
+        assert!(question(cx).starts_with("Save the changes"));
+        start_opening(&view, &bad, cx);
+        cx.run_until_parked();
+        answer("Don’t Save", cx);
+        assert_eq!(question(cx), "The file could not be opened");
+        answer("OK", cx);
+        assert_eq!(zoom(&view, cx), 2., "still on screen");
+        let closed = Rc::new(std::cell::Cell::new(false));
+        let flag = closed.clone();
+        view.update_in(cx, |view, window, cx| {
+            view.leave(Box::new(move |_, _, _| flag.set(true)), window, cx)
+        });
+        assert_eq!(
+            (closed.get(), crashed.paths().len()),
+            (false, 1),
+            "closed without a question, copies left"
+        );
     }
 }

@@ -20,6 +20,7 @@
 
 mod companion;
 mod container;
+mod details;
 mod heif;
 mod imageio;
 mod movie;
@@ -42,11 +43,16 @@ use std::{
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
+use visual_manager_core::details::icc_in_jpeg;
 
 pub use companion::{Evidence, Pairing, evidence};
+pub use details::details;
 use imageio::{Drawing, Header, Source};
 use raw::Raw;
-pub use visual_manager_core::identity::Fingerprint;
+pub use visual_manager_core::{
+    details::{Details, Origin, Shot, Video},
+    identity::Fingerprint,
+};
 
 /// Largest file that is read, which holds a 16-bit RGB TIFF of 44 megapixels.
 pub const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
@@ -137,7 +143,7 @@ pub fn supported(path: &Path) -> bool {
 }
 
 /// Whether the file is named like a RAW file. Its contents look like any TIFF.
-fn is_raw(path: &Path) -> bool {
+pub fn is_raw(path: &Path) -> bool {
     has_extension(path, &["arw", "dng"])
 }
 
@@ -292,11 +298,7 @@ fn decode_observed(
                     let bytes = read(&mut file, preview.length, proceed)?;
                     reached(Stage::Read);
                     proceed()?;
-                    let has_profile = || bytes.windows(12).any(|name| name == b"ICC_PROFILE\0");
-                    let drawing = Drawing {
-                        orientation: raw.orientation,
-                        adobe_rgb: preview.adobe_rgb && !has_profile(),
-                    };
+                    let drawing = raw.drawing(preview, icc_in_jpeg(&bytes).is_some());
                     result = whole_picture(bytes, max_pixel, false).map(|image| (image, drawing));
                     // The next larger one may be intact.
                     if result.as_ref().err() != Some(&MediaError::Corrupt) {

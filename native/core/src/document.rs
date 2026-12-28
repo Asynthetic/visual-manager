@@ -32,7 +32,7 @@ use serde::{
 use serde_json::{Map, Value};
 
 use crate::{
-    geometry::{Point, Rect},
+    geometry::{Point, Rect, Turn},
     identity::{Locator, Revision},
     weigh::{self, Shape},
 };
@@ -49,12 +49,12 @@ pub const MAX_RECORDS: usize = 1_000_000;
 const MAX_VOLUMES: usize = 10_000;
 /// Farthest position and largest side. Beyond it, `f64` cannot tell positions
 /// apart that differ by less than a thousandth.
-const MAX_LENGTH: f64 = 1e12;
+pub const MAX_LENGTH: f64 = 1e12;
 /// Highest value of the two counters. JSON readers often cannot represent
-/// integers beyond 2^53.
-const MAX_COUNT: u64 = 1 << 53;
+/// integers beyond 2^53, which leaves room for what is added before the next save.
+const MAX_COUNT: u64 = 1 << 52;
 /// Far more slots than files can ever be placed in, and few enough to compute.
-const MAX_SLOT: usize = 1 << 36;
+const MAX_SLOT: usize = 1 << 35;
 
 /// Text. Anything else in its place is kept until it has been compared with all
 /// variants of [`WirePath`], so it counts like an unknown field.
@@ -93,6 +93,7 @@ const SHAPE: Shape = Shape::Record(&[
                 ("size", Shape::Plain),
                 ("modified_ns", Shape::Plain),
                 ("pixels", Shape::Plain),
+                ("flagged", Shape::Plain),
             ]),
         ),
     ),
@@ -108,6 +109,7 @@ const SHAPE: Shape = Shape::Record(&[
                 ("width", Shape::Plain),
                 ("height", Shape::Plain),
                 ("settled", Shape::Plain),
+                ("rotation", Shape::Plain),
             ]),
         ),
     ),
@@ -178,6 +180,8 @@ pub struct Asset {
     pub revision: Option<Revision>,
     /// Size of the media as displayed, once known.
     pub pixels: Option<(u32, u32)>,
+    /// The user marked it as worth coming back to.
+    pub flagged: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -188,6 +192,9 @@ pub struct Object {
     /// False while the object has the square it was placed in and still takes on
     /// the proportions of its media. True bounds are never adjusted.
     pub settled: bool,
+    /// How far the user turned the media, after the orientation that its file
+    /// asks for. The bounds are those of the turned media.
+    pub turn: Turn,
 }
 
 /// Files that belong together, such as the still and the motion part of a Live
@@ -266,6 +273,14 @@ impl fmt::Display for DocumentError {
 
 impl std::error::Error for DocumentError {}
 
+const NO_FOLDER: &str = "it does not say which folder its paths start from";
+const NO_PATH: &str = "a path is empty or contains a zero byte";
+
+fn is_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    !bytes.is_empty() && !bytes.contains(&0)
+}
+
 fn invalid(reason: impl fmt::Display) -> DocumentError {
     DocumentError::Invalid(reason.to_string())
 }
@@ -315,7 +330,7 @@ impl<'a> WirePath<'a> {
                 .ok_or_else(|| invalid("a path is not valid hexadecimal"))?,
         };
         if bytes.is_empty() || bytes.contains(&0) {
-            return Err(invalid("a path is empty or contains a zero byte"));
+            return Err(invalid(NO_PATH));
         }
         Ok(std::ffi::OsString::from_vec(bytes).into())
     }
@@ -386,6 +401,9 @@ struct WireAsset<'a> {
     modified_ns: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pixels: Option<(u32, u32)>,
+    /// Written only when true, so a workspace without flags stays as it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    flagged: bool,
     #[serde(flatten)]
     extra: Extra,
 }
@@ -399,8 +417,15 @@ struct WireObject {
     width: f64,
     height: f64,
     settled: bool,
+    /// Clockwise, in degrees. Written only when there is one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rotation: u16,
     #[serde(flatten)]
     extra: Extra,
+}
+
+fn is_zero(degrees: &u16) -> bool {
+    *degrees == 0
 }
 
 /// The lists are read as a whole, but written one record at a time.
@@ -505,6 +530,7 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
                     modified_ns,
                 }),
             pixels: asset.pixels,
+            flagged: asset.flagged,
         });
         remember(asset.id, asset.extra);
     }
@@ -515,6 +541,8 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
             asset: object.asset,
             bounds: Rect::new(object.x, object.y, object.width, object.height),
             settled: object.settled,
+            turn: Turn::from_degrees(object.rotation)
+                .ok_or_else(|| invalid("an object is turned by no right angle"))?,
         });
         remember(object.id, object.extra);
     }
@@ -560,13 +588,9 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         .is_none_or(|root| !root.path.is_absolute())
         && (document.root.is_some() || paths.iter().any(|path| !path.is_absolute()))
     {
-        return Err(invalid("it does not say which folder its paths start from"));
+        return Err(invalid(NO_FOLDER));
     }
     document.check()?;
-    // Everything that is added later still has to fit below the limits.
-    if document.next_key > MAX_COUNT / 2 || document.next_slot > MAX_SLOT / 2 {
-        return Err(invalid("a counter is too high"));
-    }
     Ok(Stored {
         document,
         relative,
@@ -620,6 +644,8 @@ impl Stored {
         let root = document.root.as_ref().map(|root| root.path.as_path());
         let mut known = HashMap::with_capacity(self.paths.len());
         let mut merged = HashMap::new();
+        let mut flagged = HashSet::new();
+        let records = &mut document.record_extra;
         let mut paths = self.paths.into_iter();
         document.assets.retain_mut(|asset| {
             let path = paths.next().expect("one path per asset");
@@ -630,10 +656,20 @@ impl Stored {
             let first = *known.entry(asset.locator.clone()).or_insert(asset.key);
             if first != asset.key {
                 merged.insert(asset.key, first);
+                if asset.flagged {
+                    flagged.insert(first);
+                }
+                for (name, value) in records.remove(&asset.key).unwrap_or_default() {
+                    let kept = records.entry(first).or_default();
+                    kept.entry(name).or_insert(value);
+                }
             }
             first == asset.key
         });
         if !merged.is_empty() {
+            for asset in &mut document.assets {
+                asset.flagged |= flagged.contains(&asset.key);
+            }
             let objects = document.objects.iter_mut().map(|object| &mut object.asset);
             let members = document.links.iter_mut().flat_map(|link| &mut link.members);
             for asset in objects.chain(members.map(|member| &mut member.asset)) {
@@ -642,6 +678,17 @@ impl Stored {
         }
         document
     }
+}
+
+/// Whether an object with these bounds can be written and then read again.
+pub fn fits(bounds: Rect) -> bool {
+    let Rect {
+        origin,
+        width,
+        height,
+    } = bounds;
+    let near = |value: f64| value.abs() <= MAX_LENGTH;
+    bounds.is_valid() && [origin.x, origin.y, width, height].into_iter().all(near)
 }
 
 impl Document {
@@ -665,7 +712,6 @@ impl Document {
 
     /// What both reading and writing insist on, so that a document which was
     /// saved can always be opened.
-    /// Whether this can be written and then read again.
     pub fn check(&self) -> Result<(), DocumentError> {
         if self.assets.len() > MAX_RECORDS
             || self.objects.len() > MAX_RECORDS
@@ -673,6 +719,9 @@ impl Document {
             || self.volumes.len() > MAX_VOLUMES
             || (self.links.iter()).any(|link| link.members.len() > MAX_RECORDS)
         {
+            return Err(DocumentError::TooLarge);
+        }
+        if !weigh::are_bearable(self.unknown()) {
             return Err(DocumentError::TooLarge);
         }
         if self.next_key > MAX_COUNT || self.next_slot > MAX_SLOT {
@@ -695,16 +744,8 @@ impl Document {
         if self.root.as_ref().is_some_and(is_relative) {
             return Err(invalid("it does not say where its folder is"));
         }
-        let near = |value: f64| value.abs() <= MAX_LENGTH;
         for object in &self.objects {
-            let bounds = object.bounds;
-            let values = [
-                bounds.origin.x,
-                bounds.origin.y,
-                bounds.width,
-                bounds.height,
-            ];
-            if !bounds.is_valid() || !values.into_iter().all(near) {
+            if !fits(object.bounds) {
                 return Err(invalid(format_args!(
                     "object {} has no valid position or size",
                     object.key.0
@@ -731,6 +772,7 @@ impl Document {
         {
             return Err(invalid("a file has no valid size in pixels"));
         }
+        let near = |value: f64| value.abs() <= MAX_LENGTH;
         if let Some(view) = self.view
             && !(near(view.center.x) && near(view.center.y) && view.zoom > 0.0 && near(view.zoom))
         {
@@ -739,10 +781,44 @@ impl Document {
         Ok(())
     }
 
+    /// The same for paths, which [`parse`] checks before a document has them.
+    fn check_paths(&self) -> Result<(), DocumentError> {
+        let root = self.root.iter().map(|root| root.path.as_path());
+        let assets = || self.assets.iter().map(|asset| asset.locator.as_path());
+        if !root.chain(assets()).all(is_path) {
+            return Err(invalid(NO_PATH));
+        }
+        if self.root.is_none() && !assets().all(Path::is_absolute) {
+            return Err(invalid(NO_FOLDER));
+        }
+        Ok(())
+    }
+
+    /// The unknown fields that are written, each time that they are. Those of an
+    /// object that is gone are not.
+    fn unknown(&self) -> impl Iterator<Item = &Extra> {
+        let view = self.view.is_some().then_some(&self.view_extra);
+        let root = self.root.is_some().then_some(&self.root_extra);
+        let assets = self.assets.iter().map(|asset| asset.key);
+        let objects = self.objects.iter().map(|object| object.key);
+        let records = assets.chain(objects);
+        let links = self.links.iter().flat_map(|link| {
+            let members = link.members.iter().map(|member| &member.extra);
+            members.chain([&link.extra])
+        });
+        [&self.extra]
+            .into_iter()
+            .chain(view)
+            .chain(root)
+            .chain(records.filter_map(|key| self.record_extra.get(&key)))
+            .chain(links)
+    }
+
     /// Writes the document as it is to be stored in `folder`.
     pub fn write(&self, folder: &Path, output: &mut impl Write) -> io::Result<()> {
         let refuse = |error: DocumentError| io::Error::new(io::ErrorKind::InvalidData, error);
         self.check().map_err(refuse)?;
+        self.check_paths().map_err(refuse)?;
         let root = self.root.as_ref().map(|root| root.path.as_path());
         let relative = root.and_then(|root| relative(folder, root));
         let extra = |key| self.record_extra.get(&key).cloned().unwrap_or_default();
@@ -784,6 +860,7 @@ impl Document {
                     size: asset.revision.map(|revision| revision.size),
                     modified_ns: asset.revision.map(|revision| revision.modified_ns),
                     pixels: asset.pixels,
+                    flagged: asset.flagged,
                     extra: extra(asset.key),
                 })
             })),
@@ -796,6 +873,7 @@ impl Document {
                     width: object.bounds.width,
                     height: object.bounds.height,
                     settled: object.settled,
+                    rotation: object.turn.degrees(),
                     extra: extra(object.key),
                 })
             })),

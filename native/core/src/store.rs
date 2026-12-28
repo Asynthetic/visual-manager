@@ -226,6 +226,8 @@ pub enum SaveError {
     NotAWorkspace,
     /// The target was written by a later version of the app.
     TooNew(u64),
+    /// It could not be opened again.
+    TooLarge,
     Io(&'static str, io::Error),
 }
 
@@ -242,12 +244,28 @@ impl fmt::Display for SaveError {
                 "the existing file was saved by a newer version of Visual Manager \
                  (format {version})"
             ),
+            Self::TooLarge => {
+                f.write_str("the workspace holds more than Visual Manager could open again")
+            }
             Self::Io(step, error) => write!(f, "could not {step}: {error}"),
         }
     }
 }
 
 impl std::error::Error for SaveError {}
+
+impl SaveError {
+    /// The same contents will never be written, wherever they go.
+    pub fn is_about_contents(&self) -> bool {
+        match self {
+            Self::TooLarge => true,
+            Self::Io(_, error) => {
+                (error.get_ref()).is_some_and(|reason| reason.is::<DocumentError>())
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Saved {
@@ -314,8 +332,13 @@ fn save_observed(
         };
         Ok((bytes, doubt))
     };
-    let (bytes, doubt) =
-        write(&mut temporary).map_err(|error| SaveError::Io("write the file", error))?;
+    let (bytes, doubt) = write(&mut temporary).map_err(|error: io::Error| {
+        let reason = error.get_ref().and_then(|reason| reason.downcast_ref());
+        match reason {
+            Some(DocumentError::TooLarge) => SaveError::TooLarge,
+            _ => SaveError::Io("write the file", error),
+        }
+    })?;
     publish(&mut temporary, path, replace, &mut reached)?;
 
     let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder));
@@ -589,7 +612,7 @@ mod tests {
     use super::*;
     use crate::{
         document::{Asset, Key, Object, Root},
-        geometry::Rect,
+        geometry::{Rect, Turn},
         identity::Locator,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -648,12 +671,14 @@ mod tests {
                 locator: Locator::new(root.join(format!("{index}.jpg"))),
                 revision: None,
                 pixels: None,
+                flagged: false,
             });
             document.objects.push(Object {
                 key: Key(2 * index + 2),
                 asset: Key(2 * index + 1),
                 bounds: Rect::new(index as f64, 0.1, 1.0, 1.0),
                 settled: true,
+                turn: Turn::None,
             });
         }
         document

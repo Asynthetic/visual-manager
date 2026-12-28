@@ -120,6 +120,11 @@ impl Recovery {
         }
     }
 
+    /// Leaves the copy of this session to the next one, whatever this one does.
+    pub fn leave(&mut self) {
+        self.current = None;
+    }
+
     /// Copies of sessions that have ended, newest first.
     pub fn abandoned(&self) -> Vec<Abandoned> {
         match take_turn(&self.folder) {

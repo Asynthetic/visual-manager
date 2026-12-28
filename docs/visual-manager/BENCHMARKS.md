@@ -656,3 +656,160 @@ Not covered: sound, playing for longer than 17 seconds, battery, Intel Macs and 
 ### Qualification of both systems (VM-Q2)
 
 See [macOS](VM-Q2-MACOS.md#performance), [Linux](VM-Q2-LINUX.md#performance), and [both side by side](VM-Q2-CROSS-PLATFORM.md#comparable-workloads).
+
+## Campaign III-A
+
+Release builds of `bd53a68` and of the campaign on the same Mac as [VM-Q2](VM-Q2-MACOS.md#machine), on AC power, without builds or agents running. See [the campaign](CAMPAIGN-III-MACOS.md) for what was built.
+
+### Canvas
+
+> Two runs were too few, and the window was not active in many of their phases. [Twelve of each build](#remediation) show no difference for the zoom sweep.
+
+100,000 objects, 64 images, 240 frames per phase at 120 Hz. Two runs of each build. `Draw` is the work on the main thread in milliseconds.
+
+| Phase | p50 before | p50 after | p99 before | p99 after | Missed before | Missed after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pan at 100% | 1.6, 1.9 | 1.7, 2.0 | 3.3, 4.1 | 3.8, 4.2 | 0, 1 | 1, 2 |
+| Zoom sweep | 2.0, 2.1 | 2.4, 2.5 | 4.7, 5.0 | 4.3, 4.8 | 0, 0 | 0, 2 |
+| Pan with 11,088 objects drawn | 2.3, 2.8 | 2.6, 2.7 | 4.6, 4.7 | 4.2, 4.3 | 0, 1 | 0, 0 |
+| Pan with everything in view | 2.8, 3.1 | 2.7, 3.0 | 4.0, 4.0 | 3.7, 3.8 | 0, 1 | 0, 0 |
+| Rectangle selection | 2.7, 2.8 | 2.7, 2.8 | 4.1, 4.3 | 3.6, 4.7 | 0, 0 | 0, 3 |
+| Move everything | 2.7, 2.8 | 2.9, 2.9 | 3.2, 4.3 | 3.2, 3.3 | 0, 1 | 0, 3 |
+
+With 1,000 objects, both builds took 0.4 to 1.9 ms at p50 and missed at most three frames of a phase. Two runs were left out, one with each number of objects: another app was in front, and GPUI draws 30 frames per second then.
+
+**Expected of later changes:** p99 below 6 ms in every phase, and at most three missed frames of 240 while the window is active.
+
+### Editing
+
+Median of nine, in a release build of the core.
+
+| | 1,000 objects | 10,000 | 100,000 |
+| --- | ---: | ---: | ---: |
+| Turn | 0.03 ms | 0.2 ms | 1.2 ms |
+| Undo and redo a turn | 0.009 ms | 0.08 ms | 0.5 ms |
+| Lay out copies, and undo | 0.3 ms | 2.3 ms | 21 ms |
+| Show only flagged, or all | below 0.001 ms | 0.01 ms | 0.12 ms |
+| Flag the selection | 0.008 ms | 0.07 ms | 0.7 ms |
+
+```sh
+cargo +1.100.1 test --release --locked --manifest-path native/core/Cargo.toml -- --ignored --nocapture what_
+```
+
+The command covers the first three rows. The last two came from a script that was not kept.
+
+### Information panel
+
+788 real files on two disks: at most 5 ms at p50 for each kind of file, and 56 ms for the slowest one.
+
+### Start
+
+Six starts of each, in milliseconds until the window is visible. The Mac was in use.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Empty, first | 538 | 222 |
+| Empty, then | 200 to 229 | 205 to 225 |
+| 24 pictures | 207 to 228 | 192 to 249, and once 1,563 |
+
+RSS after five seconds is 78 to 87 MiB before and 75 to 97 MiB after without files, and 85 to 166 MiB with 24 pictures in both. The executable grew from 13.4 to 13.9 MB.
+
+### Playback
+
+> This run was disturbed and does not qualify playback in front. See [below](#remediation) for how it is measured now.
+
+Ten real videos with 21 to 60 fps for 30 minutes, 325 plays. The Mac was in use: the window was in front only at the beginning, was covered at times, and may have been clicked.
+
+| | |
+| --- | ---: |
+| First frame, p50 | 19 ms |
+| Jump on the track, p50, p95, max | 25, 67, 100 ms |
+| Draw, p50, p99, max | 0.40, 0.85, 5.5 ms |
+| Frames dropped in front, with a second short run | 1 of 2,101 |
+| Memory | 214 to 353 MiB |
+
+[What these numbers say and do not say](CAMPAIGN-III-MACOS.md#playing-for-a-long-time) is in the record.
+
+```sh
+VISUAL_MANAGER_CACHE=off VISUAL_MANAGER_WATCH=/videos VISUAL_MANAGER_SECONDS=1800 \
+    native/target/release/visual-manager-native
+```
+
+### Remediation
+
+2026-12-27, the same Mac on AC power, macOS 27.3.1. The operator was using it, so nothing here had a window. `main` is `bd53a68`, **before** is `f7e76a7`. The three were run in turns.
+
+**Saving**, median of three runs of 15 saves each, in milliseconds. `Write` is without the disk.
+
+| Objects, unknown fields of each | Size | Write, main | Before | After | Save, main | Before | After |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000, none | 0.2 MiB | 0.24 | 0.24 | 0.24 | 7.6 | 8.1 | 7.7 |
+| 10,000, none | 2.4 MiB | 1.5 | 1.5 | 1.5 | 10.5 | 10.5 | 10.5 |
+| 100,000, none | 24 MiB | 15.2 | 15.1 | 15.0 | 38.9 | 38.6 | 38.9 |
+| 1,000, 20 | 2.3 MiB | 7.2 | 7.1 | 9.4 | 17.7 | 17.8 | 19.1 |
+| 10,000, 5 | 7.4 MiB | 20.9 | 20.8 | 28.3 | 35.2 | 35.9 | 43.0 |
+
+```sh
+VISUAL_MANAGER_FIELDS=5 VISUAL_MANAGER_OBJECTS=10000 \
+    cargo +1.100.1 run --release --locked --manifest-path native/core/Cargo.toml --example documents
+```
+
+**Arrangement**, 100,000 objects in a grid, median of 14 runs, p50 and p99 in microseconds. 1,000 and 10,000 objects behave alike.
+
+| | main | Before | After |
+| --- | ---: | ---: | ---: |
+| Plan what to draw, everything in view | 589, 629 | 659, 696 | 662, 691 |
+| Plan at 100% | 141, 156 | 140, 156 | 140, 154 |
+| Select with a rectangle | 147, 161 | 180, 194 | 179, 193 |
+| Move everything | 164, 178 | 164, 183 | 164, 178 |
+| Click on nothing | 36, 45 | 38, 45 | 38, 46 |
+| Build the index | 2,802, 3,030 | 2,797, 2,972 | 2,789, 3,026 |
+
+The campaign made two of these 12 and 22% slower, by 0.07 and 0.03 ms, probably because objects can be turned and hidden. The remediation changed nothing.
+
+**Frames in a window in front**, 100,000 objects, 64 images, 120 Hz. `bd53a68`, which is `main`, and `cab55a9` in turn, twelve runs each, with the window active in every phase. Milliseconds on the main thread, medians of the runs. The difference is the median of the pairs, with its 95% interval.
+
+| Phase | p50 main | p50 after | Difference at p50 | p99 main | p99 after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pan at 100% | 2.96 | 2.98 | +0.13 (−0.07 to +0.27) | 4.07 | 4.12 |
+| Zoom sweep | 3.06 | 3.08 | −0.01 (−0.14 to +0.05) | 4.17 | 4.30 |
+| Pan with many objects drawn | 2.68 | 2.66 | −0.03 (−0.13 to +0.06) | 3.90 | 4.00 |
+| Pan with everything in view | 2.79 | 2.76 | −0.04 (−0.14 to +0.20) | 3.31 | 3.15 |
+| Rectangle selection | 2.71 | 2.79 | +0.04 (−0.03 to +0.15) | 3.33 | 3.20 |
+| Move everything | 2.70 | 2.91 | **+0.23 (+0.12 to +0.27)** | 3.04 | 3.16 |
+
+Only moving everything is slower beyond doubt, in twelve of twelve pairs. `main` missed 13 of 17,280 frames and the new build 15, at most two in a phase. With 1,000 objects and four runs each, the phases took 0.03 to 0.07 ms longer at p50, which is few runs for so small a difference.
+
+**Frames without a screen**, 100,000 objects, median of 12 runs, milliseconds on the main thread at p50 and p99. GPUI prepares each frame, but nothing goes to the GPU. The harness for it is not kept.
+
+| Phase | main | Before | After |
+| --- | ---: | ---: | ---: |
+| Pan at 100% | 0.42, 0.45 | 0.42, 0.46 | 0.42, 0.46 |
+| Zoom sweep | 0.44, 0.99 | 0.45, 1.03 | 0.45, 1.00 |
+| Pan with many objects drawn | 1.10, 1.19 | 1.13, 1.23 | 1.13, 1.21 |
+| Pan with everything in view | 1.27, 1.35 | 1.39, 1.45 | 1.32, 1.37 |
+| Rectangle selection | 1.45, 1.79 | 1.58, 1.97 | 1.54, 1.90 |
+| Move everything | 1.75, 1.85 | 1.92, 2.02 | 1.86, 1.94 |
+
+**Keeping previews up to date**, median of three runs, microseconds on the main thread at p50 and p99. Nothing is read or decoded.
+
+| | main | Before | After |
+| --- | ---: | ---: | ---: |
+| Frame, 1,000 photos in view, all loaded | 59, 77 | 59, 66 | 68, 84 |
+| Frame, 12,000 in view, all loaded | 887, 972 | 885, 969 | 941, 1,129 |
+| Frame, 12,000 in view, none loaded | 421, 498 | 418, 499 | 458, 554 |
+| Frame, 30 of 100,000 photos in view | 134, 267 | 146, 339 | 131, 165 |
+| One result, 12,000 in view | 3.3 | 3.3 | 4.3 |
+
+The remediation made these slower, because what is known about a file is shared by its turns now.
+
+**Playback** is measured with [`watch-macos.sh`](../../native/scripts/watch-macos.sh), which played ten real videos in front for half an hour on `2ca0151`. A round says what it counts for, `front`, `back`, `interrupted` or `invalid`, and leaves empty what it did not measure. Only a session with nothing but rounds in front, and in front for as long as was asked for, is called a completed foreground session.
+
+| In front, 120 Hz, 395 rounds | |
+| --- | ---: |
+| Frames advanced, dropped | 62,233, 0 |
+| Stalls, failures, late draws | 0 |
+| First frame, p50 | 21 ms |
+| Jump on the track, p50, p95, max | 17, 58, 92 ms |
+| Draw, p50, p99, max | 0.52, 0.82, 1.24 ms |
+| Memory, each video, minutes 3 to 10 | [+0.80 MiB per minute with GPUI's logs, 0.07 ± 0.10 without](CAMPAIGN-III-MACOS.md#playing-in-front-for-half-an-hour) |

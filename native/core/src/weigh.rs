@@ -4,6 +4,9 @@
 //! are kept as generic values, and a file of many small ones takes up to 140
 //! times its size: `{"":0}` is 6 bytes, and a map in memory about 900. The first
 //! pass here reads everything once, stores nothing, and stops at the limit.
+//!
+//! Before writing, the same visitor goes over the fields in memory. So both sides
+//! come to the same sum, and nothing is written that would be refused later.
 
 use std::{cell::Cell, fmt};
 
@@ -11,6 +14,7 @@ use serde::{
     Deserializer,
     de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
+use serde_json::{Map, Value};
 
 /// Most memory that unknown fields may take, in bytes. Enough for ten additional
 /// fields in every record of a workspace with 100,000 files.
@@ -36,13 +40,21 @@ pub enum Shape {
 /// Whether text may be read into memory. Damage is not looked for: whoever reads
 /// it afterwards finds the same and can say what it is.
 pub fn is_bearable(text: &[u8], shape: &Shape) -> bool {
-    let scale = Scale {
-        left: Cell::new(MAX_UNKNOWN),
-        exceeded: Cell::new(false),
-    };
+    let scale = Scale::new();
     let mut reader = serde_json::Deserializer::from_slice(text);
     let _ = Weigh(&scale, shape).deserialize(&mut reader);
     !scale.exceeded.get()
+}
+
+/// Whether the unknown fields of all these records together may be read again, once
+/// they have been written. Stores nothing either.
+pub fn are_bearable<'a>(records: impl IntoIterator<Item = &'a Map<String, Value>>) -> bool {
+    let scale = Scale::new();
+    records.into_iter().all(|record| {
+        // Nothing in them has a name that the record knows.
+        let _ = Weigh(&scale, &Shape::Record(&[])).deserialize(record);
+        !scale.exceeded.get()
+    })
 }
 
 struct Scale {
@@ -51,6 +63,13 @@ struct Scale {
 }
 
 impl Scale {
+    fn new() -> Self {
+        Self {
+            left: Cell::new(MAX_UNKNOWN),
+            exceeded: Cell::new(false),
+        }
+    }
+
     fn add<E: Error>(&self, bytes: u64) -> Result<(), E> {
         match self.left.get().checked_sub(bytes) {
             Some(left) => {
