@@ -374,11 +374,16 @@ pub fn footprint() -> String {
 /// Memory of this process in MiB without files that are mapped into it. A
 /// discrete GPU has its own, which only the driver's tools report.
 #[cfg(target_os = "linux")]
-fn footprint() -> String {
+pub fn footprint_mib() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kib = status.lines().find_map(|line| {
         let value = line.strip_prefix("RssAnon:")?.trim();
         value.split(' ').next()?.parse::<u64>().ok()
     });
-    kib.map_or("?".into(), |kib| (kib >> 10).to_string())
+    kib.map(|kib| kib >> 10)
+}
+
+#[cfg(target_os = "linux")]
+fn footprint() -> String {
+    footprint_mib().map_or("?".into(), |mib| mib.to_string())
 }

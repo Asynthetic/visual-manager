@@ -32,6 +32,8 @@ mod playback;
 #[cfg(target_os = "linux")]
 #[path = "no_playback.rs"]
 mod playback;
+#[cfg(all(target_os = "linux", feature = "workloads"))]
+mod present;
 #[cfg(target_os = "linux")]
 mod prompt;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]

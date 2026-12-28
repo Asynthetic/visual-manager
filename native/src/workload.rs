@@ -3,8 +3,10 @@
 //! `VISUAL_MANAGER_OBJECTS=100000 VISUAL_MANAGER_IMAGES=64` fill the canvas without
 //! any files. The first 64 have previews, which are drawn instead of decoded.
 //! Without these variables, [`crate::browse`] measures the folder argument, and on
-//! macOS [`crate::watch`] measures playback instead. One synthetic input event per
-//! frame goes through GPUI's own dispatch, and each phase prints a CSV line.
+//! macOS [`crate::watch`] measures playback instead. On Linux `present.rs` measures
+//! how a video could be shown, if `VISUAL_MANAGER_PRESENT` is set. One synthetic
+//! input event per frame goes through GPUI's own dispatch, and each phase prints a
+//! CSV line.
 //!
 //! All times are GPUI's profiler events on the main thread. `submit` ends when
 //! the command buffer is committed. When the GPU finishes and when the display
@@ -61,8 +63,8 @@ const PHASES: [Phase; 6] = [
 ];
 
 pub struct Options {
-    objects: usize,
-    images: usize,
+    pub objects: usize,
+    pub images: usize,
 }
 
 /// Adds the options from the environment.
@@ -86,6 +88,10 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
     }
     #[cfg(target_os = "macos")]
     if crate::watch::start(view, window) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if crate::present::start(view, &options, window, cx) {
         return;
     }
     if options.objects == 0 {
@@ -297,6 +303,9 @@ pub struct Frames {
     pub refresh: Duration,
     pub draws: Vec<Duration>,
     pub submits: Vec<Duration>,
+    /// Drawing and submitting the same frame.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub works: Vec<Duration>,
     pub latencies: Vec<Duration>,
     pub intervals: Vec<Duration>,
 }
@@ -310,6 +319,7 @@ impl Frames {
             refresh: Duration::ZERO,
             draws: Vec::new(),
             submits: Vec::new(),
+            works: Vec::new(),
             latencies: Vec::new(),
             intervals: Vec::new(),
         };
@@ -323,7 +333,12 @@ impl Frames {
                 FrameEvent::Present(present) if present.window_id == id => {
                     frames.submits.push(present.present_duration());
                     ends.push(present.present_end);
-                    if let Some(dirty) = waiting.take().and_then(|frame| frame.dirty_at) {
+                    let Some(frame) = waiting.take() else {
+                        continue;
+                    };
+                    let work = frame.draw_duration() + present.present_duration();
+                    frames.works.push(work);
+                    if let Some(dirty) = frame.dirty_at {
                         frames.latencies.push(present.present_end - dirty);
                     }
                 }
