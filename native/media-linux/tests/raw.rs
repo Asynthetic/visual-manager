@@ -327,6 +327,20 @@ fn a_raw_file_over_the_encoded_limit_shows_its_preview() {
 }
 
 #[test]
+fn a_small_raw_preview_with_more_bytes_than_the_largest_counts() {
+    let directory = Directory::new();
+    let (large, mut small) = (raw::jpeg(600, 400), raw::jpeg(300, 200));
+    // Behind its end, where cameras append data.
+    small.resize(3 << 20, 0);
+    let path = directory.file("a.dng", dng(1, &[&large, &small], 2));
+    assert_eq!(decode(&path, 256).unwrap().width, 256);
+    let probed = probe(&path).unwrap();
+    assert_eq!(probed.embedded.unwrap().side, 600);
+    assert!(probed.embedded.unwrap().bytes > 3 << 20);
+    assert!(working_bytes(&probed, 256) > 3 << 20);
+}
+
+#[test]
 fn a_progressive_raw_preview_counts_its_coefficients() {
     let directory = Directory::new();
     let estimate = |progressive| {

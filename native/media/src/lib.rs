@@ -103,7 +103,8 @@ pub struct Probe {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Embedded {
     pub side: u32,
-    /// What has to be read for it.
+    /// What has to be read for it, or for a smaller one in a RAW file that takes
+    /// more bytes.
     pub bytes: u64,
 }
 
@@ -185,7 +186,7 @@ fn raw_probe(raw: &Raw, fingerprint: Fingerprint) -> Probe {
         interlaced: false,
         embedded: Some(Embedded {
             side: largest.side(),
-            bytes: raw.read as u64 + largest.length,
+            bytes: raw.encoded_bytes(),
         }),
         fingerprint,
     }

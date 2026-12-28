@@ -83,7 +83,7 @@ pub struct Probe {
 pub struct Embedded {
     /// Its longest side.
     pub side: u32,
-    /// What has to be read for it.
+    /// What has to be read for it, or for a smaller one that takes more bytes.
     pub bytes: u64,
 }
 
@@ -154,7 +154,7 @@ fn probe_open(
             interlaced: raw.previews.iter().any(|preview| preview.progressive),
             embedded: Some(Embedded {
                 side: largest.side(),
-                bytes: raw.read as u64 + largest.length,
+                bytes: raw.encoded_bytes(),
             }),
             fingerprint,
         });
@@ -279,8 +279,8 @@ pub fn decode(path: &Path, max_pixel: u32, cancelled: &AtomicBool) -> Result<Pix
 }
 
 /// Estimates the most memory that [`decode`] uses at once. The `compare` example
-/// prints it next to measured peaks. A RAW file counts by its largest preview,
-/// whatever the size of the file.
+/// prints it next to measured peaks. A RAW file counts by the pixels of its
+/// largest preview and the bytes of the longest, whatever the size of the file.
 pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let pixels = u64::from(probe.width) * u64::from(probe.height);
     let longest = probe.width.max(probe.height).max(1);

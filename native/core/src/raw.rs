@@ -104,6 +104,13 @@ impl Raw {
         *self.previews.last().expect("never empty")
     }
 
+    /// The most that is read to show one of them. A smaller one may take more bytes
+    /// than the largest.
+    pub fn encoded_bytes(&self) -> u64 {
+        let longest = self.previews.iter().map(|preview| preview.length).max();
+        self.read as u64 + longest.unwrap_or(0)
+    }
+
     /// The previews to try, in this order: the smallest ones with at least this many
     /// pixels on their longest side, and at last the largest.
     pub fn covering(&self, side: u32) -> impl Iterator<Item = Preview> {
