@@ -325,7 +325,13 @@ fn the_profile_of_a_raw_preview_is_the_one_it_is_drawn_with() {
     ] {
         let preview = red(600, 400, &segments);
         let near = |(name, color): (Option<String>, [u8; 3]), expected: (&str, [u8; 3])| {
-            assert_eq!(name.as_deref(), Some(expected.0), "{what}");
+            // macOS 15 knows this profile by what is in it, and names it.
+            let is_known = what == "without a name" && name.as_deref() == Some("Display P3");
+            assert!(
+                is_known || name.as_deref() == Some(expected.0),
+                "{what}: {name:?} instead of {:?}",
+                expected.0
+            );
             let is_near = (0..3).all(|at| color[at].abs_diff(expected.1[at]) <= 3);
             assert!(is_near, "{what}: {color:?} instead of {:?}", expected.1);
         };
