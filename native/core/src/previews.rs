@@ -310,6 +310,14 @@ struct File {
     /// Files are checked again when this falls behind the current check.
     checked: u64,
     failure: Option<Failure>,
+    /// The tier that could not be made, if not even the file could be probed `None`.
+    failed_tier: Option<usize>,
+    /// Failures in a row that may pass, since the check named by `tried`. One that
+    /// began before the last had returned does not count.
+    attempts: u8,
+    tried: u64,
+    /// The number of dispatches at the last one that counted.
+    attempted: u64,
     /// One bit for each tier that is probably on disk for this revision.
     stored: u16,
     /// The number of dispatches when a result last told something about the file.
@@ -326,6 +334,10 @@ impl File {
             source: None,
             checked: check,
             failure: None,
+            failed_tier: None,
+            attempts: 0,
+            tried: 0,
+            attempted: 0,
             stored: 0,
             learned: 0,
             doubted: None,
@@ -352,39 +364,78 @@ impl File {
     /// an older one, and then nothing else that the job found counts either.
     fn see(&mut self, job: JobId, now: u64, seen: Fingerprint) -> bool {
         let is_newer = self.precedes(job);
-        let agrees = match self.revision {
-            Some(revision) => revision == seen && !self.failure.is_some_and(Failure::is_temporary),
-            None => self.failure.is_none(),
+        let is_same = self.revision == Some(seen);
+        let agrees = match self.failure {
+            None => is_same || self.revision.is_none(),
+            // A file that can be probed may still be impossible to decode.
+            Some(_) => is_same && self.failed_tier.is_some(),
         };
         if !agrees && !is_newer {
             self.doubt(now);
             return false;
         }
-        if self.revision != Some(seen) {
+        if !is_same {
             self.revision = Some(seen);
             self.source = None;
             self.stored = 0;
         }
         if is_newer {
             self.failure = None;
+            if !is_same || self.failed_tier.is_none() {
+                self.attempts = 0;
+            }
         }
         self.learn(job, now);
+        if self.failure.is_some() && self.attempts < ATTEMPTS {
+            // The failure may be about what was there for a moment. Not without end,
+            // because such results can overlap again and again.
+            self.attempts += 1;
+            self.doubt(now);
+        }
         true
     }
 
-    /// Takes note that a job has failed. `of` is the revision it was to decode, or
-    /// `None` if it failed to find out which one there is. Returns false if the
-    /// file may be a better one by now.
-    fn fail(&mut self, job: JobId, now: u64, of: Option<Fingerprint>, failure: Failure) -> bool {
-        let same = !failure.is_temporary() && of.is_some() && of == self.revision;
-        if !same && self.failure != Some(failure) && !self.precedes(job) {
-            self.doubt(now);
-            return false;
+    /// Takes note that a job has failed to make a tier of the revision `of`, or
+    /// without a tier, to find out which revision there is. Returns false if that
+    /// has to be tried again or if the file may be a better one by now.
+    fn fail(
+        &mut self,
+        (job, check): (JobId, u64),
+        now: u64,
+        of: Option<Fingerprint>,
+        tier: Option<usize>,
+        failure: Failure,
+    ) -> bool {
+        if self.tried < check {
+            (self.tried, self.attempts) = (check, 0);
         }
-        if of.is_none() && !failure.is_temporary() {
+        let is_known = self.failure.is_some_and(|known| {
+            known == failure || known.is_temporary() && failure.is_temporary()
+        });
+        if is_known {
+            // None of the smaller ones has to be tried any more.
+            self.failed_tier = self.failed_tier.zip(tier).map(|(a, b)| a.min(b));
+            self.learn(job, now);
+            return true;
+        }
+        if failure.is_temporary() || !self.precedes(job) {
+            if job.0 > self.attempted {
+                self.attempts = self.attempts.saturating_add(1);
+                self.attempted = now;
+                self.failed_tier = tier;
+            }
+            let is_other = tier.is_some() && of != self.revision;
+            if self.attempts < ATTEMPTS || is_other {
+                // Whether it is still the same file is found out first.
+                self.doubt(now);
+                return false;
+            }
+        }
+        if tier.is_none() && !failure.is_temporary() {
             (self.revision, self.source, self.stored) = (None, None, 0);
         }
         self.failure = Some(failure);
+        self.failed_tier = tier;
         self.learn(job, now);
         true
     }
@@ -437,9 +488,6 @@ impl File {
 struct Entry<T> {
     /// Index in [`Previews::files`].
     file: usize,
-    /// Temporary failures in a row, since the check named by `tried`.
-    attempts: u8,
-    tried: u64,
     job: Option<JobId>,
     want: Want,
     held: Vec<Held<T>>,
@@ -449,8 +497,6 @@ impl<T> Entry<T> {
     fn new(file: usize) -> Self {
         Self {
             file,
-            attempts: 0,
-            tried: 0,
             job: None,
             want: Want::default(),
             held: Vec::new(),
@@ -471,8 +517,15 @@ impl<T> Entry<T> {
         if file.needs_probe(check) {
             return Some(Work::Probe);
         }
-        if file.failure.is_some() || self.has(file, tier) {
+        if self.has(file, tier) {
             return None;
+        }
+        if file.failure.is_some() {
+            // A smaller one than what has failed is better than nothing.
+            let is_smaller = file.failed_tier.is_some_and(|failed| tier < failed);
+            if !is_smaller || self.held.iter().any(|held| file.is_current(held)) {
+                return None;
+            }
         }
         Some(match file.stored & bit(tier) {
             0 => Work::Decode(TIERS[tier]),
@@ -505,7 +558,7 @@ impl<T> Entry<T> {
                 }
             }
         };
-        (class, self.attempts, self.want.distance)
+        (class, file.attempts, self.want.distance)
     }
 }
 
@@ -667,6 +720,10 @@ impl<T, K: Subject> Previews<T, K> {
             return 0;
         };
         let file = &self.files[from.file];
+        let has_one = |entry: &Entry<T>| entry.held.iter().any(|held| file.is_current(held));
+        if self.entries.get(&new).is_some_and(has_one) {
+            return 0; // The size of the file is not known yet.
+        }
         let small = |held: &&Held<T>| held.bytes <= bytes && file.is_current(held);
         let Some(held) = from.held.iter().rev().find(small) else {
             return 0;
@@ -1055,7 +1112,8 @@ impl<T, K: Subject> Previews<T, K> {
             // Only a preview that is certainly current is worth keeping.
             let is_current = seen.is_some() && seen == file.revision;
             if !(is_current && matches!(outcome, Outcome::Decoded { .. })) {
-                if !is_current && seen.is_some() && file.revision.is_some() {
+                let is_known = file.revision.is_some() || file.failure.is_some();
+                if !is_current && seen.is_some() && is_known {
                     file.doubt(now);
                 }
                 self.stats.stale += u64::from(has_result);
@@ -1129,7 +1187,7 @@ impl<T, K: Subject> Previews<T, K> {
                 let (Work::Load(side) | Work::Decode(side)) = job.work else {
                     return false;
                 };
-                entry.attempts = 0;
+                file.attempts = 0;
                 let tier = tier_for(side.into());
                 // Another revision than the one it began with is not stored.
                 if matches!(job.work, Work::Decode(_)) && job.revision == Some(fingerprint) {
@@ -1142,24 +1200,16 @@ impl<T, K: Subject> Previews<T, K> {
                 self.hold(job.asset, tier, fingerprint, bytes, preview);
             }
             Outcome::Failed(failure) => {
-                if entry.tried < job.check {
-                    (entry.tried, entry.attempts) = (job.check, 0);
-                }
-                entry.attempts = entry.attempts.saturating_add(1);
-                if failure.is_temporary() && entry.attempts < ATTEMPTS {
-                    // Whether it is still the same file is found out first.
-                    file.doubt(now);
-                    self.relist(job.asset);
-                    return false;
-                }
-                let of = job.revision.filter(|_| job.work != Work::Probe);
-                if !file.fail(id, now, of, failure) {
-                    self.stats.stale += 1;
+                let tier = match job.work {
+                    Work::Probe => None,
+                    Work::Load(side) | Work::Decode(side) => Some(tier_for(side.into())),
+                };
+                if !file.fail((id, job.check), now, job.revision, tier, failure) {
+                    self.stats.stale += u64::from(!failure.is_temporary());
                     self.relist(job.asset);
                     return false;
                 }
                 file.checked = file.checked.max(job.check);
-                entry.attempts = 0;
                 self.stats.failed += 1;
                 if !failure.is_temporary() {
                     // What is held shows a file that no longer exists, whichever

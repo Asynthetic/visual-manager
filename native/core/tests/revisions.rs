@@ -793,8 +793,8 @@ fn an_answer_counts_for_what_was_asked() {
     assert_eq!(next.work, Work::Probe, "one of the two was wrong");
 }
 
-/// A decoder has given up on this revision. That it is still the same is no reason
-/// to try again, unless somebody asked after that.
+/// A decoder has given up on this revision. A probe that overlaps with it may have
+/// read the file later, so the decoder tries once more, and no more than that.
 #[test]
 fn a_late_probe_does_not_forget_a_failure() {
     let both = turns(assets(1)[0]).map(|it| d(it, 100.));
@@ -809,7 +809,18 @@ fn a_late_probe_does_not_forget_a_failure() {
     let outcome = read(&b, 1);
     done(&mut p, &b, outcome);
     assert_eq!(p.failure(b.asset), Some(Failure::Corrupt));
-    assert!(p.is_settled() && p.dispatch().is_none());
+    let mut decoded = 0;
+    while let Some(job) = p.dispatch() {
+        let outcome = match job.work {
+            Work::Probe => Outcome::Unchanged,
+            _ => Outcome::Failed(Failure::Corrupt),
+        };
+        decoded += u8::from(job.work != Work::Probe);
+        assert!(decoded <= 2, "one for each turn at the most");
+        done(&mut p, &job, outcome);
+    }
+    assert!(p.is_settled());
+    assert_eq!(p.failure(b.asset), Some(Failure::Corrupt));
     p.recheck();
     finish(&mut p, &both, 1);
     assert_eq!(p.failure(b.asset), None);
