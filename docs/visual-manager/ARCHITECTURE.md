@@ -242,6 +242,7 @@ A preview belongs to the fingerprint of the file it was read from. The media cra
 - When the window becomes active again, or with **Look for Files Again**, files on screen are checked. A changed file keeps its old preview until the new one is ready.
 - An object whose image changed its proportions keeps its center and its longest side.
 - Each turn of a photo has previews of its own. What a read finds out about the file reaches all of them, so they never show two versions of it.
+- Jobs overlap, and fingerprints do not say which came first. A result that disagrees with what is known replaces it only if its job began after everything known had been learned. Otherwise nothing changes, and a job that begins later decides. Failures count for the file and not for each turn, so this ends.
 - A result for a closed folder is dropped. A cancelled job's result is kept only if it matches the current fingerprint.
 - Changes are not noticed while the window stays active. That needs filesystem watching (VM-06).
 
@@ -262,7 +263,7 @@ A panic is caught and becomes a failure of that file. A crash or endless loop in
 JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images.
 
 - **HEIC** previews up to 256 pixels come from the embedded thumbnail. It must belong to the main image, lie completely inside the file, and have the same proportions, rotation and color profile. Cropped and transparent images are decoded in full. Otherwise the image is decoded. An editor that changes the picture but keeps the old thumbnail would go unnoticed at these sizes.
-- **RAW** files (ARW and DNG) show the largest embedded JPEG with the proportions of the photo. They are not developed. Such a preview is its own upper limit: 1,616 pixels in the qualified ARW files and 1,024 in the DNG files. A file without one says **no preview**. Other RAW formats, such as RAF, are not read.
+- **RAW** files (ARW and DNG) show the largest embedded JPEG with the proportions of the photo. They are not developed. Such a preview is its own upper limit: 1,616 pixels in the qualified ARW files and 1,024 in the DNG files. An ICC profile inside the preview says what its colors mean, even if it cannot be used, which means sRGB. Without one, the camera's **Adobe RGB** flag decides. The information panel follows the same rule. A file without one says **no preview**. Other RAW formats, such as RAF, are not read.
 - **Videos** (MP4, MOV, M4V and MKV) show a frame and a ▶ badge. See [Video](#video-vm-05).
 
 ### Decisions
@@ -409,7 +410,7 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 | `links` | Files that belong together, such as HEIC with MOV or RAW with JPEG, each member with a role. Reserved: nothing creates them yet, and a name alone never will. |
 
 - **Unknown fields** of the document, assets, objects and links are kept and written back, also those inside `root` and `view`. Their order and the spelling of numbers can change.
-- **Limits:** 256 MiB, a million records, and 512 MiB of memory for unknown fields, which is estimated before anything is kept. Every number, key and reference is checked before anything is shown.
+- **Limits:** 256 MiB, a million records, and 512 MiB of memory for unknown fields, which is estimated before anything is kept. Every number, key and reference is checked before anything is shown. A save and a recovery copy go through the same checks before they replace anything, so what was saved can be opened again.
 - **`st_dev` is not stored.** It changes when a disk is connected again.
 - **Compatibility:** a reader must refuse a higher `version`. New optional fields do not need one, because older versions keep what they do not know. `flagged` and `rotation` were added this way. [What an older version does with them](#an-older-version-of-the-app) is described below.
 
@@ -452,7 +453,7 @@ Running apps take turns through that lock: of several saves that know the same v
 
 An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. If only the last sync fails, or the volume does not support syncing, the app says that a power failure could undo the save.
 
-Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved. Closing waits for a save in progress and then decides whether to ask. Closing a second time offers not to wait, in case the disk does not answer. Questions appear one after the other, never over a file panel. A minimized window comes back before it asks.
+Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved. Closing waits for a save in progress and then decides whether to ask. Closing a second time offers not to wait, in case the disk does not answer. Of several things that would replace the workspace or close the window, only the last one chosen happens. **Don’t Save** holds for the contents on screen and for that choice. If the choice comes to nothing, because the file cannot be opened, the work still counts as unsaved and keeps its copy. Questions appear one after the other, never over a file panel. A minimized window comes back before it asks.
 
 ### Recovery
 

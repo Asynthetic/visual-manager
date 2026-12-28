@@ -714,6 +714,8 @@ RSS after five seconds is 78 to 87 MiB before and 75 to 97 MiB after without fil
 
 ### Playback
 
+> This run was disturbed and does not qualify playback in front. See [below](#remediation) for how it is measured now.
+
 Ten real videos with 21 to 60 fps for 30 minutes, 325 plays. The Mac was in use: the window was in front only at the beginning, was covered at times, and may have been clicked.
 
 | | |
@@ -730,3 +732,60 @@ Ten real videos with 21 to 60 fps for 30 minutes, 325 plays. The Mac was in use:
 VISUAL_MANAGER_CACHE=off VISUAL_MANAGER_WATCH=/videos VISUAL_MANAGER_SECONDS=1800 \
     native/target/release/visual-manager-native
 ```
+
+### Remediation
+
+2026-12-27, the same Mac on AC power, macOS 27.3.1. The operator was using it, so nothing here had a window. `main` is `bd53a68`, **before** is `f7e76a7`. The three were run in turns.
+
+**Saving**, median of three runs of 15 saves each, in milliseconds. `Write` is without the disk.
+
+| Objects, unknown fields of each | Size | Write, main | Before | After | Save, main | Before | After |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000, none | 0.2 MiB | 0.24 | 0.24 | 0.24 | 7.6 | 8.1 | 7.7 |
+| 10,000, none | 2.4 MiB | 1.5 | 1.5 | 1.5 | 10.5 | 10.5 | 10.5 |
+| 100,000, none | 24 MiB | 15.2 | 15.1 | 15.0 | 38.9 | 38.6 | 38.9 |
+| 1,000, 20 | 2.3 MiB | 7.2 | 7.1 | 9.4 | 17.7 | 17.8 | 19.1 |
+| 10,000, 5 | 7.4 MiB | 20.9 | 20.8 | 28.3 | 35.2 | 35.9 | 43.0 |
+
+```sh
+VISUAL_MANAGER_FIELDS=5 VISUAL_MANAGER_OBJECTS=10000 \
+    cargo +1.100.1 run --release --locked --manifest-path native/core/Cargo.toml --example documents
+```
+
+**Arrangement**, 100,000 objects in a grid, median of 14 runs, p50 and p99 in microseconds. 1,000 and 10,000 objects behave alike.
+
+| | main | Before | After |
+| --- | ---: | ---: | ---: |
+| Plan what to draw, everything in view | 589, 629 | 659, 696 | 662, 691 |
+| Plan at 100% | 141, 156 | 140, 156 | 140, 154 |
+| Select with a rectangle | 147, 161 | 180, 194 | 179, 193 |
+| Move everything | 164, 178 | 164, 183 | 164, 178 |
+| Click on nothing | 36, 45 | 38, 45 | 38, 46 |
+| Build the index | 2,802, 3,030 | 2,797, 2,972 | 2,789, 3,026 |
+
+The campaign made two of these 12 and 22% slower, by 0.07 and 0.03 ms, probably because objects can be turned and hidden. The remediation changed nothing.
+
+**Frames without a screen**, 100,000 objects, median of 12 runs, milliseconds on the main thread at p50 and p99. GPUI prepares each frame, but nothing goes to the GPU. The harness for it is not kept.
+
+| Phase | main | Before | After |
+| --- | ---: | ---: | ---: |
+| Pan at 100% | 0.42, 0.45 | 0.42, 0.46 | 0.42, 0.46 |
+| Zoom sweep | 0.44, 0.99 | 0.45, 1.03 | 0.45, 1.00 |
+| Pan with many objects drawn | 1.10, 1.19 | 1.13, 1.23 | 1.13, 1.21 |
+| Pan with everything in view | 1.27, 1.35 | 1.39, 1.45 | 1.32, 1.37 |
+| Rectangle selection | 1.45, 1.79 | 1.58, 1.97 | 1.54, 1.90 |
+| Move everything | 1.75, 1.85 | 1.92, 2.02 | 1.86, 1.94 |
+
+**Keeping previews up to date**, median of three runs, microseconds on the main thread at p50 and p99. Nothing is read or decoded.
+
+| | main | Before | After |
+| --- | ---: | ---: | ---: |
+| Frame, 1,000 photos in view, all loaded | 59, 77 | 59, 66 | 68, 84 |
+| Frame, 12,000 in view, all loaded | 887, 972 | 885, 969 | 941, 1,129 |
+| Frame, 12,000 in view, none loaded | 421, 498 | 418, 499 | 458, 554 |
+| Frame, 30 of 100,000 photos in view | 134, 267 | 146, 339 | 131, 165 |
+| One result, 12,000 in view | 3.3 | 3.3 | 4.3 |
+
+The remediation made these slower, because what is known about a file is shared by its turns now.
+
+**Playback** is measured with [`watch-macos.sh`](../../native/scripts/watch-macos.sh), which has not been run for half an hour yet. A round says what it counts for, `front`, `back`, `interrupted` or `invalid`, and leaves empty what it did not measure. Only a session with nothing but rounds in front, and in front for as long as was asked for, is called a completed foreground session.

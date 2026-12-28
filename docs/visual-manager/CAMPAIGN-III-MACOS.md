@@ -1,6 +1,8 @@
 # Campaign III-A: choosing photos and playing videos on macOS
 
-Built and measured on 2026-12-25 and 26 on `qual/campaign-iii-macos`, which starts at `bd53a68` on `main`. An agent did all of it on a physical Mac. **No person has used the result yet.** Key presses and clicks were synthetic. The [operator's checklist](NATIVE-SMOKE.md#choosing-photos-and-playing-videos) covers what only a person can judge.
+Built and measured on 2026-12-25 and 26 on `qual/campaign-iii-macos`, which starts at `bd53a68` on `main`. An agent did all of it on a physical Mac, with synthetic key presses and clicks. The operator has reviewed the app by hand since then. No observations were recorded, so the [checklist](NATIVE-SMOKE.md#choosing-photos-and-playing-videos) and the **Operator** column below stay open.
+
+**An independent review then found three defects and gaps in the evidence.** What came of that is in [Remediation](#remediation), of 2026-12-27. Statements that it has overtaken are marked.
 
 The native app now opens from the Finder, flags, filters, arranges, turns, inspects and compares photos, and plays one selected video without sound. It never writes to a photo or video.
 
@@ -13,7 +15,7 @@ The native app now opens from the Finder, flags, filters, arranges, turns, inspe
 | Contact sheets (CUR-03) | #104 | Yes | Unit, integration | Yes | Yes | Yes | Open |
 | Quarter turns (CUR-04) | #50 | Yes | Unit, integration | Yes | Yes | Yes | Open |
 | Information panel (CUR-05) | #73, #97, #61 | Yes, read only | Unit, integration | Yes | Yes, all 788 files | Yes | Open |
-| Playback (VM-05.1) | #98 | Yes, silent and SDR | Unit, integration | Yes | Yes, 76 videos | Yes, [30 minutes](#playing-for-a-long-time) | Open |
+| Playback (VM-05.1) | #98 | Yes, silent and SDR | Unit, integration | Yes | Yes, 76 videos | [Disturbed, open](#playing-for-a-long-time) | Open |
 | Comparison (CUR-06) | #105 | Yes, two at a time | Unit, integration | Yes | Yes | Memory | Open |
 | Sound, HDR | #58 | No | – | – | – | – | [Researched](#findings-for-later-work) |
 | Full resolution (CUR-07) | #106 | No | – | – | – | – | [Researched](#deep-zoom) |
@@ -48,6 +50,8 @@ For [Campaign III-B](#for-campaign-iii-b) and everyone else who builds on the co
 | `playback` module of the app | `no_playback.rs` has the same functions for systems without a player | Linux compiles against it |
 
 ## Tests
+
+As of `f7e76a7`. The present numbers are in [Remediation](#verification).
 
 | Suite | Passed |
 | --- | ---: |
@@ -98,6 +102,8 @@ VISUAL_MANAGER_JOURNEY=/photos:/videos cargo +1.100.1 test --release --locked \
 
 ### Playing for a long time
 
+> **Overtaken in part.** This run does not qualify playback in front of the user, and its rounds without a player were written as rounds without dropped frames. What it says about memory has been [measured again](#memory). A foreground run of half an hour [is still missing](#what-is-left).
+
 Ten real videos in turn for 30 minutes: 325 plays, each with a start, a pause and five jumps on the track. **The run was not undisturbed.** The Mac was in use, the window was behind other apps for most of the time, and the operator said afterwards that they may have paused or played some videos by accident.
 
 - **Nothing failed or piled up.** Never more than one player was open, none was left closing, and no frame of the window took longer than the display waits.
@@ -121,8 +127,92 @@ Six reviewers, none of whom had written the code, read it and tried to break it 
 
 Known and not fixed:
 
-- If a document is still loading while the app asks about recoverable work, choosing **Recover** has no effect. The copy stays, and the button in the toolbar offers it.
-- If two turns of a photo are read at the moment its file changes, and no thread is free, both can show the older version until the window becomes active again. This was reasoned and not reproduced.
+- ~~If a document is still loading while the app asks about recoverable work, choosing **Recover** has no effect.~~ Fixed in the [remediation](#remediation).
+- ~~If two turns of a photo are read at the moment its file changes, and no thread is free, both can show the older version until the window becomes active again.~~ The independent review reproduced a case of this, and it is fixed.
+
+## Remediation
+
+Campaign III-A.1, 2026-12-27. The [independent review](https://github.com/Asynthetic/visual-manager/pull/113#pullrequestreview-6526059200) read `f7e76a7`. Each of its three defects was reproduced with a failing test before it was fixed.
+
+| Finding | Cause | Now | Tests |
+| --- | --- | --- | --- |
+| **P1** A successful save could leave a file that the app refuses to open | Only the reader weighed unknown fields. Copies on a contact sheet multiply them. | Writer and reader use one estimate. A save or recovery copy that could not be opened again is refused before anything is replaced. | `core/tests/publication.rs` |
+| **P2** A late cache hit could bring back an old version of a photo | Each turn of a photo had its own idea of the file | One record for each file. A result that disagrees counts only if its job began after everything known. Otherwise a later look decides. | `core/tests/revisions.rs`, `core/tests/freshness.rs` |
+| **P2** The panel named the wrong color profile for some RAW files | The label came from the camera's flag, while the decoder prefers the profile inside the preview | The label comes from the color space that the decoder uses, and says if an embedded profile is not usable | `media/tests/details.rs` |
+
+The recovery question that had no effect while a document was loading is fixed as well.
+
+### Reviews of the fixes
+
+Four reviewers who had not written the fixes tried to break them, and then the corrections, up to three times. They found that **the first scheduler fix was wrong, and so was its correction, and that one older path could lose work**:
+
+- The new preview scheduler read a file without end if it could not be opened and was shown in two turns. Retries were counted for each turn, but doubts were kept for the file. The correction then decoded a file without end while it was being written. Now attempts end only with a preview or a new check, and contradictions between overlapping jobs have a limit.
+- **Don't Save** marked the work as saved and deleted its recovery copy before anything had replaced it. If the other workspace could then not be opened, the work was on screen, and closing the window dropped it without a question. Part of this is older than the campaign. Copies now go only when something else is shown or the window closes.
+- **Don't Wait** did what was chosen even if the save had failed behind that question.
+- A profile that was in use could be called unusable, because CoreGraphics replaces it with its own copy.
+- **Don't Wait** during a save that hangs left a recovery copy only by chance. It now always does.
+- The playback measurement did not notice what somebody did while it opened, paused or jumped, timed clicks that did not jump, and had no column for a picture that stood still.
+
+All of these are fixed and have tests. The reviewer's model of the scheduler, which makes up histories of a changing file, is now part of the tests. A longer run of it, 3.8 million histories and 800,000 worlds at rest, found nothing wrong.
+
+Known and left alone:
+
+- A file of exactly 256 MiB may not fit any more when it is written again, because numbers and optional fields can take more room.
+- A file whose `format` comes after more than 4 KiB of other fields opens and saves, but **Save As** refuses to replace it.
+- A field called `recovery` that a later version might add at the top is lost in a recovery copy, not in the file.
+- After a save that a power failure could still undo, an edit that is undone removes the recovery copy.
+- If a save succeeds after **Don't Wait**, the next start offers a copy that nobody needs.
+- While a photo that is shown in two turns is being written, its header is read again and again until that ends. It is not decoded.
+- Unknown fields of copies that were undone stay in memory until the workspace closes.
+- The panel describes the largest preview of a RAW file. A small one with another profile can be on the canvas.
+
+### Memory
+
+The 30 minutes had grown by about 45 MiB in one step and by 0.57 MiB per minute besides. Compared again:
+
+- **The step was previews.** They grew by 21 MiB at that moment, and [the app keeps each twice](ARCHITECTURE.md#limits). The footprint without twice the previews has the same median, 143 MiB, in the 50 plays before and after it. Why larger previews were wanted is not known. Someone resizing or zooming would explain it.
+- **The slow growth is GPUI's log at least in part.** Two sessions of four minutes without a screen, one with tracing and one without: with it, the heap grew by 1.0 MiB between second 55 and second 220. Without it, it did not grow at all, over 50 opened and closed players. A session of two minutes with one video stayed at 59 MiB from the first round to the last.
+- **Nothing of the decoder stayed.** 9 to 12 threads at any time. Surfaces for video come and go between 8 and 24 MiB with the moment.
+- **Not covered:** what Metal and the window server keep. A session without a screen has none, so for these the log is the likely and not the proven cause. The [run that is missing](#what-is-left) can be made without the log.
+
+### Performance
+
+[Benchmarks](BENCHMARKS.md#remediation) has the numbers for `main`, `f7e76a7` and now. No budget was changed.
+
+- **Saving** ordinary documents takes as long as before. Weighing unknown fields adds a third to writing a document that is full of them. Saving 10,000 objects with 7 MB of them takes 43 instead of 36 ms, on a background thread.
+- **Keeping previews up to date** costs 6 to 15% more on the main thread for each frame, 0.06 ms with 12,000 photos in view, because what is known about a file is now shared by its turns.
+- **The zoom sweep** was 20% slower at p50 than before the campaign in two runs each. In twelve runs each without a screen, the app's own part of it differs by 2%, from 0.44 to 0.45 ms. Phases that show everything take 4 to 6% longer than on `main`, probably because the canvas now looks at turns and hidden objects. So the larger difference is not confirmed, and not refuted for the GPU's side either.
+
+### Verification
+
+All of it on `23eb785`, on a Mac17,2 (Apple M5, 16 GiB) with macOS 27.3.1, unless it says otherwise. Later commits change only documentation.
+
+| What | Result |
+| --- | --- |
+| Core, with Rust 1.100.1 and 1.96.1 | 276 passed each, 4 ignored: two need a full disk, which CI has on Linux, and two only print |
+| App | 135 passed. With the feature `workloads` 157, and 2 ignored that need real folders and are listed below. |
+| Media, video, Matroska, playback experiment | 64, 52, 14 and 4 passed, on `f78ecc1`. Nothing in them has changed since. |
+| Clippy without warnings, and formatting | Clean, the app with and without `workloads` |
+| App bundle | 28 of 28 checks |
+| Web app on Node 26.13, on `f78ecc1` | Biome clean, 188 unit tests, 29 Playwright tests and 7 skipped, as before. Nothing outside `native/`, `docs/`, `README.md` and the native workflow differs from `main`. |
+| The whole workflow with real folders | 6 combinations on `f78ecc1`, 2 of them again on `23eb785`. All came back as saved, and no video was refused. |
+| Color profiles of real RAW files | 427 read, none failed, 1.5 ms each, on `c24bc03`. All say sRGB. |
+| Playback without a screen, 60 s of real videos | 14 rounds, 2,315 frames, none dropped. This does not measure what a screen shows. |
+| Source files | 793 files with the same names, sizes and times before and after |
+
+Linux is covered only by CI and was not run by hand. **Not run:** anything with a window, because the operator was using the Mac. That means playback in front, the frame rates of the canvas, and the numbered smoke test.
+
+### What is left
+
+**Half an hour of playback in front, without anybody at the Mac.** The operator was using it, and the window would have taken the keyboard. One command does it, checks the conditions and says whether they held:
+
+```sh
+native/scripts/watch-macos.sh /folder/with/videos
+```
+
+It records the commit, Mac, system, power and displays, but no names. Sessions without a screen are no substitute, and call themselves none.
+
+The frame rates of the canvas also need a window in front. The numbers of `f7e76a7` stand until then.
 
 ## Findings for later work
 
@@ -145,7 +235,7 @@ So regions are fast enough to load while someone looks, and cheap enough for the
 
 | Open | Needs |
 | --- | --- |
-| Smoothness of 60 fps over a long time, with the window in front | Half an hour in which nobody uses the Mac |
+| Smoothness of 60 fps over a long time, with the window in front | [Half an hour in which nobody uses the Mac](#what-is-left) |
 | Finder, Dock, permission prompts, logout, feel, color | The operator: [packaging](NATIVE-PACKAGING.md#verified) and [use](NATIVE-SMOKE.md#choosing-photos-and-playing-videos) |
 | Distribution to others | A Developer ID, which the account holder creates |
 | Sharpness of RAW files | Decoding RAW data, or larger previews. No issue covers it. |
