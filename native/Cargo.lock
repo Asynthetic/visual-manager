@@ -5615,6 +5615,7 @@ dependencies = [
  "visual-manager-media",
  "visual-manager-media-linux",
  "visual-manager-video",
+ "visual-manager-video-linux",
 ]
 
 [[package]]
@@ -5631,6 +5632,17 @@ dependencies = [
  "objc2-video-toolbox",
  "visual-manager-matroska",
  "visual-manager-media",
+]
+
+[[package]]
+name = "visual-manager-video-linux"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "visual-manager-core",
+ "visual-manager-media-linux",
 ]
 
 [[package]]
