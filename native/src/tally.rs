@@ -28,6 +28,13 @@ pub struct Counts {
     pub decoded: u64,
     pub advanced: u64,
     pub dropped: u64,
+    /// Times that the player set its clock back, because nothing came for so long
+    /// that dropping frames would not have helped.
+    pub stalls: u64,
+    /// Frames that could not be decoded, and those that came out too late for their
+    /// place.
+    pub failed: u64,
+    pub unordered: u64,
 }
 
 /// How a round ended.
@@ -71,8 +78,11 @@ pub struct Samples {
     pub seeks: Vec<Duration>,
     pub jitter: Vec<Duration>,
     pub draws: Vec<Duration>,
-    pub late_draws: usize,
+    /// Nothing if GPUI does not know the display's refresh rate.
+    pub late_draws: Option<usize>,
     pub submitted: usize,
+    /// The longest time between two frames of the display.
+    pub gap: Duration,
 }
 
 impl Samples {
@@ -81,8 +91,11 @@ impl Samples {
         self.seeks.append(&mut other.seeks);
         self.jitter.append(&mut other.jitter);
         self.draws.append(&mut other.draws);
-        self.late_draws += other.late_draws;
+        if let Some(late) = other.late_draws {
+            *self.late_draws.get_or_insert_default() += late;
+        }
         self.submitted += other.submitted;
+        self.gap = self.gap.max(other.gap);
     }
 }
 
@@ -98,6 +111,15 @@ pub struct Round {
 }
 
 impl Round {
+    /// Why it is not one in front although it was completed, if so.
+    pub fn remark(&self) -> &'static str {
+        match (self.away.is_zero(), self.still.is_zero()) {
+            (true, true) => "",
+            (false, _) => "another app was in front",
+            (true, false) => "no frames of the display for a while",
+        }
+    }
+
     fn class(&self, end: End) -> Class {
         match end {
             End::Interrupted(_) => Class::Interrupted,
@@ -127,6 +149,10 @@ pub struct Tally {
     last: Instant,
     front: Option<Instant>,
     longest: Duration,
+    /// It has not been in front all the time.
+    broken: bool,
+    /// GPUI keeps the log that tells how many frames were submitted.
+    pub is_traced: bool,
     requested: usize,
     /// Rounds that had a first frame.
     opened: usize,
@@ -143,6 +169,8 @@ impl Tally {
             last: now,
             front: None,
             longest: Duration::ZERO,
+            broken: false,
+            is_traced: true,
             requested: 0,
             opened: 0,
             sums: Default::default(),
@@ -155,23 +183,35 @@ impl Tally {
     }
 
     /// The session was busy with itself, such as with asking for the footprint, which
-    /// takes a while. No frame could come.
+    /// takes a while. No frame could come. That is no time in front, because nobody
+    /// saw it, and if it was long, anything may have happened.
     pub fn resume(&mut self, now: Instant) {
-        self.last = now;
+        let gap = now - std::mem::replace(&mut self.last, now);
+        self.front = match self.front {
+            Some(since) if gap <= STILL => Some(since + gap),
+            _ => None,
+        };
+        self.broken |= gap > STILL;
     }
 
     pub fn elapsed(&self, now: Instant) -> Duration {
         now - self.started
     }
 
+    /// Whether nothing is to be gained by another round. Time in front is shorter
+    /// than all the time that has passed, and is what was asked for.
     pub fn is_over(&self, now: Instant) -> bool {
-        self.elapsed(now) >= self.wanted
+        match self.broken {
+            true => self.elapsed(now) >= self.wanted,
+            false => self.longest >= self.wanted,
+        }
     }
 
     /// Takes note of a frame of the display during a round.
     pub fn frame(&mut self, round: &mut Round, in_front: bool, now: Instant) {
         let gap = now - std::mem::replace(&mut self.last, now);
         let stood_still = gap > STILL;
+        round.samples.gap = round.samples.gap.max(gap);
         if stood_still {
             round.still += gap;
         }
@@ -180,6 +220,7 @@ impl Tally {
         }
         if !in_front || stood_still {
             self.front = None;
+            self.broken = true;
         }
         if in_front {
             let since = *self.front.get_or_insert(now);
@@ -188,7 +229,15 @@ impl Tally {
     }
 
     /// Adds a round to those of its class.
-    pub fn end(&mut self, round: Round, end: End) -> Class {
+    pub fn end(&mut self, mut round: Round, end: End) -> Class {
+        if round.counts.is_none() {
+            // Frames of the window from before there was a video to see.
+            round.samples = Samples {
+                first: round.samples.first,
+                gap: round.samples.gap,
+                ..Samples::default()
+            };
+        }
         let class = round.class(end);
         self.requested += 1;
         self.opened += usize::from(!round.samples.first.is_empty());
@@ -200,6 +249,9 @@ impl Tally {
             all.decoded += counts.decoded;
             all.advanced += counts.advanced;
             all.dropped += counts.dropped;
+            all.stalls += counts.stalls;
+            all.failed += counts.failed;
+            all.unordered += counts.unordered;
         }
         class
     }
@@ -243,15 +295,28 @@ impl Tally {
             None => "completed foreground session".into(),
             Some(reasons) => format!("NOT a completed foreground session: {reasons}"),
         };
+        let front = self.sums[Class::Front as usize].counts;
+        let front = front.map_or("not measured".into(), |it| {
+            format!(
+                "{} advanced, {} dropped, {} stalls, {} failed",
+                it.advanced, it.dropped, it.stalls, it.failed
+            )
+        });
+        let submitted = match self.is_traced {
+            true => "",
+            false => "submitted: not measured\n",
+        };
         format!(
             "rounds: {} requested, {} with a first frame, {}\n\
-             longest time in front: {} s\n\
-             presented: not measured\n\
+             frames in front: {front}\n\
+             longest time in front: {} s of {} s\n\
+             {submitted}presented: not measured\n\
              {session}",
             self.requested,
             self.opened,
             rounds.join(", "),
             self.longest.as_secs(),
+            self.wanted.as_secs(),
         )
     }
 }
@@ -265,6 +330,9 @@ mod tests {
         decoded: 200,
         advanced: 180,
         dropped: 3,
+        stalls: 1,
+        failed: 0,
+        unordered: 0,
     };
 
     /// A session with a clock that the test moves.
@@ -385,11 +453,22 @@ mod tests {
     }
 
     #[test]
+    fn a_round_without_a_player_adds_no_frames_of_the_window() {
+        let mut session = Session::new(1);
+        let mut round = Round::default();
+        round.samples.submitted = 500;
+        round.samples.draws.push(TICK);
+        session.tally.end(round, End::Invalid("no poster"));
+        let sum = &session.tally.sum(Class::Invalid).samples;
+        assert_eq!((sum.submitted, sum.draws.len()), (0, 0));
+    }
+
+    #[test]
     fn work_between_rounds_is_not_a_covered_window() {
-        let mut session = Session::new(8);
+        let mut session = Session::new(7);
         let round = session.good(4, true);
         session.tally.end(round, End::Done);
-        session.now += Duration::from_secs(1);
+        session.now += Duration::from_millis(400);
         session.tally.resume(session.now);
         let round = session.good(4, true);
         assert_eq!(session.tally.end(round, End::Done), Class::Front);
@@ -415,6 +494,40 @@ mod tests {
         session.tally.end(round, End::Done);
         let shortfall = session.tally.shortfall();
         assert_eq!(shortfall.unwrap(), "nothing was drawn on a screen");
+    }
+
+    #[test]
+    fn time_that_nobody_saw_is_no_time_in_front() {
+        let mut session = Session::new(3600);
+        for _ in 0..2 {
+            let round = session.good(4, true);
+            session.tally.end(round, End::Done);
+            session.now += Duration::from_secs(3600);
+            session.tally.resume(session.now);
+        }
+        assert!(session.tally.longest < Duration::from_secs(5));
+        assert!(session.tally.is_over(session.now));
+        assert!(session.tally.shortfall().is_some());
+    }
+
+    /// Otherwise a session could end a moment before it has what it claims.
+    #[test]
+    fn a_session_in_front_goes_on_until_it_was_long_enough() {
+        let mut session = Session::new(10);
+        let round = session.good(9, true);
+        session.tally.end(round, End::Done);
+        session.now += Duration::from_millis(400);
+        session.tally.resume(session.now);
+        let mut round = session.good(0, true);
+        while session.now - session.tally.started < Duration::from_secs(10) {
+            session.now += TICK;
+            session.tally.frame(&mut round, true, session.now);
+        }
+        assert!(!session.tally.is_over(session.now), "only 9.6 s in front");
+        session.watch(&mut round, 1, true);
+        session.tally.end(round, End::Done);
+        assert!(session.tally.is_over(session.now));
+        assert_eq!(session.tally.shortfall(), None);
     }
 
     #[test]

@@ -368,7 +368,7 @@ pub fn footprint() -> String {
         let value = line.trim().strip_prefix("phys_footprint: ")?;
         value.split(' ').next()?.parse::<u64>().ok()
     });
-    bytes.map_or("?".into(), |bytes| (bytes >> 20).to_string())
+    bytes.map_or(String::new(), |bytes| (bytes >> 20).to_string())
 }
 
 /// Memory of this process in MiB without files that are mapped into it. A

@@ -328,6 +328,11 @@ impl Player {
         }
     }
 
+    /// How often it has been sent to another place since it was opened.
+    pub fn generation(&self) -> u64 {
+        self.shared.lock().generation
+    }
+
     /// Whether the frame that is shown is not from the last seek yet.
     pub fn is_waiting(&self) -> bool {
         let generation = self.shared.lock().generation;
