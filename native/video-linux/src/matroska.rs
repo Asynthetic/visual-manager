@@ -23,9 +23,16 @@ const SEEK_HEAD: u32 = 0x114D_9B74;
 /// can take thirty times as much. Usual are a few thousand, and fonts are somewhere else.
 const MAX_DESCRIBED: u64 = 4 << 20;
 /// Most bytes of its index, which can take twelve times as much. That of ten hours with a
-/// keyframe every second takes one MiB. FFmpeg moves all entries for each one that belongs in
-/// front of them, and does not ask meanwhile whether to stop.
-const MAX_INDEX: u64 = 2 << 20;
+/// keyframe every second takes one MiB, and that of two hours of nothing else takes eight.
+const MAX_INDEX: u64 = 8 << 20;
+/// Most bytes of one whose times do not ascend. FFmpeg moves all entries for each one that
+/// belongs in front of them, and does not ask meanwhile whether to stop.
+const MAX_MIXED: u64 = 256 << 10;
+/// Most bytes in front of a long one. The list of what is where has the name as well, and
+/// all entries would be moved for each of a long one if they belong behind it.
+const MAX_ASIDE: u64 = 16 << 10;
+/// So many times in a long one may be earlier than others in front of them.
+const MOST_EARLIER: usize = 16;
 /// What each element counts at least, since empty ones cost something as well.
 const LEAST: u64 = 64;
 
@@ -46,14 +53,18 @@ pub struct Names {
 
 impl Names {
     /// Looks through `bytes`, which were read at `start`. `next` returns the eight bytes at
-    /// a place of the file, which has this `size`.
+    /// a place of the file, which has this `size`, and `read` more of them.
     pub fn look(
         &mut self,
         start: u64,
         bytes: &mut [u8],
         size: u64,
-        next: impl Fn(u64) -> Result<[u8; 8], MediaError>,
+        read: impl Fn(u64, &mut [u8]) -> Result<(), MediaError>,
     ) -> Result<(), MediaError> {
+        let next = |at| {
+            let mut next = [0; 8];
+            read(at, &mut next).map(|()| next)
+        };
         if self.end != start {
             self.last = 0;
         }
@@ -70,13 +81,19 @@ impl Names {
                 ATTACHMENTS | CHAPTERS | TAGS => hide(),
                 INDEX if !self.seen.contains(&after) => {
                     // One that does not say its length could be any. A film can do without.
-                    if self.index <= MAX_INDEX {
-                        let length = length(next(after)?).unwrap_or(u64::MAX);
-                        self.index = self.index.saturating_add(length.min(size).max(LEAST));
-                    }
-                    match self.index > MAX_INDEX {
-                        true => hide(),
-                        false => drop(self.seen.insert(after)),
+                    let head = next(after)?;
+                    let length = length(head).unwrap_or(u64::MAX);
+                    let is_alone = self.index <= MAX_ASIDE;
+                    self.index = self.index.saturating_add(length.min(size).max(LEAST));
+                    let is_fast = self.index <= MAX_MIXED
+                        || is_alone && self.index <= MAX_INDEX && {
+                            let mut points = vec![0; length as usize];
+                            read(after + width(head[0]) as u64, &mut points)?;
+                            is_ascending(&points)
+                        };
+                    match is_fast {
+                        true => drop(self.seen.insert(after)),
+                        false => hide(),
                     }
                 }
                 INFO | TRACKS | SEEK_HEAD if self.seen.insert(after) => {
@@ -97,6 +114,47 @@ impl Names {
     pub fn close(&mut self) {
         self.is_open = false;
     }
+}
+
+/// Whether the entries of an index follow one another in time, but for a few.
+fn is_ascending(mut points: &[u8]) -> bool {
+    const POINT: u8 = 0xBB;
+    const TIME: u8 = 0xB3;
+    let (mut latest, mut earlier) = (0, 0);
+    while let Some((name, inside, rest)) = take(points) {
+        points = rest;
+        if name != POINT {
+            continue; // Such as a checksum.
+        }
+        let Some((TIME, time @ [_, ..], _)) = take(inside) else {
+            return false;
+        };
+        let time = time
+            .iter()
+            .fold(0, |sum: u64, &byte| sum << 8 | u64::from(byte));
+        earlier += usize::from(time < latest);
+        latest = latest.max(time);
+        if earlier > MOST_EARLIER {
+            return false;
+        }
+    }
+    points.is_empty()
+}
+
+/// Takes one element with a name of one byte apart, into the name, what is in it, and what
+/// follows.
+fn take(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&name, rest) = bytes.split_first()?;
+    let mut head = [0; 8];
+    head.iter_mut().zip(rest).for_each(|(to, from)| *to = *from);
+    let length = usize::try_from(length(head)?).ok()?;
+    let (inside, rest) = rest.get(width(head[0])..)?.split_at_checked(length)?;
+    Some((name, inside, rest))
+}
+
+/// How many bytes say a length that begins with this one.
+fn width(first: u8) -> usize {
+    first.leading_zeros() as usize + 1
 }
 
 /// The length of an element by the bytes behind its name, if it says one.
@@ -121,13 +179,15 @@ mod tests {
     fn seen(names: &mut Names, film: &[u8], piece: usize) -> Result<Vec<u8>, MediaError> {
         let mut seen = film.to_vec();
         for (number, bytes) in seen.chunks_mut(piece).enumerate() {
-            let next = |at: u64| {
+            let read = |at: u64, bytes: &mut [u8]| {
                 let rest = film.get(at as usize..).unwrap_or_default();
-                let mut next = [0; 8];
-                next.iter_mut().zip(rest).for_each(|(to, from)| *to = *from);
-                Ok(next)
+                bytes
+                    .iter_mut()
+                    .zip(rest)
+                    .for_each(|(to, from)| *to = *from);
+                Ok(())
             };
-            names.look((number * piece) as u64, bytes, 1 << 30, next)?;
+            names.look((number * piece) as u64, bytes, 1 << 30, read)?;
         }
         Ok(seen)
     }
@@ -186,7 +246,7 @@ mod tests {
             names.close();
             assert!(seen(&mut names, &more, more.len()).is_ok());
 
-            let all = MAX_INDEX as u32;
+            let all = MAX_MIXED as u32;
             let film = [
                 element(INDEX, all - 64),
                 element(INDEX, 0),
@@ -200,6 +260,56 @@ mod tests {
                 assert_eq!(seen[19], film[19] ^ 1);
             }
         }
+    }
+
+    #[test]
+    fn a_long_index_has_to_be_in_order() {
+        let index = |times: &mut dyn Iterator<Item = u32>| {
+            let point = |time: u32| {
+                let [a, b, c, d] = time.to_be_bytes();
+                [0xBB, 0x8A, 0xB3, 0x84, a, b, c, d, 0xB7, 0x82, 0xF7, 0x80]
+            };
+            let points: Vec<u8> = times.flat_map(point).collect();
+            [index_of(points.len()), points].concat()
+        };
+        let checksum = [0xBF, 0x84, 1, 2, 3, 4];
+        let is_shown = |film: &[u8]| {
+            let seen = seen(&mut Names::default(), film, 1000).unwrap();
+            seen[3] == film[3]
+        };
+        const MANY: u32 = 100_000;
+        assert!(is_shown(&index(&mut (0..MANY))));
+        assert!(is_shown(&index(&mut (0..MANY).map(|time| time / 7))));
+        assert!(!is_shown(&index(&mut (0..MANY).rev())));
+        assert!(is_shown(&index(&mut (0..1000).rev())), "a short one");
+        assert!(!is_shown(&index(&mut (0..10 * MANY))), "too long");
+        let few = |time: u32| time - time % 10_000 / 9_999 * 5;
+        assert!(is_shown(&index(&mut (0..MANY).map(few))));
+        let points = index(&mut (0..MANY))[8..].to_vec();
+        let checked = [&checksum[..], &points].concat();
+        let with = |points: &[u8]| [index_of(points.len()), points.to_vec()].concat();
+        assert!(is_shown(&with(&checked)));
+        assert!(!is_shown(&with(&points[..points.len() - 1])), "cut");
+        assert!(!is_shown(&with(&[0xBB, 0x80].repeat(MANY as usize * 2))));
+        // The list of what is where leads to it.
+        let list = [
+            &[0x53, 0xAB, 0x84][..],
+            &INDEX.to_be_bytes(),
+            &[0x53, 0xAC, 0x84],
+        ]
+        .concat();
+        let film = [&list[..], &[0; 4], &with(&points)].concat();
+        let both = seen(&mut Names::default(), &film, 1000).unwrap();
+        assert!(both == film);
+        // Entries of a second one would all belong in front of those of the first.
+        let film = [with(&points), with(&points)].concat();
+        let both = seen(&mut Names::default(), &film, 1000).unwrap();
+        let second = film.len() / 2 + 3;
+        assert_eq!((both[3], both[second]), (film[3], film[second] ^ 1));
+    }
+
+    fn index_of(length: usize) -> Vec<u8> {
+        element(INDEX, length as u32)
     }
 
     #[test]

@@ -146,11 +146,16 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
             Demuxer::Movie => self.count_added(start, bytes),
             Demuxer::Matroska if self.has_headers.get() => {
                 let mut names = self.names.take();
-                let result = names.look(start, bytes, self.size, |at| {
-                    let mut next = [0; 8];
-                    let read = self.file.read_at(&mut next, at);
-                    read.map_err(|error| MediaError::Unavailable(error.kind()))?;
-                    Ok(next)
+                let result = names.look(start, bytes, self.size, |at, bytes| {
+                    let mut length = 0;
+                    while length < bytes.len() {
+                        let read = self.file.read_at(&mut bytes[length..], at + length as u64);
+                        match read.map_err(|error| MediaError::Unavailable(error.kind()))? {
+                            0 => break, // What is missing are zeros.
+                            count => length += count,
+                        }
+                    }
+                    Ok(())
                 });
                 self.names.set(names);
                 result
