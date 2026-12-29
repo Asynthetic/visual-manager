@@ -3347,7 +3347,9 @@ mod tests {
                 ..store::save(&document, file, Replace::Any).unwrap()
             };
             let doubtful = Some(Arc::new(document));
-            view.wrote(file.into(), state, saved, doubtful, None, window, cx);
+            // As a save does, which matters where the temporary folder is behind a link.
+            let file = file.canonicalize().unwrap();
+            view.wrote(file, state, saved, doubtful, None, window, cx);
         });
         cx.run_until_parked();
     }
