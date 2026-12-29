@@ -570,6 +570,22 @@ fn a_card_that_comes_back_is_found_with_its_old_evidence() {
     assert_eq!(again.contents, document.contents);
 }
 
+/// Only the right ones are offered once one of them was located.
+#[test]
+fn moved_files_with_other_contents_are_not_offered() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let mut workspace = Workspace::default();
+    workspace.restore(saved(&folder.card(), true));
+    let known = workspace.known();
+    let sampled = known.iter().filter(|known| known.content.is_some()).count();
+    let away = folder.take_out("away");
+    let offered = || survey::moved_files(&folder.card(), &away, known.clone()).len();
+    assert_eq!(offered(), COUNT);
+    card(&away, 2, 0);
+    assert_eq!(offered(), COUNT - sampled);
+}
+
 /// FAT and exFAT. Both number their files anew at every mount.
 #[test]
 fn a_volume_that_numbers_anew_and_rounds_times_is_still_the_same_disk() {
