@@ -360,7 +360,8 @@ pub struct Question {
 /// The answer to a [`Question`], for [`crate::workspace::Workspace::reconcile`].
 #[derive(Debug)]
 pub struct Seen {
-    pub(crate) stamp: Stamp,
+    /// None if too little was looked at to take any of it over, see [`look`].
+    pub(crate) stamp: Option<Stamp>,
     pub(crate) scope: Scope,
     /// Taking it over has begun.
     pub(crate) begun: bool,
@@ -508,6 +509,10 @@ fn depth(root: &Path, path: &Path) -> Option<usize> {
 
 /// Finds out what has become of the files that a pass names. Blocks for as long as the
 /// disk does. Returns `None` if `is_cancelled` says so.
+///
+/// If another file is in the place of a known one, on a disk that was not judged yet, the
+/// few that were looked at are not enough. Nothing of that is taken over then, and
+/// [`Seen::pass`] asks for everything.
 pub fn look(
     question: Question,
     watcher: Option<&dyn Watcher>,
@@ -515,7 +520,7 @@ pub fn look(
 ) -> Option<Seen> {
     let Question {
         stamp,
-        pass,
+        mut pass,
         root,
         mut known,
         away,
@@ -597,6 +602,12 @@ pub fn look(
     };
     let entries: HashSet<&Path> = pass.entries.iter().map(|it| it.path.as_path()).collect();
     let is_inside = |path: &Path| path.ancestors().skip(1).any(|it| hinted.contains(it));
+    // A folder is also reported when another disk comes there. A file is not, so its own
+    // report is enough where nothing else tells.
+    let is_same_disk = |path: &Path| {
+        let is_judged = path.parent().and_then(|folder| places.is_judged(folder));
+        is_judged.unwrap_or_else(|| watcher.is_none() || entries.contains(path))
+    };
     if scope == Scope::Whole {
         // What was reported about a file that was the right one until now is an edit, if it
         // differs. It says nothing about the disk, however many there are, so the others
@@ -606,6 +617,7 @@ pub fn look(
             (entries.contains(path) || is_inside(path))
                 && !away.contains_key(&known.id)
                 && !unconfirmed.contains(&known.id)
+                && is_same_disk(path)
                 // One that is gone may have been renamed, which its revision tells.
                 && survey::look(path).is_ok_and(|now| now.revision != known.revision)
         };
@@ -652,8 +664,22 @@ pub fn look(
     };
 
     let compared = survey::compare(known, observed, &mut volumes, &is_cancelled, scope);
-    let (mut findings, new) = compared?;
+    let (mut findings, mut new) = compared?;
+    let mut stamp = Some(stamp);
     if scope == Scope::Part {
+        let is_unjudged = |finding: &Finding| {
+            let (Finding::Present(id, now) | Finding::Renamed(id, _, now)) = finding else {
+                return false;
+            };
+            let path = match finding {
+                Finding::Renamed(_, before, _) => before,
+                _ => &now.locator,
+            };
+            revisions.get(id) != Some(&now.revision) && !is_same_disk(path.as_path())
+        };
+        if findings.iter().any(is_unjudged) {
+            (stamp, findings, new) = (None, Vec::new(), Vec::new());
+        }
         findings.retain(|finding| match finding {
             Finding::Present(id, now) => {
                 away.contains_key(id) || revisions.get(id) != Some(&now.revision)
@@ -667,6 +693,7 @@ pub fn look(
         let changed: HashSet<_> = changed.collect();
         named.retain(|asset| !changed.contains(asset));
     }
+    pass.everything |= stamp.is_none();
     let mut seen = Seen {
         stamp,
         scope,

@@ -661,7 +661,8 @@ impl Workspace {
     /// see [`Seen::is_done`], it is about contents that have changed since, or a survey has
     /// begun.
     pub fn reconcile(&mut self, seen: &mut Seen, most: usize) -> Option<Applied> {
-        if self.stamp() != Some(seen.stamp) || matches!(self.ingestion, Ingestion::Running(_)) {
+        let is_current = seen.stamp.is_some() && seen.stamp == self.stamp();
+        if !is_current || matches!(self.ingestion, Ingestion::Running(_)) {
             return None;
         }
         let mut is_news = false;

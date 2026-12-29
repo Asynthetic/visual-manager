@@ -1012,6 +1012,71 @@ fn with_card() -> (Folder, PathBuf, Arc<Fake>, Workspace) {
     (folder, card, watcher, workspace)
 }
 
+/// Some files are not enough to tell one disk from another, so nothing is taken for the
+/// right one by a look at them.
+#[test]
+fn another_card_is_judged_whatever_leads_to_it() {
+    for was_noticed in [true, false] {
+        for case in 0..4 {
+            let (folder, card, watcher, mut workspace) = with_card();
+            let paths = CARD.map(|name| card.join(name));
+            if was_noticed {
+                fs::remove_dir_all(&card).unwrap();
+                follow_with(&watcher, &mut workspace, reported(&paths, &[]));
+                assert_eq!(workspace.absences()[&Absence::Missing], 4);
+            }
+            exchange_card(&watcher, &card);
+            folder.write("note", "");
+            let note = folder.at("note");
+            let mut pass = match case {
+                0 if !was_noticed => continue,
+                // It has nothing to do with the card.
+                0 => reported(&[note], &[]),
+                1 | 2 => reported(&[note], std::slice::from_ref(&card)),
+                // The folder around them was moved.
+                _ => reported(&[&paths[..], &[note]].concat(), &[]),
+            };
+            pass.everything = case == 2;
+            let looks = follow_with(&watcher, &mut workspace, pass);
+            let expected = 1 + usize::from(case != 2);
+            let case = (was_noticed, case);
+            assert_eq!(workspace.doubts().map(|it| it.files), Some(4), "{case:?}");
+            assert_eq!(sizes(&workspace, &card), [1, 2, 3, 4], "{case:?}");
+            assert_eq!((looks, counts(&workspace).0), (expected, 1), "{case:?}");
+        }
+    }
+}
+
+/// It is the right one, whatever its file system says about the times and numbers.
+#[test]
+fn a_card_that_returns_is_taken_for_the_same() {
+    let (folder, card, watcher, mut workspace) = with_card();
+    let away = folder.0.join("away");
+    fs::rename(&card, &away).unwrap();
+    let paths = CARD.map(|name| card.join(name));
+    follow_with(&watcher, &mut workspace, reported(&paths, &[]));
+    // With other numbers, as FAT gives them at every mount.
+    fs::create_dir(&card).unwrap();
+    for name in CARD {
+        let time = fs::metadata(away.join(name)).unwrap().modified().unwrap();
+        fs::copy(away.join(name), card.join(name)).unwrap();
+        let file = fs::File::options().write(true).open(card.join(name));
+        file.unwrap().set_modified(time).unwrap();
+    }
+    watcher.exchange(&card);
+    folder.write("note", "");
+    let looks = follow_with(&watcher, &mut workspace, files(&folder, &["note"]));
+    assert_eq!((looks, workspace.is_in_doubt()), (2, false));
+    assert!(workspace.absences().is_empty());
+    // It is known from now on, so edits are edits.
+    for name in CARD {
+        fs::write(card.join(name), "edited").unwrap();
+    }
+    let looks = follow_with(&watcher, &mut workspace, reported(&paths, &[]));
+    assert_eq!((looks, workspace.is_in_doubt()), (1, false));
+    assert_eq!(sizes(&workspace, &card), [6; 4]);
+}
+
 /// Nothing that is known is there, but several files are gone.
 #[test]
 fn another_disk_without_known_files_is_noticed() {
