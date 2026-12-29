@@ -606,6 +606,23 @@ fn one_photo_changed_with_its_time_kept_holds_only_itself() {
     assert_eq!(found_and_held(&reopen(&document).0), (63, 1));
 }
 
+/// Its old contents must not speak against it for ever.
+#[test]
+fn agreeing_to_a_photo_changed_with_its_time_kept_ends_the_question() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let document = saved(&folder.card(), true);
+    photo(&folder.card(), 0, 9, 0);
+    let (mut workspace, _) = reopen(&document);
+    assert_eq!(workspace.doubts().unwrap().files, 1);
+    workspace.accept();
+    let (workspace, _) = reopen(&snapshot(&workspace));
+    assert_eq!(
+        (found_and_held(&workspace), workspace.doubts()),
+        ((COUNT, 0), None)
+    );
+}
+
 #[test]
 fn a_rename_is_not_taken_from_another_disk() {
     let folder = Folder::new();
@@ -809,6 +826,14 @@ fn a_file_that_every_card_has_does_not_let_another_one_in() {
         let doubts = workspace.doubts().unwrap();
         assert_eq!((doubts.files, doubts.new), (colliding, 61));
         assert!(!doubts.is_all_new, "some are there");
+        // Its picture must not shape the canvas either.
+        let is_there = |id: &AssetId| workspace.presence(*id) == Some(Presence::Found);
+        let mut there = workspace
+            .catalog()
+            .iter()
+            .map(|(id, _)| id)
+            .filter(is_there);
+        assert!(there.all(|id| workspace.is_unconfirmed(id)));
         // Saving does not make the common file one of this card.
         let after = snapshot(&workspace);
         assert_eq!(after.assets, document.assets);
