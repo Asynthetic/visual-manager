@@ -31,7 +31,7 @@
 //!
 //! # Memory
 //!
-//! [`working_bytes`] estimates it: 235 MiB for a film of 1920 x 1080, 610 MiB for one of
+//! [`working_bytes`] estimates it: 250 MiB for a film of 1920 x 1080, 640 MiB for one of
 //! 4K and 1.6 GiB for the largest frames. 47 MiB of that are the [`SURFACES`] of 1920 x
 //! 1080, and most of the rest is what the threads of the decoder work on. `reader.rs` says
 //! why it does not depend on the length.
@@ -486,7 +486,7 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let surface = 4 * u64::from(width) * u64::from(height);
     // The scaled frame, and the same before it is turned.
     let surfaces = SURFACES as u64 + 2;
-    let frames = kept_frames(threads_for(probe, threads()));
+    let frames = kept_frames(probe, threads_for(probe, threads()));
     // The index, the packets that the threads decode, and what the libraries take.
     const OVERHEAD: u64 = 48 << 20;
     OVERHEAD + frames * probe.frame_bytes + surfaces * surface

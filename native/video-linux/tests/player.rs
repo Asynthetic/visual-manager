@@ -175,6 +175,29 @@ fn every_counter_is_shown_in_order() {
 }
 
 /// Also between two keyframes, on them, and to and fro.
+/// Without the list that says which frames are whole, all of them pass for keyframes, and
+/// each try from a wrong one gives nothing but errors.
+#[test]
+fn a_seek_finds_the_only_keyframe_if_all_frames_pass_for_one() {
+    let mut bytes = fs::read(fixture("one-key-av1.mp4")).unwrap();
+    let at = bytes.windows(4).position(|name| name == b"stss").unwrap();
+    bytes[at..at + 4].copy_from_slice(b"free");
+    let copy = Copy::with("one-key.mp4", &bytes);
+    let mut player = start(&copy.0, Options::default());
+    let now = Instant::now();
+    first(&mut player, now);
+    for time in [3_900, 2_000, 700, 100] {
+        player.seek(time * MS);
+        let shown = first(&mut player, now);
+        assert!(shown.time <= time * MS, "{:?} for {time} ms", shown.time);
+        assert!(
+            shown.time + 34 * MS > time * MS,
+            "{:?} for {time} ms",
+            shown.time
+        );
+    }
+}
+
 #[test]
 fn a_seek_leads_to_the_same_frame_as_playing() {
     for name in [

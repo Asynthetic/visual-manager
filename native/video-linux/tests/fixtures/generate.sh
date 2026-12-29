@@ -38,4 +38,7 @@ ff -f lavfi -i "color=black:s=64x64:r=10:d=12[a];color=0x20a040:s=64x32:r=10:d=8
 ff -f lavfi -i "testsrc2=s=160x96:r=24:d=2.5" -c:v libx264 -preset veryslow -x264-params intra-refresh=1:keyint=24 -crf 45 \
   -pix_fmt yuv420p -flags +bitexact refreshed.mp4
 ff -i refreshed.mp4 -c copy refreshed.mkv
+# Only the first frame of the film is whole.
+ff -f lavfi -i "testsrc2=s=128x64:r=30:d=4" -c:v libsvtav1 -preset 12 -crf 60 -g 1000 -svtav1-params "lp=1:scd=0" \
+  -pix_fmt yuv420p -flags +bitexact one-key-av1.mp4
 ls -l
