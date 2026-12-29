@@ -409,6 +409,16 @@ impl<C: Deref<Target = AtomicBool>> Drop for Handle<C> {
     }
 }
 
+/// Has the allocator return to the system what this process has freed. It keeps blocks of
+/// the size of a frame otherwise. Takes up to 4 ms.
+pub fn return_memory() {
+    // SAFETY: may be called at any time, and touches only free memory.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Whether there was something (0, 3) or not (1, 2). What went wrong while reading
 /// comes first, since FFmpeg takes it for damage.
 fn check<C: Deref<Target = AtomicBool>>(

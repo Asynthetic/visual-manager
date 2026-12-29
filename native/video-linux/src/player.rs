@@ -26,7 +26,8 @@
 //!   second. One that was replaced, edited or removed is a failure, although the system
 //!   might still read the old contents.
 //! - **Closing** is dropping the player. It never waits. The decoding thread ends
-//!   after the read or the frame it is in and releases everything.
+//!   after the read or the frame it is in and releases everything. Its last act is to
+//!   have glibc return that to the system, which would keep more than 100 MiB otherwise.
 //!
 //! # Memory
 //!
@@ -58,7 +59,7 @@ use std::{
 use visual_manager_core::{cache, geometry::Turn};
 
 use crate::{
-    MediaError, Probe,
+    MediaError, Probe, ffi,
     poster::fit,
     reader::{Reader, Stop, kept_frames, threads_for},
 };
@@ -258,7 +259,11 @@ impl<S: Send + 'static> Player<S> {
         let worker = shared.clone();
         let thread = thread::Builder::new()
             .name("video decoder".into())
-            .spawn(move || run(&worker, make, open));
+            .spawn(move || {
+                run(&worker, make, open);
+                drop(worker);
+                ffi::return_memory();
+            });
         if let Err(error) = &thread {
             shared.lock().failure = Some(MediaError::Unavailable(error.kind()));
         }
