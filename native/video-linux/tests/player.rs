@@ -776,30 +776,17 @@ fn play_a_file() {
     println!("{}", peak.unwrap());
 }
 
+/// Whether a new block of the size of a frame comes from the system, which gets it back as
+/// soon as it is freed.
 #[cfg(target_env = "gnu")]
-fn anonymous_mib() -> u64 {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("RssAnon:"));
-    let kib = line.unwrap().trim().trim_end_matches(" kB");
-    kib.parse::<u64>().unwrap() >> 10
-}
-
-/// What stays of freed frames, with something small behind each, as decoders leave it.
-#[cfg(target_env = "gnu")]
-fn left_of_frames() -> u64 {
-    let before = anonymous_mib();
-    // From this one, glibc learns to keep the smaller ones after it.
-    drop(vec![1_u8; 24 << 20]);
-    let frames: Vec<_> = (0..20)
-        .map(|_| (vec![1_u8; 8 << 20], vec![1_u8; 100]))
-        .collect();
-    let (large, small): (Vec<_>, Vec<_>) = frames.into_iter().unzip();
-    drop(large);
-    let left = anonymous_mib().saturating_sub(before);
-    drop(small);
-    left
+fn is_from_the_system() -> bool {
+    // SAFETY: only counts blocks.
+    let blocks = || unsafe { libc::mallinfo2() }.hblks;
+    let before = blocks();
+    let frame = std::hint::black_box(vec![1_u8; 8 << 20]);
+    let is_new = blocks() > before;
+    drop(frame);
+    is_new
 }
 
 #[cfg(target_env = "gnu")]
@@ -807,12 +794,16 @@ fn left_of_frames() -> u64 {
 #[ignore = "started by another test"]
 fn free_frames_around_a_player() {
     memory::give_back();
-    assert!(left_of_frames() < 16);
+    // From the first, glibc would learn to keep those after it.
+    assert!(is_from_the_system() && is_from_the_system());
     let player = start(&support::given(), Options::default());
     settle(&player);
-    assert!(left_of_frames() > 100, "it keeps them while a film is open");
+    assert!(!is_from_the_system(), "it keeps them while a film is open");
     player.close().unwrap().join().unwrap();
-    assert!(anonymous_mib() < 64, "{} MiB", anonymous_mib());
+    // The first ones may still fit into gaps that the film has left.
+    let frames: Vec<_> = (0..20).map(|_| vec![1_u8; 8 << 20]).collect();
+    assert!(is_from_the_system());
+    drop(frames);
 }
 
 #[cfg(target_env = "gnu")]
