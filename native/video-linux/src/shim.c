@@ -101,6 +101,10 @@ typedef struct VmVideo {
 // Most bytes that it reads to find them where there is no index yet, half of what a
 // probe may read.
 #define MAX_SKIPPED ((int64_t)32 << 20)
+// Most frames in a row that an edit cut away for which FFmpeg may search. It passes
+// all of them again for each of them, and nobody can stop it meanwhile. Usual are those
+// up to the next keyframe or two. Where so many follow, there is no keyframe near.
+#define MAX_CUT 10000
 // Far more than the largest frame takes. Without this, a few bytes in a file can
 // ask for an index of 2 GiB.
 #define MAX_BLOCK ((size_t)256 << 20)
@@ -537,6 +541,18 @@ int vm_open(const VmInput *in, const char *format, int64_t max_pixels,
     return result;
 }
 
+// Whether a search in the index ends soon.
+static int is_searchable(AVStream *stream) {
+    int entries = p_avformat_index_get_entries_count(stream);
+    for (int i = 0, cut = 0; i < entries; i++) {
+        const AVIndexEntry *entry = p_avformat_index_get_entry(stream, i);
+        cut = entry && entry->flags & AVINDEX_DISCARD_FRAME ? cut + 1 : 0;
+        if (cut > MAX_CUT)
+            return 0;
+    }
+    return 1;
+}
+
 // Makes the next packet the last keyframe at this time after the start, or before.
 int vm_seek(VmVideo *v, int64_t after_ns) {
     AVStream *stream = v->stream;
@@ -550,10 +566,15 @@ int vm_seek(VmVideo *v, int64_t after_ns) {
     // the film by a list and then has the frames of that part.
     int result = VM_OK;
     v->is_first = 0;
-    if (!is_matroska(v))
+    if (!is_searchable(stream))
+        return VM_NO_INDEX;
+    if (!is_matroska(v)) {
+        // This may read a part of the film and search in it at once. input.rs has to see
+        // all of that part first, so nothing may be left from earlier reads.
+        v->io->buf_ptr = v->io->buf_end = v->io->buffer;
         result = code(p_av_seek_frame(v->format, index, time,
                                       AVSEEK_FLAG_BACKWARD));
-    else if (!v->is_indexed)
+    } else if (!v->is_indexed)
         // Reads the index, which may be at the end of the file.
         p_av_seek_frame(v->format, index, begin, AVSEEK_FLAG_BACKWARD);
     v->is_indexed = 1;

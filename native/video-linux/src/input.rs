@@ -55,6 +55,11 @@ impl Meter {
     }
 }
 
+/// Most frames that the parts of a fragmented film may add to its index while FFmpeg
+/// looks for a place. It searches them at once, and nothing can stop it. These take up
+/// to 0.3 seconds, and four times as many take five. Usual parts have a few hundred.
+const MAX_ADDED: u32 = 50_000;
+
 /// Owned by a handle. `C` is a reference for a call that waits for its result, and
 /// can be an [`Arc`] for a handle that outlives one.
 pub struct Input<C> {
@@ -70,7 +75,15 @@ pub struct Input<C> {
     meter: Arc<Meter>,
     /// What FFmpeg reads instead of the bytes at some places.
     patches: Arc<[Patch]>,
+    /// How many of [`MAX_ADDED`] are left, while it looks for a place.
+    left: Cell<Option<u32>>,
+    /// The end of the last read, and where the next one goes on.
+    tail: Cell<([u8; TABLE - 1], u64)>,
 }
+
+/// How much of a table of frames says how many it has: its length, name, version with
+/// flags, and their number.
+const TABLE: usize = 16;
 
 impl<C: Deref<Target = AtomicBool>> Input<C> {
     pub fn new(
@@ -90,7 +103,45 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
             cancelled,
             meter,
             patches,
+            left: Cell::new(None),
+            tail: Cell::default(),
         }
+    }
+
+    /// Limits what is added to the index until `false`. The buffer of FFmpeg must be
+    /// empty at first.
+    pub fn limit_added(&self, is_limited: bool) {
+        self.left.set(is_limited.then_some(MAX_ADDED));
+    }
+
+    /// Counts the frames in the tables that are read. FFmpeg goes through them without
+    /// leaving anything out, so none is missed.
+    fn count_added(&self, start: u64, bytes: &[u8]) -> Result<(), MediaError> {
+        let Some(mut left) = self.left.get() else {
+            return Ok(());
+        };
+        let (tail, end) = self.tail.get();
+        let tail = match end == start {
+            true => tail,
+            false => Default::default(),
+        };
+        let bytes = [&tail, bytes].concat();
+        for table in bytes.array_windows::<TABLE>() {
+            let [length @ .., b't', b'r', b'u', b'n', _, _, _, _, a, b, c, d] = *table else {
+                continue;
+            };
+            let count = match length {
+                // The real one comes next, and moves the rest. Nobody needs that many bits.
+                [0, 0, 0, 1] => u32::MAX,
+                _ => u32::from_be_bytes([a, b, c, d]),
+            };
+            left = left.checked_sub(count).ok_or(MediaError::TooLarge)?;
+        }
+        self.left.set(Some(left));
+        let tail = bytes.last_chunk().copied().unwrap_or_default();
+        self.tail
+            .set((tail, start + (bytes.len() - tail.len()) as u64));
+        Ok(())
     }
 
     pub fn meter(&self) -> &Meter {
@@ -124,6 +175,7 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
                         start,
                         &self.patches,
                     );
+                    self.count_added(start, buffer.get(..count).unwrap_or_default())?;
                     self.at.set(start.saturating_add(count as u64));
                     Meter::add(&self.meter.bytes, count as u64);
                     Meter::add(&self.meter.reads, 1);
@@ -249,6 +301,42 @@ pub unsafe extern "C" fn stop<C: Deref<Target = AtomicBool>>(of: *mut c_void) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_with_too_many_frames_is_noticed_wherever_the_reads_begin() {
+        let table = |length: u32, count: u32| {
+            [
+                &length.to_be_bytes()[..],
+                b"trun",
+                &[0; 4],
+                &count.to_be_bytes(),
+            ]
+            .concat()
+        };
+        // Together they have as many as may be added, and one more in the second case.
+        let whole = |last| [table(16, 40_000), vec![7; 5], table(0, last)].concat();
+        let long = [&table(1, 0)[..], &[0; 8]].concat();
+        for (bytes, is_fine) in [(whole(10_000), true), (whole(10_001), false), (long, false)] {
+            for length in 1..=bytes.len() {
+                let cancelled = AtomicBool::new(false);
+                let file = Arc::new(File::open("/dev/null").unwrap());
+                let nothing = Arc::default();
+                let input = Input::new(file, 0, 0, &cancelled, Arc::default(), nothing);
+                let count = || {
+                    let starts = (100..).step_by(length);
+                    let mut pieces = starts.zip(bytes.chunks(length));
+                    pieces.try_for_each(|(start, piece)| input.count_added(start, piece))
+                };
+                assert_eq!(count(), Ok(()), "nothing is looked for");
+                input.limit_added(true);
+                let expected = match is_fine {
+                    true => Ok(()),
+                    false => Err(MediaError::TooLarge),
+                };
+                assert_eq!(count(), expected, "{length}");
+            }
+        }
+    }
 
     #[test]
     fn a_patch_is_complete_wherever_the_reads_begin() {

@@ -179,8 +179,9 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
 /// away is not returned, unless it is the one that stays on screen during all of the
 /// edit.
 ///
-/// `cancelled` is checked before every read, packet and frame. A system call and the
-/// decoding of one frame cannot be interrupted.
+/// `cancelled` is checked before every read, packet and frame. A system call, the
+/// decoding of one frame and a search in the index cannot be interrupted. An index that
+/// would make a search long is not used; the film is decoded from its start then.
 pub fn poster(path: &Path, max_pixel: u32, cancelled: &AtomicBool) -> Result<Pixels, MediaError> {
     poster_observed(path, max_pixel, cancelled, POSTER_BYTES, |_| {}).0
 }

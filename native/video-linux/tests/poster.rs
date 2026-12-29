@@ -623,6 +623,94 @@ fn an_index_that_claims_millions_of_frames_does_not_get_their_memory() {
     assert!(claimed < usual + 512, "{claimed} MiB instead of {usual}");
 }
 
+/// Writes a number over the one at a place in the first box of this kind.
+fn put(bytes: &mut [u8], kind: &[u8; 4], place: usize, number: u32) {
+    let at = find_box(bytes, kind).0 + place;
+    bytes[at..at + 4].copy_from_slice(&number.to_be_bytes());
+}
+
+fn boxed(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+    let length = (contents.len() + 8) as u32;
+    [&length.to_be_bytes()[..], kind, contents].concat()
+}
+
+fn numbers(numbers: &[u32]) -> Vec<u8> {
+    let bytes = numbers.iter().flat_map(|number| number.to_be_bytes());
+    bytes.collect()
+}
+
+const TABLES: [&[u8; 4]; 5] = [b"moov", b"trak", b"mdia", b"minf", b"stbl"];
+
+/// `h264.mp4` with many more frames behind the end of its edit. None is a keyframe.
+fn with_cut_frames(more: u32) -> Vec<u8> {
+    let mut film = fs::read(fixture("h264.mp4")).unwrap();
+    let sizes = numbers(&vec![16; more as usize]);
+    let around = [&TABLES[..], &[b"stsz"]].concat();
+    grow_boxes(&mut film, &around, &sizes);
+    put(&mut film, b"stsz", 16, 48 + more);
+    put(&mut film, b"stsc", 20, 48 + more);
+    // The last of 33 durations, which one frame has.
+    put(&mut film, b"stts", 16 + 32 * 8, 1 + more);
+    film
+}
+
+#[test]
+fn many_frames_behind_the_end_are_not_searched() {
+    // FFmpeg would pass all of them again for each of them, a minute and more for a
+    // million. The first keyframe is black, and the others are found by the index.
+    let cost_with = |more| {
+        let copy = Copy::with("cut.mp4", &with_cut_frames(more));
+        let cancelled = AtomicBool::new(false);
+        let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
+        assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, "cut.mp4");
+        cost
+    };
+    assert_eq!(cost_with(9_000).packets, 2);
+    // Everything from the start.
+    assert!(cost_with(11_000).packets > 12);
+    assert!(cost_with(1_000_000).packets > 12);
+}
+
+#[test]
+fn a_part_with_many_frames_is_not_searched() {
+    // The second part begins before the end of the first one, so its frames are cut.
+    const FRAMES: u32 = 60_000;
+    let listed = fs::read(fixture("listed.mp4")).unwrap();
+    let (list, _) = find_box(&listed, b"sidx");
+    let (part, length) = find_box(&listed, b"moof");
+    let data = part + length;
+    let (_, more) = find_box(&listed[data..], b"mdat");
+    let mut first = listed[part..data + more].to_vec();
+    // The time from its second last frame to the last one.
+    const LONG: u32 = 1 << 29;
+    put(&mut first, b"trun", 20 + 10 * 12, LONG);
+    let track = boxed(b"tfhd", &numbers(&[0x20038, 1, 0, 16, 0x0101_0000]));
+    let time = boxed(b"tfdt", &numbers(&[0, LONG]));
+    let frames = boxed(b"trun", &numbers(&[1, FRAMES, 0]));
+    let track = boxed(b"traf", &[track, time, frames].concat());
+    let second = boxed(
+        b"moof",
+        &[boxed(b"mfhd", &numbers(&[0, 2])), track].concat(),
+    );
+    // FFmpeg believes no more frames than the file has bytes.
+    let second = [second, boxed(b"mdat", &vec![0; FRAMES as usize])].concat();
+    const SECOND: u32 = 16_000;
+    let parts = [
+        [first.len() as u32, SECOND, 0x9000_0000],
+        [second.len() as u32, 100 * SECOND, 0x9000_0000],
+    ];
+    let head = numbers(&[0, 1, SECOND, 0, 0, 2]);
+    let list_of_parts = boxed(b"sidx", &[head, numbers(parts.as_flattened())].concat());
+    let film = [&listed[..list], &list_of_parts, &first, &second].concat();
+    let copy = Copy::with("parts.mp4", &film);
+    let cancelled = AtomicBool::new(false);
+    let (picture, cost) = poster_observed(&copy.0, 64, &cancelled, BUDGET, |_| {});
+    assert!(picture.is_ok());
+    // The twelve of the first part and one behind them. Any place that was looked for in
+    // the second part would give another one.
+    assert_eq!(cost.packets, 13);
+}
+
 /// The first track of a film with another number, and an index of ten million frames
 /// if it `claims` them.
 fn track(film: &[u8], id: u32, claims: bool) -> Vec<u8> {
