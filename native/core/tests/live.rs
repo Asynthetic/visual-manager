@@ -849,17 +849,8 @@ impl Fake {
         watcher
     }
 
-    /// Another folder takes this place, on another disk. One that is mounted around the
-    /// root takes the folder that holds it along.
+    /// Another folder takes this place.
     fn exchange(&self, folder: &Path) {
-        self.make_anew(folder);
-        if self.root.lock().unwrap().as_deref() == Some(folder) {
-            self.make_anew(folder.parent().unwrap());
-        }
-    }
-
-    /// Another folder takes this place, on the same disk.
-    fn make_anew(&self, folder: &Path) {
         self.numbers.lock().unwrap().remove(folder);
     }
 
@@ -885,9 +876,8 @@ impl Watcher for Fake {
         self.note(folder)
     }
 
-    fn watch_root(&self, root: &Path) -> Option<FolderNumber> {
+    fn watch_root(&self, root: &Path) {
         *self.root.lock().unwrap() = Some(root.into());
-        self.note(root.parent().unwrap())
     }
 
     fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {
@@ -1265,25 +1255,120 @@ fn files_that_differ_are_edits_while_their_folders_were_there_all_the_time() {
     }
 }
 
-/// As programs do that export photos or build something.
+/// It can hold the photos of another card, whether the right one was there before or not.
 #[test]
-fn a_root_that_is_deleted_and_made_anew_is_on_the_same_disk() {
-    let folder = Folder::new(&CARD);
-    let watcher = Arc::new(Fake::default());
-    let mut workspace = open_with(&watcher, &folder.root());
-    for contents in ["made anew", "and once more"] {
-        fs::remove_dir_all(folder.root()).unwrap();
-        for name in CARD {
-            folder.write(name, contents);
+fn another_folder_in_the_place_of_the_root_is_judged() {
+    for was_there in [true, false] {
+        let folder = Folder::new(&CARD);
+        let mut workspace = open_with(&Arc::new(Fake::default()), &folder.root());
+        let saved = sizes(&workspace, &folder.root());
+        let watcher = Arc::new(Fake::default());
+        if !was_there {
+            fs::remove_dir_all(folder.root()).unwrap();
         }
-        watcher.make_anew(&folder.root());
+        let mut discovery = Discovery::default();
+        discovery.watch_with(Some(watcher.clone()));
+        let (known, volumes) = (workspace.known(), workspace.volumes().to_vec());
+        let survey = discovery.survey(Some(folder.root()), LIMITS, known, volumes);
+        workspace.resume(survey.unwrap());
+        finish(&mut discovery, &mut workspace);
+        exchange_card(&watcher, &folder.root());
         follow_with(&watcher, &mut workspace, everything());
-        assert!(!workspace.is_in_doubt() && workspace.absences().is_empty());
-        let size = contents.len() as u64;
-        assert_eq!(sizes(&workspace, &folder.root()), [size; 4]);
-        // The disk was away in between, and is the right one.
-        watcher.exchange(&folder.root());
+        assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+        assert_eq!(sizes(&workspace, &folder.root()), saved);
+        // Once the user agrees, it is the right one.
+        workspace.accept();
+        for name in CARD {
+            folder.write(name, "edited");
+        }
+        follow_with(&watcher, &mut workspace, files(&folder, &CARD));
+        assert_eq!(workspace.doubts(), None, "{was_there}");
+        assert_eq!(sizes(&workspace, &folder.root()), [6; 4]);
+    }
+}
+
+/// Nothing contradicts a card that is empty, or was emptied, and nothing speaks for it.
+#[test]
+fn a_card_without_known_files_is_not_taken_for_the_right_one() {
+    for is_emptied in [false, true] {
+        let folder = Folder::new(&["1", "2", "3", "4", "sub/a"]);
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &folder.root());
+        let saved = sizes(&workspace, &folder.root());
+        exchange_card(&watcher, &folder.root());
+        if is_emptied {
+            follow_with(&watcher, &mut workspace, everything());
+            assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+        }
+        for name in CARD {
+            fs::remove_file(folder.at(name)).unwrap();
+        }
         follow_with(&watcher, &mut workspace, everything());
+        assert_eq!(workspace.doubts(), None);
+        for name in CARD {
+            folder.write(name, "another photo with this name");
+        }
+        follow_with(&watcher, &mut workspace, files(&folder, &CARD));
+        assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+        assert_eq!(sizes(&workspace, &folder.root()), saved);
+    }
+}
+
+/// Files that no folder has listed are read last, one by one, so there is no moment at
+/// which nothing can happen.
+#[test]
+fn another_card_that_comes_while_missing_files_are_looked_for_is_judged() {
+    let mut moments = 1..;
+    loop {
+        let moment = moments.next().unwrap();
+        let folder = Folder::new(&["1", "2", "3", "4", "other"]);
+        let card = folder.root();
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &card);
+        let saved = sizes(&workspace, &card);
+        for name in CARD {
+            fs::remove_file(folder.at(name)).unwrap();
+        }
+        follow_with(&watcher, &mut workspace, everything());
+        let question = ask(&workspace, everything()).unwrap();
+        let calls = Cell::new(0);
+        let insert = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == moment {
+                exchange_card(&watcher, &card);
+            }
+            false
+        };
+        let mut seen = live::look(question, Some(&*watcher), insert).unwrap();
+        let _ = workspace.reconcile(&mut seen, 100);
+        assert_eq!(sizes(&workspace, &card), saved, "{moment}");
+        if calls.get() < moment {
+            break assert!(moment > 5);
+        }
+        follow_with(&watcher, &mut workspace, everything());
+        let doubts = workspace.doubts().map(|it| it.files);
+        assert_eq!(doubts, Some(4), "{moment}");
+        assert_eq!(sizes(&workspace, &card), saved, "{moment}");
+    }
+}
+
+/// Its folder is reported as new, and none of its files is known.
+#[test]
+fn new_photos_on_a_disk_that_may_be_another_one_wait_as_after_a_survey() {
+    for is_shared in [true, false] {
+        let folder = Folder::new(&["card/1", "card/2", "card/3"]);
+        let watcher = Arc::new(Fake::default());
+        watcher.is_shared.store(is_shared, Ordering::Relaxed);
+        let mut workspace = open_with(&watcher, &folder.root());
+        fs::remove_dir_all(folder.at("card")).unwrap();
+        let card = || folders(&folder, &["card"]);
+        follow_with(&watcher, &mut workspace, card());
+        folder.write("card/new", "");
+        follow_with(&watcher, &mut workspace, card());
+        // Otherwise it is known to be the same disk.
+        let expected = is_shared.then_some((0, 1));
+        let doubts = workspace.doubts().map(|it| (it.files, it.new));
+        assert_eq!(doubts, expected);
     }
 }
 
@@ -1332,7 +1417,6 @@ fn another_card_that_goes_while_it_is_read_is_not_taken_for_the_right_one() {
         let watcher = Arc::new(Fake::default());
         let mut workspace = open_with(&watcher, &root);
         let saved = sizes(&workspace, &root);
-        let around = watcher.number(&folder.0).unwrap();
         let number = watcher.number(&root).unwrap();
         exchange_card(&watcher, &root);
         let mut pass = folders(&folder, &[""]);
@@ -1343,9 +1427,7 @@ fn another_card_that_goes_while_it_is_read_is_not_taken_for_the_right_one() {
             calls.set(calls.get() + 1);
             // It is asked once for the folder and for each file, so it is watched by now.
             if calls.get() == 1 + CARD.len() {
-                let mut numbers = watcher.numbers.lock().unwrap();
-                numbers.insert(root.clone(), number);
-                numbers.insert(folder.0.clone(), around);
+                watcher.numbers.lock().unwrap().insert(root.clone(), number);
             }
             false
         };

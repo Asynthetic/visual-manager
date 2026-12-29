@@ -99,7 +99,7 @@ pub struct Batch {
     pub volumes: Vec<PathBuf>,
     /// Folders that were looked at and are watched since. Those of a survey are all on its
     /// last batch, when it is known what became of the files in them.
-    pub folders: Vec<FolderNumber>,
+    pub folders: Vec<(PathBuf, FolderNumber)>,
     /// When the reader handed the batch over, before any wait for queue space.
     pub flushed_at: Instant,
     /// Present on the last batch only.
@@ -139,14 +139,12 @@ struct Request {
 impl Request {
     fn run(self) {
         let is_cancelled = || self.cancelled.load(Ordering::Relaxed);
-        let watcher = self.watcher.as_deref();
-        let root = watcher.zip(self.root.as_deref());
-        let mut around = root.and_then(|(watcher, root)| watcher.watch_root(root));
         // Fails once the owner has dropped its receiver.
-        let send = |mut batch: Batch| {
-            batch.folders.extend(around.take());
-            self.batches.send(batch).is_ok()
-        };
+        let send = |batch| self.batches.send(batch).is_ok();
+        let watcher = self.watcher.as_deref();
+        if let Some((watcher, root)) = watcher.zip(self.root.as_deref()) {
+            watcher.watch_root(root);
+        }
         match (self.questions, self.root) {
             (None, Some(root)) => {
                 let (generation, limits) = (self.generation, self.limits);
@@ -364,7 +362,7 @@ fn read_requests(shared: &Shared, run: fn(Request)) {
 struct Batcher<E> {
     generation: Generation,
     observations: Vec<Observation>,
-    folders: Vec<FolderNumber>,
+    folders: Vec<(PathBuf, FolderNumber)>,
     since: Instant,
     emit: E,
 }
@@ -418,7 +416,9 @@ pub(crate) fn traverse(
             return;
         }
         if let Some(watcher) = watcher {
-            batcher.folders.extend(watcher.watch(&directory));
+            let number = watcher.watch(&directory);
+            let folder = number.map(|number| (directory.clone(), number));
+            batcher.folders.extend(folder);
         }
         let entries = match open_directory(&directory) {
             Ok(entries) => entries,
