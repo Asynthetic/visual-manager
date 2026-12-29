@@ -25,7 +25,7 @@ use visual_manager_core::{
     previews::{Demand, Failure, JobId, Outcome, Previews, Shown},
     scene::ObjectId,
     survey::{Absence, Known},
-    workspace::{Filter, Ingestion, Presence, Sheet, Workspace},
+    workspace::{Applied, Filter, Ingestion, Presence, Sheet, Workspace},
 };
 
 use crate::{
@@ -41,6 +41,7 @@ use crate::{
     files::{self, Files, Ready},
     find::Find,
     inspect::Inspector,
+    live::Live,
     loader::{self, Batch, Image, LIMITS},
     platform::{OPEN_SHORTCUT, UNANSWERED},
     playback::Playback,
@@ -48,13 +49,13 @@ use crate::{
     trace::Trace,
 };
 
-const DISCOVERY_LIMITS: discovery::Limits = discovery::Limits {
+pub const DISCOVERY_LIMITS: discovery::Limits = discovery::Limits {
     max_entries: 100_000,
     max_depth: 16,
 };
 /// Interval between checks for discovered files. Each check takes at most one
 /// full queue, which bounds the work added to a frame.
-const INGEST_INTERVAL: Duration = Duration::from_millis(16);
+pub const INGEST_INTERVAL: Duration = Duration::from_millis(16);
 /// How long a folder may take to answer before the window says what may be wrong.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Objects with a longest side of fewer physical pixels are drawn as plain tiles.
@@ -108,7 +109,7 @@ pub struct WorkspaceView {
     /// last survey has not seen it, or not as it is now, or has doubts about its disk.
     early: HashSet<Shown>,
     /// Reads what some files contain, to recognize their disk the next time.
-    sampling: Option<Sampling>,
+    pub sampling: Option<Reading>,
     /// The survey that has just ended found files that the user has to decide about.
     unsure: bool,
     pub previews: Previews<Image, Shown>,
@@ -124,6 +125,8 @@ pub struct WorkspaceView {
     retry: Option<Task<()>>,
     /// Looks again at files that keep changing, and when.
     nap: Option<(Instant, Task<()>)>,
+    /// What the system reports about the files.
+    pub live: Live,
     /// Running batches of several jobs.
     batches: Vec<Arc<Batch>>,
     /// Waits to take back what a slow batch has not begun.
@@ -132,12 +135,12 @@ pub struct WorkspaceView {
 }
 
 /// Reads until it is dropped. A read that hangs has to return first.
-struct Sampling {
-    cancelled: Arc<AtomicBool>,
-    _task: Task<()>,
+pub struct Reading {
+    pub cancelled: Arc<AtomicBool>,
+    pub _task: Task<()>,
 }
 
-impl Drop for Sampling {
+impl Drop for Reading {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -184,6 +187,7 @@ impl WorkspaceView {
             _ingesting: None,
             retry: None,
             nap: None,
+            live: Live::default(),
             batches: Vec::new(),
             overdue: None,
             _subscriptions: [
@@ -205,6 +209,7 @@ impl WorkspaceView {
                         // Files may have been edited in another app.
                         view.previews.recheck();
                         view.inspector.recheck();
+                        view.look_for_lost_files();
                     }
                     cx.notify();
                 }),
@@ -241,6 +246,8 @@ impl WorkspaceView {
     fn stop(&mut self) {
         self.playback.stop();
         self.discovery.stop();
+        self.discovery.watch_with(None);
+        self.live.stop();
         self.images.clear();
         self.early.clear();
         self.sampling = None;
@@ -276,9 +283,12 @@ impl WorkspaceView {
         let directory = std::path::absolute(&directory).unwrap_or(directory);
         let locator = Locator::new(directory.clone());
         self.turn_over(locator.display_name().into_owned());
+        let watcher = (self.live.start)();
+        self.discovery.watch_with(watcher.clone());
         match self.discovery.start(directory.clone(), DISCOVERY_LIMITS) {
             Ok(generation) => {
                 self.workspace.begin(generation, directory);
+                self.follow_files(watcher, cx);
                 self.listen(cx);
             }
             Err(error) => {
@@ -317,12 +327,16 @@ impl WorkspaceView {
         let root = self.workspace.root().filter(|root| root.scan);
         let root = root.map(|root| root.path.clone());
         let volumes = self.workspace.volumes().to_vec();
+        // The folders may be others than the last time.
+        let watcher = (self.live.start)();
+        self.discovery.watch_with(watcher.clone());
         let survey = self
             .discovery
             .survey(root, DISCOVERY_LIMITS, known, volumes);
         match survey {
             Ok(generation) => {
                 self.workspace.resume(generation);
+                self.follow_files(watcher, cx);
                 self.listen(cx);
             }
             Err(error) => self.notice = Some(format!("Could not look for the files: {error}")),
@@ -355,11 +369,7 @@ impl WorkspaceView {
                 Poll::Batch(batch) => {
                     let is_last = batch.end.is_some();
                     if let Some(applied) = self.workspace.apply(batch) {
-                        self.collect_images(applied.added);
-                        self.learn_early();
-                        if !applied.changed.is_empty() {
-                            self.recheck(applied.changed);
-                        }
+                        self.take_over(applied);
                         if is_last {
                             self.surveyed(cx);
                         }
@@ -377,6 +387,14 @@ impl WorkspaceView {
         match &mut self.trace {
             Some(trace) => trace.applied(self.workspace.catalog().len(), running),
             None => running,
+        }
+    }
+
+    pub fn take_over(&mut self, applied: Applied) {
+        self.collect_images(applied.added);
+        self.learn_early();
+        if !applied.changed.is_empty() {
+            self.recheck(applied.changed);
         }
     }
 
@@ -411,9 +429,12 @@ impl WorkspaceView {
             .spawn(async move { evidence::read_all(files, is_cancelled) });
         let task = cx.spawn(async move |view, cx| {
             let contents = work.await;
-            let _ = view.update(cx, |view, _| view.workspace.learn_contents(contents));
+            let _ = view.update(cx, |view, _| {
+                view.sampling = None;
+                view.workspace.learn_contents(contents);
+            });
         });
-        self.sampling = Some(Sampling {
+        self.sampling = Some(Reading {
             cancelled,
             _task: task,
         });
@@ -822,6 +843,9 @@ impl WorkspaceView {
         match self.workspace.left_out() {
             0 => {}
             new => status.push_str(&format!(" · {} left out", plural(new, "new file"))),
+        }
+        if let Some(remark) = self.live.remark() {
+            status.push_str(&format!(" · {remark} (Ctrl+R looks again)"));
         }
         if self.is_saving() {
             status.push_str(" · Saving…");
