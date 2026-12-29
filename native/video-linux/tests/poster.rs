@@ -1276,6 +1276,7 @@ fn listing(id: &[u8; 4], place: usize) -> Vec<u8> {
 const SEEK_HEAD: [u8; 4] = [0x11, 0x4D, 0x9B, 0x74];
 const CHAPTERS: [u8; 4] = [0x10, 0x43, 0xA7, 0x70];
 const TAGS: [u8; 4] = [0x12, 0x54, 0xC3, 0x67];
+const TRACKS: [u8; 4] = [0x16, 0x54, 0xAE, 0x6B];
 
 #[test]
 fn chapters_and_tags_are_not_read() {
@@ -1321,13 +1322,13 @@ fn descriptions_of_tracks_and_an_index_can_be_too_long() {
     let packed = [0x62, 0x40, 0x80].repeat(2_000_000);
     let packed = element(&[0x6D, 0x80], packed.len() as u64, &packed);
     let track = element(&[0xAE], packed.len() as u64, &packed);
-    let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], track.len() as u64, &track);
+    let tracks = element(&TRACKS, track.len() as u64, &track);
     // The same without its length, which says that it has none.
     let mut open = tracks.clone();
     open[5..12].fill(255);
     let (origin, length) = origin();
-    let list = listing(&[0x16, 0x54, 0xAE, 0x6B], 0);
-    let list = listing(&[0x16, 0x54, 0xAE, 0x6B], length - origin + list.len());
+    let list = listing(&TRACKS, 0);
+    let list = listing(&TRACKS, length - origin + list.len());
     for (name, front, end) in [
         ("first", &tracks, &vec![]),
         ("open", &open, &vec![]),
@@ -1335,6 +1336,18 @@ fn descriptions_of_tracks_and_an_index_can_be_too_long() {
         ("last and open", &list, &open),
     ] {
         let copy = matroska("tracks.mkv", front, end);
+        if !end.is_empty() {
+            // FFmpeg only follows the list if it has not seen any tracks yet, or another
+            // list of them. Both are in front of it.
+            let mut film = fs::read(&copy.0).unwrap();
+            let list = film.windows(front.len()).position(|bytes| bytes == front);
+            for at in 0..list.unwrap() {
+                if film[at..at + 4] == TRACKS {
+                    film[at + 3] -= 1;
+                }
+            }
+            fs::write(&copy.0, film).unwrap();
+        }
         let unsupported = Some(MediaError::Unsupported);
         assert_eq!(poster(&copy.0, 64).err(), unsupported, "{name}");
         let probed = video::probe(&copy.0, &AtomicBool::new(false));
@@ -1356,6 +1369,77 @@ fn descriptions_of_tracks_and_an_index_can_be_too_long() {
     let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
     assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, "index.mkv");
     assert!(cost.bytes < 1 << 20, "{cost:?}");
+}
+
+/// `live.mkv` with something in front of its segment, and at the start of it.
+fn damaged(before: &[u8], front: &[u8]) -> Copy {
+    let whole = fs::read(fixture("live.mkv")).unwrap();
+    let origin = origin().0;
+    let film = [
+        &whole[..origin - 12],
+        before,
+        &whole[origin - 12..origin],
+        front,
+        &whole[origin..],
+    ];
+    Copy::with("damaged.mkv", &film.concat())
+}
+
+#[test]
+fn damage_does_not_show_what_was_hidden() {
+    // FFmpeg goes back to the start then, and looks at every byte for a name that it knows.
+    const VOID: [u8; 1] = [0xEC];
+    const INFO: [u8; 4] = [0x15, 0x49, 0xA9, 0x66];
+    let tag = [0x67, 0xC8, 0x80].repeat(2_500_000);
+    let tags = element(&[0x73, 0x73], tag.len() as u64, &tag);
+    let tags = element(&TAGS, tags.len() as u64, &tags);
+    let within = element(&VOID, tags.len() as u64, &tags);
+    // A factor for times of nine bytes.
+    let info = element(&[0x2A, 0xD7, 0xB1], 9, &[0; 9]);
+    let info = element(&INFO, info.len() as u64, &info);
+    // More than there is in the file.
+    let long = element(&VOID, 1 << 40, &[]);
+    let (usual, _) = peak(&fixture("live.mkv"), "VmPeak");
+    for (name, before, front) in [
+        ("a byte", vec![], [&[0], &tags[..]].concat()),
+        ("a long element", vec![], [long, tags.clone()].concat()),
+        (
+            "in another one",
+            vec![],
+            [info.clone(), within.clone()].concat(),
+        ),
+        ("before the segment", tags.clone(), vec![]),
+        ("in one before the segment", within, vec![]),
+        (
+            "a byte before the segment",
+            [&[0], &tags[..]].concat(),
+            vec![],
+        ),
+    ] {
+        let copy = damaged(&before, &front);
+        let picture = poster(&copy.0, 4000).unwrap();
+        assert_close(quarters(&picture), UPRIGHT, 3, name);
+        let (used, text) = peak(&copy.0, "VmPeak");
+        assert!(text.contains("Ok(())"), "{name}: {text}");
+        // They would take about 200 MiB.
+        assert!(used < usual + 100, "{name}: {used}, usually {usual}");
+    }
+    // What describes the tracks has its limit there as well, and the index.
+    let packed = [0x62, 0x40, 0x80].repeat(2_000_000);
+    let packed = element(&[0x6D, 0x80], packed.len() as u64, &packed);
+    let track = element(&[0xAE], packed.len() as u64, &packed);
+    let tracks = element(&TRACKS, track.len() as u64, &track);
+    let tracks = element(&VOID, tracks.len() as u64, &tracks);
+    let copy = damaged(&[], &[info.clone(), tracks].concat());
+    assert_eq!(poster(&copy.0, 64).err(), Some(MediaError::Unsupported));
+    let points = [0xBB, 0x80].repeat(5_000_000);
+    let index = element(&[0x1C, 0x53, 0xBB, 0x6B], points.len() as u64, &points);
+    let index = element(&VOID, index.len() as u64, &index);
+    let copy = damaged(&[], &[info, index].concat());
+    let picture = poster(&copy.0, 4000).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 3, "index");
+    let (used, _) = peak(&copy.0, "VmPeak");
+    assert!(used < usual + 60, "index: {used}, usually {usual}");
 }
 
 /// The demuxer and the decoder may refuse or show something, but must return.

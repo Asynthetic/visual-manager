@@ -1,30 +1,28 @@
-//! Finds the parts of a file that FFmpeg must not see.
+//! Finds the parts of an MP4 file that FFmpeg must not see.
 //!
-//! Its demuxers take in everything that a file has before they say what is there.
-//! That of MP4 builds a table for every track, and a track of 500 bytes can claim a
-//! table of hundreds of MiB. That of Matroska reads all fonts into memory, and goes
-//! through all chapters for each of them, when nothing can stop it. So the
-//! containers are walked here first, by their headers alone, and what a picture does
-//! not need gets another name, which FFmpeg skips.
+//! Its demuxer takes in everything that a file has before it says what is there. It
+//! builds a table for every track, and a track of 500 bytes can claim a table of
+//! hundreds of MiB. So the boxes are walked here first, by their headers alone, and
+//! what a picture does not need gets another name, which FFmpeg skips. Matroska is
+//! another matter, see matroska.rs.
 //!
-//! The demuxer of MP4 also takes most boxes wherever they are, a table of frames in
-//! the header of a track as well as in its place. So only what is at its place stays.
+//! The demuxer also takes most boxes wherever they are, a table of frames in the header
+//! of a track as well as in its place. So only what is at its place stays.
 
 use std::{
     cell::Cell,
-    collections::BTreeSet,
     ops::{Deref, Range},
     sync::atomic::AtomicBool,
 };
 
 use visual_manager_core::media::MediaError;
 
-use crate::{ffi::Demuxer, input::Input};
+use crate::input::Input;
 
 /// Four bytes that are read instead of those at a place of the file.
 pub type Patch = (u64, [u8; 4]);
 
-/// Most boxes or elements to look at. Usual files have less than a hundred.
+/// Most boxes to look at. Usual files have less than a hundred.
 const MAX_PARTS: u32 = 10_000;
 /// Most frames that may share one size, or have packed ones. Others cost four bytes each
 /// in the file, but these are only a number or half a byte, and tables are made for it.
@@ -57,14 +55,8 @@ const MAX_LISTED: u64 = 65_535;
 /// Most bytes of a listed part. With one more bit, it would be another list.
 const MAX_PART: u32 = u32::MAX >> 1;
 
-/// Most bytes of Matroska that describe a film and its tracks. In memory they can take
-/// thirty times as much. Usual are a few thousand, and fonts are somewhere else.
-const MAX_TRACKS: u64 = 4 << 20;
-/// Most bytes of its index, which can take twelve times as much. That of ten hours with a
-/// keyframe every second takes one MiB.
-const MAX_INDEX: u64 = 8 << 20;
-
 /// What FFmpeg may see of a file.
+#[derive(Default)]
 pub struct Shown {
     pub patches: Vec<Patch>,
     /// It is only the beginning of the film, so nobody knows how long that is.
@@ -76,20 +68,13 @@ pub struct Shown {
 pub fn shown<C: Deref<Target = AtomicBool>>(
     input: &Input<C>,
     size: u64,
-    demuxer: Demuxer,
 ) -> Result<Shown, MediaError> {
     let outline = Outline {
         input,
         size,
         left: Cell::new(MAX_PARTS),
     };
-    match demuxer {
-        Demuxer::Movie => outline.movie(),
-        Demuxer::Matroska => Ok(Shown {
-            patches: outline.matroska()?,
-            is_beginning: false,
-        }),
-    }
+    outline.movie()
 }
 
 struct Outline<'a, C> {
@@ -98,10 +83,10 @@ struct Outline<'a, C> {
     left: Cell<u32>,
 }
 
-/// A box of MP4 or an element of Matroska.
-struct Part<T> {
+/// A box.
+struct Part {
     at: u64,
-    kind: T,
+    kind: [u8; 4],
     /// Where its contents begin and end.
     body: u64,
     end: u64,
@@ -124,7 +109,7 @@ struct List {
 }
 
 /// Where the name of a box is, behind its length.
-fn name(atom: &Part<[u8; 4]>) -> u64 {
+fn name(atom: &Part) -> u64 {
     atom.at + 4
 }
 
@@ -164,7 +149,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
     }
 
     /// The box that begins at a place, if there is one before `end`.
-    fn atom(&self, at: u64, end: u64) -> Result<Option<Part<[u8; 4]>>, MediaError> {
+    fn atom(&self, at: u64, end: u64) -> Result<Option<Part>, MediaError> {
         if end.saturating_sub(at) < 8 {
             return Ok(None);
         }
@@ -191,7 +176,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         &self,
         mut at: u64,
         end: u64,
-        each: &mut dyn FnMut(Part<[u8; 4]>) -> Result<bool, MediaError>,
+        each: &mut dyn FnMut(Part) -> Result<bool, MediaError>,
     ) -> Result<(), MediaError> {
         while let Some(atom) = self.atom(at, end)? {
             at = atom.end;
@@ -292,20 +277,20 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
 
     /// Where the entries of a list of parts begin. Two times in front of them have 64
     /// bits in the second version.
-    fn entries(&self, sidx: &Part<[u8; 4]>) -> Result<u64, MediaError> {
+    fn entries(&self, sidx: &Part) -> Result<u64, MediaError> {
         let ([version], _) = self.bytes(sidx.body)?;
         Ok(sidx.body + if version == 0 { 24 } else { 32 })
     }
 
     /// How many parts a list has.
-    fn parts_in(&self, sidx: &Part<[u8; 4]>) -> Result<u64, MediaError> {
+    fn parts_in(&self, sidx: &Part) -> Result<u64, MediaError> {
         let count = self.bytes(self.entries(sidx)? - 2)?.0;
         Ok(u16::from_be_bytes(count).into())
     }
 
     /// `None` for a list that FFmpeg passes, or that ends the film for it: without parts, or
     /// with other lists in it.
-    fn list(&self, sidx: &Part<[u8; 4]>) -> Result<Option<List>, MediaError> {
+    fn list(&self, sidx: &Part) -> Result<Option<List>, MediaError> {
         const ENTRY: usize = 12;
         let ([version], _) = self.bytes(sidx.body)?;
         let (first, count) = (self.entries(sidx)?, self.parts_in(sidx)?);
@@ -377,18 +362,14 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
 
     /// Whether FFmpeg takes this for the header of a film. Some recorders give it its
     /// name only at the end, so it goes by the first box in others.
-    fn is_header(&self, atom: &Part<[u8; 4]>) -> Result<bool, MediaError> {
+    fn is_header(&self, atom: &Part) -> Result<bool, MediaError> {
         Ok(atom.kind == *b"moov"
             || self.number(atom.at)? >= 8
                 && matches!(&self.bytes(atom.at + 12)?.0, b"mvhd" | b"cmov"))
     }
 
     /// Hides all tracks but one, and returns its number.
-    fn header(
-        &self,
-        moov: &Part<[u8; 4]>,
-        hidden: &mut Vec<u64>,
-    ) -> Result<Option<u32>, MediaError> {
+    fn header(&self, moov: &Part, hidden: &mut Vec<u64>) -> Result<Option<u32>, MediaError> {
         let mut tracks = Vec::new();
         self.atoms(moov.body, moov.end, &mut |atom| {
             match &atom.kind {
@@ -428,7 +409,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         Ok(Some(film.id))
     }
 
-    fn track(&self, trak: &Part<[u8; 4]>) -> Result<Track, MediaError> {
+    fn track(&self, trak: &Part) -> Result<Track, MediaError> {
         let mut track = Track {
             name: name(trak),
             ..Track::default()
@@ -441,12 +422,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         Ok(track)
     }
 
-    fn inside(
-        &self,
-        parent: &Part<[u8; 4]>,
-        kind: [u8; 4],
-        track: &mut Track,
-    ) -> Result<(), MediaError> {
+    fn inside(&self, parent: &Part, kind: [u8; 4], track: &mut Track) -> Result<(), MediaError> {
         self.atoms(parent.body, parent.end, &mut |atom| {
             match (&kind, &atom.kind) {
                 (b"trak", b"tkhd") => {
@@ -513,7 +489,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
     /// Hides tables in the description of the frames. FFmpeg would take them from there,
     /// too, but boxes are not easy to find in it, because what is in front of them
     /// depends on the format. So the names are looked for.
-    fn description(&self, stsd: &Part<[u8; 4]>, track: &mut Track) -> Result<(), MediaError> {
+    fn description(&self, stsd: &Part, track: &mut Track) -> Result<(), MediaError> {
         /// Tables, edits, a packed header, and what makes FFmpeg lose its place.
         const NAMES: [&[u8; 4]; 8] = [
             b"stsz", b"stz2", b"sbgp", b"sgpd", b"elst", b"cmov", b"trak", b"mdat",
@@ -553,153 +529,4 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         }
         Ok(())
     }
-
-    /// The element that begins at a place, with its number. A segment of unknown length
-    /// goes on to `end`. What is in any other of unknown length comes next, as if it were
-    /// behind it, because FFmpeg leaves it where something begins that cannot be in it.
-    fn element(&self, at: u64, end: u64) -> Result<Option<Part<u32>>, MediaError> {
-        if at >= end {
-            return Ok(None);
-        }
-        self.count()?;
-        let (start, count) = self.bytes::<12>(at)?;
-        // The zeros in front of the first one say how many bytes follow.
-        let id = start[0].leading_zeros() as usize + 1;
-        let long = start.get(id).map_or(9, |first| first.leading_zeros() + 1) as usize;
-        if id > 4 || long > 8 || count < id + long {
-            return Ok(None);
-        }
-        let whole = |bytes: &[u8]| {
-            let add = |sum, byte: &u8| sum << 8 | u64::from(*byte);
-            bytes.iter().fold(0, add)
-        };
-        let most = (1_u64 << (7 * long)) - 1;
-        let length = whole(&start[id..id + long]) & most;
-        let body = at + (id + long) as u64;
-        let kind = whole(&start[..id]) as u32;
-        Ok(Some(Part {
-            at,
-            kind,
-            body,
-            end: match length == most {
-                true if kind == SEGMENT => end,
-                true => body,
-                false => body.saturating_add(length).min(end),
-            },
-        }))
-    }
-
-    fn matroska(&self) -> Result<Vec<Patch>, MediaError> {
-        let mut at = 0;
-        let segment = loop {
-            match self.element(at, self.size)? {
-                Some(element) if element.kind == SEGMENT => break element,
-                Some(element) => at = element.end,
-                None => return Ok(Vec::new()),
-            }
-        };
-        let mut found = Found::default();
-        at = segment.body;
-        // The frames follow, and what is behind them is found by the lists.
-        while let Some(element) = self.element(at, segment.end)?
-            && element.kind != CLUSTER
-        {
-            at = element.end;
-            self.look(&element, segment.body, &mut found)?;
-        }
-        while let Some(at) = found.listed.pop() {
-            if let Some(element) = self.element(at, segment.end)? {
-                // Its length is not known, so what is in it would not be counted.
-                if element.kind == TRACKS && element.end == element.body {
-                    return Err(MediaError::Unsupported);
-                }
-                self.look(&element, segment.body, &mut found)?;
-            }
-        }
-        Ok(found.patches)
-    }
-
-    /// Hides an element that a picture does not need, or adds what it leads to.
-    fn look(&self, element: &Part<u32>, origin: u64, found: &mut Found) -> Result<(), MediaError> {
-        const ATTACHMENTS: u32 = 0x1941_A469;
-        const CHAPTERS: u32 = 0x1043_A770;
-        const TAGS: u32 = 0x1254_C367;
-        const INDEX: u32 = 0x1C53_BB6B;
-        const INFO: u32 = 0x1549_A966;
-        const TRACK: u32 = 0xAE;
-        /// Not the number of anything.
-        const NOTHING: u32 = 0x1941_A468;
-        const SEEK_HEAD: u32 = 0x114D_9B74;
-        const SEEK: u32 = 0x4DBB;
-
-        if !found.seen.insert(element.at) {
-            return Ok(());
-        }
-        let length = element.end - element.body.min(element.end);
-        let mut hide = || found.patches.push((element.at, NOTHING.to_be_bytes()));
-        match element.kind {
-            ATTACHMENTS | CHAPTERS | TAGS => hide(),
-            INDEX => {
-                found.index += length;
-                if found.index > MAX_INDEX {
-                    hide();
-                }
-            }
-            SEEK_HEAD => {
-                let mut at = element.body;
-                while let Some(entry) = self.element(at, element.end)? {
-                    at = entry.end;
-                    self.listed(&entry, origin, found)?;
-                }
-            }
-            SEEK => self.listed(element, origin, found)?,
-            INFO | TRACKS | TRACK => {
-                found.described += length;
-                if found.described > MAX_TRACKS {
-                    return Err(MediaError::Unsupported);
-                }
-            }
-            // FFmpeg passes others. A wrong list can lead to anything.
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Adds the place in one entry of a list of what is where. FFmpeg takes what is
-    /// there, and not what the entry says that it is.
-    fn listed(&self, entry: &Part<u32>, origin: u64, found: &mut Found) -> Result<(), MediaError> {
-        const SEEK_ID: u32 = 0x53AB;
-        const SEEK_POSITION: u32 = 0x53AC;
-        let (mut at, mut place, mut is_frames) = (entry.body, None, false);
-        while let Some(element) = self.element(at, entry.end)? {
-            at = element.end;
-            let length = element.end - element.body.min(element.end);
-            if element.kind == SEEK_ID {
-                // Only these are left out by FFmpeg. Some files list all of them.
-                is_frames = length == 4 && self.number(element.body)? == CLUSTER;
-            } else if element.kind == SEEK_POSITION && (1..=8).contains(&length) {
-                let position = u64::from_be_bytes(self.bytes(element.body)?.0);
-                place = origin.checked_add(position >> (8 * (8 - length)));
-            }
-        }
-        found.listed.extend(place.filter(|_| !is_frames));
-        Ok(())
-    }
-}
-
-const SEGMENT: u32 = 0x1853_8067;
-const CLUSTER: u32 = 0x1F43_B675;
-const TRACKS: u32 = 0x1654_AE6B;
-
-/// What is known about a file of Matroska so far.
-#[derive(Default)]
-struct Found {
-    patches: Vec<Patch>,
-    /// Places of elements that lists lead to.
-    listed: Vec<u64>,
-    /// Those that were looked at. Lists can lead to each other.
-    seen: BTreeSet<u64>,
-    /// Bytes that describe the film, and those of its index.
-    described: u64,
-    index: u64,
 }

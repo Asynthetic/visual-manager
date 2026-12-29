@@ -18,6 +18,7 @@
 mod color;
 mod ffi;
 mod input;
+mod matroska;
 mod outline;
 mod poster;
 
@@ -43,7 +44,7 @@ pub use poster::MAX_DECODED;
 
 use ffi::{Cut, Demuxer, Handle, Info};
 use input::{Input, Meter};
-use outline::Patch;
+use outline::{Patch, Shown};
 
 /// Most pixels a frame may have, enough for 8K. A file can claim any size.
 pub const MAX_FRAME_PIXELS: u64 = 8192 * 4608;
@@ -268,13 +269,14 @@ impl<'a> Film<'a> {
         let input = Input::new(
             self.file.clone(),
             self.fingerprint.size,
+            self.demuxer,
             limit,
             self.cancelled,
             self.meter.clone(),
             self.patches.clone(),
         );
         // Several files are decoded at the same time already.
-        let handle = Handle::open(input, self.demuxer, 1, cut)?;
+        let handle = Handle::open(input, 1, cut)?;
         let probe = describe(&handle.info, self.fingerprint)?;
         Ok((handle, probe))
     }
@@ -330,16 +332,15 @@ fn reading<T>(
     let result = demuxer(path, &file).and_then(|demuxer| {
         ffi::libraries()?;
         let size = fingerprint.size;
-        let nothing = Arc::default();
-        let input = Input::new(
-            file.clone(),
-            size,
-            budget,
-            cancelled,
-            meter.clone(),
-            nothing,
-        );
-        let shown = outline::shown(&input, size, demuxer)?;
+        let shown = match demuxer {
+            Demuxer::Movie => {
+                let (file, meter, nothing) = (file.clone(), meter.clone(), Arc::default());
+                let input = Input::new(file, size, demuxer, budget, cancelled, meter, nothing);
+                outline::shown(&input, size)?
+            }
+            // FFmpeg reads its headers through an [`Input`] that hides the rest.
+            Demuxer::Matroska => Shown::default(),
+        };
         work(&Film {
             file: file.clone(),
             fingerprint,

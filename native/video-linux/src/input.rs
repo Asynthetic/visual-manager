@@ -16,7 +16,7 @@ use std::{
 
 use visual_manager_core::media::MediaError;
 
-use crate::outline::Patch;
+use crate::{ffi::Demuxer, matroska::Names, outline::Patch};
 
 /// What a call took, for tests and measurements.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +72,7 @@ const MAX_LISTED: u32 = 70_000;
 pub struct Input<C> {
     file: Arc<File>,
     size: u64,
+    demuxer: Demuxer,
     at: Cell<u64>,
     /// Reading ends when the meter has counted this many bytes.
     limit: u64,
@@ -90,6 +91,9 @@ pub struct Input<C> {
     lists: Cell<BTreeSet<u64>>,
     /// The end of the last read, and where the next one goes on.
     tail: Cell<([u8; HEAD - 1], u64)>,
+    /// Those in the headers of a Matroska file, while FFmpeg reads some.
+    names: Cell<Names>,
+    has_headers: Cell<bool>,
 }
 
 /// How much of a list of parts says how many it has, at most: its length and name, and 32
@@ -100,6 +104,7 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
     pub fn new(
         file: Arc<File>,
         size: u64,
+        demuxer: Demuxer,
         limit: u64,
         cancelled: C,
         meter: Arc<Meter>,
@@ -108,6 +113,7 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         Self {
             file,
             size,
+            demuxer,
             at: Cell::new(0),
             limit,
             failure: Cell::new(None),
@@ -118,13 +124,39 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
             listed: Cell::new(MAX_LISTED),
             lists: Cell::default(),
             tail: Cell::new(([0; HEAD - 1], 0)),
+            names: Cell::default(),
+            has_headers: Cell::new(true),
         }
     }
 
-    /// Limits what is added to the index until `false`. The buffer of FFmpeg must be
-    /// empty at first.
-    pub fn limit_added(&self, is_limited: bool) {
-        self.left.set(is_limited.then_some(MAX_ADDED));
+    /// FFmpeg looks for a place until `false`. It reads headers then, as while it opens the
+    /// film: that of a part of a fragmented film, for which its buffer must be empty at
+    /// first, or the index of a Matroska file, but only the first time.
+    pub fn look_for_place(&self, is_looking: bool) {
+        self.left.set(is_looking.then_some(MAX_ADDED));
+        self.has_headers.set(is_looking);
+        let mut names = self.names.take();
+        names.close();
+        self.names.set(names);
+    }
+
+    /// Hides or counts what FFmpeg must not have too much of.
+    fn inspect(&self, start: u64, bytes: &mut [u8]) -> Result<(), MediaError> {
+        match self.demuxer {
+            Demuxer::Movie => self.count_added(start, bytes),
+            Demuxer::Matroska if self.has_headers.get() => {
+                let mut names = self.names.take();
+                let result = names.look(start, bytes, self.size, |at| {
+                    let mut next = [0; 8];
+                    let read = self.file.read_at(&mut next, at);
+                    read.map_err(|error| MediaError::Unavailable(error.kind()))?;
+                    Ok(next)
+                });
+                self.names.set(names);
+                result
+            }
+            Demuxer::Matroska => Ok(()),
+        }
     }
 
     /// Counts the frames in the tables that are read, and the parts in the lists. FFmpeg
@@ -193,6 +225,10 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         Ok(())
     }
 
+    pub fn demuxer(&self) -> Demuxer {
+        self.demuxer
+    }
+
     pub fn meter(&self) -> &Meter {
         &self.meter
     }
@@ -219,12 +255,9 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
             match self.file.read_at(buffer, self.at.get()) {
                 Ok(count) => {
                     let start = self.at.get();
-                    patch(
-                        buffer.get_mut(..count).unwrap_or_default(),
-                        start,
-                        &self.patches,
-                    );
-                    self.count_added(start, buffer.get(..count).unwrap_or_default())?;
+                    let bytes = buffer.get_mut(..count).unwrap_or_default();
+                    patch(bytes, start, &self.patches);
+                    self.inspect(start, bytes)?;
                     self.at.set(start.saturating_add(count as u64));
                     Meter::add(&self.meter.bytes, count as u64);
                     Meter::add(&self.meter.reads, 1);
@@ -370,14 +403,22 @@ mod tests {
                 let cancelled = AtomicBool::new(false);
                 let file = Arc::new(File::open("/dev/null").unwrap());
                 let nothing = Arc::default();
-                let input = Input::new(file, 0, 0, &cancelled, Arc::default(), nothing);
+                let input = Input::new(
+                    file,
+                    0,
+                    Demuxer::Movie,
+                    0,
+                    &cancelled,
+                    Arc::default(),
+                    nothing,
+                );
                 let count = || {
                     let starts = (100..).step_by(length);
                     let mut pieces = starts.zip(bytes.chunks(length));
                     pieces.try_for_each(|(start, piece)| input.count_added(start, piece))
                 };
                 assert_eq!(count(), Ok(()), "nothing is looked for");
-                input.limit_added(true);
+                input.look_for_place(true);
                 let expected = match is_fine {
                     true => Ok(()),
                     false => Err(MediaError::TooLarge),
@@ -400,7 +441,16 @@ mod tests {
             for (last, expected) in [(30_000, Ok(())), (30_001, too_large)] {
                 let cancelled = AtomicBool::new(false);
                 let file = Arc::new(File::open("/dev/null").unwrap());
-                let input = Input::new(file, 0, 0, &cancelled, Arc::default(), Arc::default());
+                let nothing = Arc::default();
+                let input = Input::new(
+                    file,
+                    0,
+                    Demuxer::Movie,
+                    0,
+                    &cancelled,
+                    Arc::default(),
+                    nothing,
+                );
                 let count = |bytes: &[u8], start| {
                     let mut pieces = (start..).step_by(length).zip(bytes.chunks(length));
                     pieces.try_for_each(|(start, piece)| input.count_added(start, piece))
@@ -410,8 +460,8 @@ mod tests {
                 assert_eq!(count(&list(2, u16::MAX), 900), Ok(()), "{length}");
                 if expected.is_ok() {
                     assert_eq!(count(&whole(last), 100), Ok(()), "again, {length}");
-                    input.limit_added(true);
-                    input.limit_added(false);
+                    input.look_for_place(true);
+                    input.look_for_place(false);
                     assert_eq!(count(&list(0, 1), 500), too_large, "{length}");
                 }
             }

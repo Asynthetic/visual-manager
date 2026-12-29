@@ -160,20 +160,15 @@ pub struct Handle<C: Deref<Target = AtomicBool>> {
     /// Made by [`Box::into_raw`], because C has a pointer to it as well. Freed after
     /// the video is closed.
     input: NonNull<Input<C>>,
-    demuxer: Demuxer,
     pub info: Info,
 }
 
 impl<C: Deref<Target = AtomicBool>> Handle<C> {
     /// Reads the headers and the first packet. `threads` are those of the decoder.
-    pub fn open(
-        input: Input<C>,
-        demuxer: Demuxer,
-        threads: i32,
-        cut: Cut,
-    ) -> Result<Self, MediaError> {
+    pub fn open(input: Input<C>, threads: i32, cut: Cut) -> Result<Self, MediaError> {
         libraries()?;
         input.proceed()?;
+        let demuxer = input.demuxer();
         let input = NonNull::from(Box::leak(Box::new(input)));
         let callbacks = VmInput {
             of: input.as_ptr().cast(),
@@ -199,12 +194,11 @@ impl<C: Deref<Target = AtomicBool>> Handle<C> {
         // SAFETY: `input` is valid until it is freed below or in `drop`.
         let result = check(unsafe { input.as_ref() }, code);
         match (result, NonNull::new(video)) {
-            (Ok(0), Some(video)) => Ok(Self {
-                video,
-                input,
-                demuxer,
-                info,
-            }),
+            (Ok(0), Some(video)) => {
+                let handle = Self { video, input, info };
+                handle.input().look_for_place(false);
+                Ok(handle)
+            }
             (result, video) => {
                 // SAFETY: nobody uses the video, and then nobody uses the input.
                 unsafe {
@@ -232,10 +226,10 @@ impl<C: Deref<Target = AtomicBool>> Handle<C> {
     /// the file has no index that reaches so far, or one that would take long to search;
     /// the place is undefined then.
     pub fn seek(&mut self, after_ns: i64) -> Result<bool, MediaError> {
-        self.input().limit_added(self.demuxer == Demuxer::Movie);
+        self.input().look_for_place(true);
         // SAFETY: the video is open, here and below.
         let code = unsafe { vm_seek(self.video.as_ptr(), after_ns) };
-        self.input().limit_added(false);
+        self.input().look_for_place(false);
         Ok(self.check(code)? == 0)
     }
 
