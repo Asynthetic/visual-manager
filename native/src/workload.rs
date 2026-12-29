@@ -4,9 +4,10 @@
 //! any files. The first 64 have previews, which are drawn instead of decoded.
 //! Without these variables, [`crate::browse`] measures the folder argument, and on
 //! macOS [`crate::watch`] measures playback instead. On Linux `present.rs` measures
-//! how a video could be shown, if `VISUAL_MANAGER_PRESENT` is set. One synthetic
-//! input event per frame goes through GPUI's own dispatch, and each phase prints a
-//! CSV line.
+//! how a video could be shown, if `VISUAL_MANAGER_PRESENT` is set.
+//! `VISUAL_MANAGER_LIVE=60 VISUAL_MANAGER_TRACE=1` only keep the folder open for a
+//! minute, while another program changes the files in it. One synthetic input event per
+//! frame goes through GPUI's own dispatch, and each phase prints a CSV line.
 //!
 //! All times are GPUI's profiler events on the main thread. `submit` ends when
 //! the command buffer is committed. When the GPU finishes and when the display
@@ -65,6 +66,8 @@ const PHASES: [Phase; 6] = [
 pub struct Options {
     pub objects: usize,
     pub images: usize,
+    /// Seconds.
+    pub live: u64,
 }
 
 /// Adds the options from the environment.
@@ -78,6 +81,7 @@ pub fn arguments(directory: Option<PathBuf>) -> (Option<PathBuf>, Options) {
     let options = Options {
         objects: option("OBJECTS").unwrap_or(0),
         images: option("IMAGES").unwrap_or(0),
+        live: option("LIVE").unwrap_or(0) as u64,
     };
     (directory, options)
 }
@@ -93,6 +97,9 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
     #[cfg(target_os = "linux")]
     if crate::present::start(view, &options, window, cx) {
         return;
+    }
+    if options.live > 0 {
+        return keep_open(view, options.live, cx);
     }
     if options.objects == 0 {
         return crate::browse::start(view, window);
@@ -114,6 +121,18 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
         collector: FrameTimingCollector::new(),
     };
     session.next(window);
+}
+
+/// Ends after some time. Closing the folder prints what was measured.
+fn keep_open(view: &Entity<WorkspaceView>, seconds: u64, cx: &mut App) {
+    let view = view.downgrade();
+    let task = cx.spawn(async move |cx| {
+        let timer = cx.background_executor().timer(Duration::from_secs(seconds));
+        timer.await;
+        let _ = view.update(cx, |view, cx| view.empty(cx));
+        cx.update(|cx| cx.quit());
+    });
+    task.detach();
 }
 
 struct Session {

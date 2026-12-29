@@ -219,12 +219,13 @@ Each workload reports the first launch and five consecutive warm launches. For a
 ## Linux
 
 ```sh
-sudo apt-get install cmake nasm pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev
+sudo apt-get install cmake nasm pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev \
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
 cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml
 native/target/release/visual-manager-native <folder or workspace>
 ```
 
-With `TURBOJPEG_SOURCE=pkg-config` an installed libjpeg-turbo 3 is linked, and `nasm` is not needed. Name the toolchain, because the repository pins an older one for the old app.
+With `TURBOJPEG_SOURCE=pkg-config` an installed libjpeg-turbo 3 is linked, and `nasm` is not needed. Still frames of videos come from the FFmpeg of the system, 6.1 or later. Name the toolchain, because the repository pins an older one for the old app.
 
 **Which renderer.** Start it with `VK_LOADER_DEBUG=driver` to see the device that Vulkan opens. `nvidia-smi` has to list the process. This must print nothing:
 
@@ -271,3 +272,13 @@ A delay in the stream is not the delay of the app at a display of its own. To te
 - [ ] Colors of a known photo against another viewer in the same stream
 - [ ] A folder of real photos: first overview, then the same after a restart
 - [ ] Resize the window, and change the resolution of the stream while the app is open
+
+Added by [Campaign III-B](CAMPAIGN-III-LINUX.md). Write down first: resolution, refresh rate and codec of the stream, frames per second, bit rate, host processing latency, network latency, decoding time and dropped frames.
+
+- [ ] **F** and **Shift+F**, **R** and **Shift+R**, **Ctrl+L** and **Ctrl+Shift+L**, **C** with two photos, **I**: as in [Choosing photos](#choosing-photos-and-playing-videos)
+- [ ] A folder with ARW or DNG files: upright, and the panel says that it shows an embedded JPEG
+- [ ] A folder with videos: each shows a still frame with ▶, and **I** names length, size and codec. Scroll through while the frames load. The status bar says **still frame, not played on Linux** for a selected one.
+- [ ] While a folder is open, copy a photo into it, edit one, rename one and delete one in a file manager. The canvas follows within about a second, and nothing else moves.
+- [ ] Clear the stored previews with `visual-manager-native --clear-preview-cache`. The next start reads everything again, and shows the same.
+- [ ] Save a workspace of a memory card, take the card out, and put in another one with the same file names. The app asks, and **Not Now** changes nothing. Put the first card back: nothing is asked, and flags and turns are there.
+- [ ] Take a card out while its pictures load. The app stays responsive.

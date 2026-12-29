@@ -25,8 +25,10 @@ use std::{
 };
 
 use crate::{
+    cache,
     identity::{FileKey, Locator, Observation, Revision},
-    survey::{self, Finding, Known},
+    live::{self, FolderNumber, Watcher},
+    survey::{self, Finding, Known, Scope},
 };
 
 /// Most observations in one batch.
@@ -95,12 +97,17 @@ pub struct Batch {
     pub findings: Vec<Finding>,
     /// Mount points of the disks in use, on the last batch of a survey.
     pub volumes: Vec<PathBuf>,
+    /// Folders that were looked at and are watched since. Those of a survey are all on its
+    /// last batch, when it is known what became of the files in them.
+    pub folders: Vec<(PathBuf, FolderNumber)>,
     /// When the reader handed the batch over, before any wait for queue space.
     pub flushed_at: Instant,
     /// Present on the last batch only.
     pub end: Option<ScanEnd>,
 }
 
+/// One exists at a time, so it does not matter that most of it is empty without a batch.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Poll {
     Batch(Batch),
@@ -123,6 +130,8 @@ struct Request {
     root: Option<PathBuf>,
     questions: Option<Questions>,
     limits: Limits,
+    /// Told about each folder before it is read.
+    watcher: Option<Arc<dyn Watcher>>,
     cancelled: Arc<AtomicBool>,
     batches: SyncSender<Batch>,
 }
@@ -132,9 +141,14 @@ impl Request {
         let is_cancelled = || self.cancelled.load(Ordering::Relaxed);
         // Fails once the owner has dropped its receiver.
         let send = |batch| self.batches.send(batch).is_ok();
+        let watcher = self.watcher.as_deref();
+        if let Some((watcher, root)) = watcher.zip(self.root.as_deref()) {
+            watcher.watch_root(root);
+        }
         match (self.questions, self.root) {
             (None, Some(root)) => {
-                traverse(self.generation, &root, self.limits, is_cancelled, send);
+                let (generation, limits) = (self.generation, self.limits);
+                traverse(generation, &root, limits, watcher, is_cancelled, send);
             }
             (None, None) => {}
             (Some(questions), root) => answer(
@@ -142,6 +156,7 @@ impl Request {
                 root.as_deref(),
                 self.limits,
                 questions,
+                watcher,
                 is_cancelled,
                 send,
             ),
@@ -187,6 +202,7 @@ pub struct Discovery {
     run: fn(Request),
     last: Generation,
     active: Option<Active>,
+    watcher: Option<Arc<dyn Watcher>>,
 }
 
 impl Default for Discovery {
@@ -202,7 +218,13 @@ impl Discovery {
             run,
             last: Generation(0),
             active: None,
+            watcher: None,
         }
+    }
+
+    /// Lets this one know of all folders that are read from now on.
+    pub fn watch_with(&mut self, watcher: Option<Arc<dyn Watcher>>) {
+        self.watcher = watcher;
     }
 
     /// Cancels the active traversal and starts another. When every reader is
@@ -256,6 +278,7 @@ impl Discovery {
             root,
             questions,
             limits,
+            watcher: self.watcher.clone(),
             cancelled: cancelled.clone(),
             batches: sender,
         });
@@ -296,6 +319,7 @@ impl Discovery {
                 progress: Progress::default(),
                 findings: Vec::new(),
                 volumes: Vec::new(),
+                folders: Vec::new(),
                 flushed_at: Instant::now(),
                 end: Some(ScanEnd::Interrupted),
             },
@@ -338,6 +362,7 @@ fn read_requests(shared: &Shared, run: fn(Request)) {
 struct Batcher<E> {
     generation: Generation,
     observations: Vec<Observation>,
+    folders: Vec<(PathBuf, FolderNumber)>,
     since: Instant,
     emit: E,
 }
@@ -357,6 +382,7 @@ impl<E: FnMut(Batch) -> bool> Batcher<E> {
             progress: progress.clone(),
             findings: Vec::new(),
             volumes: Vec::new(),
+            folders: std::mem::take(&mut self.folders),
             flushed_at: Instant::now(),
             end,
         });
@@ -367,16 +393,18 @@ impl<E: FnMut(Batch) -> bool> Batcher<E> {
 
 /// Visits directories breadth first, holding one open at a time. Symlinks are
 /// counted and never followed, so links cannot create cycles.
-fn traverse(
+pub(crate) fn traverse(
     generation: Generation,
     root: &Path,
     limits: Limits,
+    watcher: Option<&dyn Watcher>,
     is_cancelled: impl Fn() -> bool,
     emit: impl FnMut(Batch) -> bool,
 ) {
     let mut batcher = Batcher {
         generation,
         observations: Vec::new(),
+        folders: Vec::new(),
         since: Instant::now(),
         emit,
     };
@@ -386,6 +414,11 @@ fn traverse(
     while let Some((directory, depth)) = waiting.pop_front() {
         if is_cancelled() {
             return;
+        }
+        if let Some(watcher) = watcher {
+            let number = watcher.watch(&directory);
+            let folder = number.map(|number| (directory.clone(), number));
+            batcher.folders.extend(folder);
         }
         let entries = match open_directory(&directory) {
             Ok(entries) => entries,
@@ -416,8 +449,15 @@ fn traverse(
             }
             match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
                 Ok((entry, kind)) if kind.is_file() => {
+                    if is_ours(&entry.file_name()) {
+                        continue;
+                    }
+                    let metadata = match entry.metadata() {
+                        // It was deleted since it was listed.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        metadata => metadata.ok(),
+                    };
                     progress.files += 1;
-                    let metadata = entry.metadata().ok();
                     batcher
                         .observations
                         .push(observation(entry.path(), metadata.as_ref()));
@@ -443,8 +483,18 @@ fn traverse(
 /// Whether macOS made this file for itself. On volumes that cannot store extended
 /// attributes, such as the exFAT of camera cards, it writes a `._IMG_1.JPG` beside
 /// each `IMG_1.JPG`. That is no picture, whatever its name says.
-fn is_bookkeeping(name: &OsStr) -> bool {
+pub(crate) fn is_bookkeeping(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b"._") || name == ".DS_Store"
+}
+
+/// Whether this app wrote the file: a workspace, one that is just being saved, or a stored
+/// preview. In a folder that is watched, each save would otherwise add the workspace to
+/// itself, and a home folder would fill with the previews of what it shows.
+pub(crate) fn is_ours(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    Path::new(name).extension() == Some(OsStr::new("vmanager"))
+        || bytes.starts_with(b".vmanager-") && bytes.ends_with(b".tmp")
+        || cache::is_entry(name)
 }
 
 /// Reads the folder, then reports on the known files and what is new.
@@ -453,14 +503,19 @@ fn answer(
     root: Option<&Path>,
     limits: Limits,
     questions: Questions,
+    watcher: Option<&dyn Watcher>,
     is_cancelled: impl Fn() -> bool,
     mut send: impl FnMut(Batch) -> bool,
 ) {
     let Questions { known, mut volumes } = questions;
-    let mut observed = Vec::new();
+    let (mut observed, mut folders) = (Vec::new(), Vec::new());
+    if let Some(watcher) = watcher {
+        folders = live::watch_known(watcher, root, &known);
+    }
     let mut last = None;
     let collect = |mut batch: Batch| {
         observed.append(&mut batch.observations);
+        folders.append(&mut batch.folders);
         if batch.end.is_some() {
             last = Some(batch);
             return true;
@@ -468,7 +523,7 @@ fn answer(
         send(batch)
     };
     if let Some(root) = root {
-        traverse(generation, root, limits, &is_cancelled, collect);
+        traverse(generation, root, limits, watcher, &is_cancelled, collect);
         if last.is_none() {
             return;
         }
@@ -477,16 +532,18 @@ fn answer(
         Some(batch) => (batch.progress, batch.end),
         None => (Progress::default(), Some(ScanEnd::Exhausted)),
     };
-    let Some((findings, new)) = survey::compare(known, observed, &mut volumes, is_cancelled) else {
+    let compared = survey::compare(known, observed, &mut volumes, is_cancelled, Scope::Whole);
+    let Some((findings, new)) = compared else {
         return;
     };
-    let mut batch = |findings, observations, volumes, end| {
+    let mut batch = |findings, observations, volumes, folders, end| {
         send(Batch {
             generation,
             observations,
             progress: progress.clone(),
             findings,
             volumes,
+            folders,
             flushed_at: Instant::now(),
             end,
         })
@@ -495,17 +552,17 @@ fn answer(
     // Known files come first, so that new ones are placed around all of them.
     while findings.len() > 0 {
         let some = findings.by_ref().take(BATCH_SIZE).collect();
-        if !batch(some, Vec::new(), Vec::new(), None) {
+        if !batch(some, Vec::new(), Vec::new(), Vec::new(), None) {
             return;
         }
     }
     while new.len() > 0 {
         let some = new.by_ref().take(BATCH_SIZE).collect();
-        if !batch(Vec::new(), some, Vec::new(), None) {
+        if !batch(Vec::new(), some, Vec::new(), Vec::new(), None) {
             return;
         }
     }
-    batch(Vec::new(), Vec::new(), volumes, end);
+    batch(Vec::new(), Vec::new(), volumes, folders, end);
 }
 
 /// Opens a directory unless its final component is a symlink. The check and the
@@ -660,6 +717,7 @@ mod tests {
                 request.generation,
                 request.root.as_deref().unwrap(),
                 request.limits,
+                None,
                 || false,
                 |mut batch| {
                     batch.end = None;
@@ -739,6 +797,7 @@ mod tests {
                 Generation(1),
                 root,
                 LIMITS,
+                None,
                 || checks.replace(checks.get() + 1) == allowed,
                 |_| panic!("a cancelled traversal delivers nothing"),
             );

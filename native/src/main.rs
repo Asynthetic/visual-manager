@@ -1,7 +1,9 @@
-// Each platform has its own media crate with the same functions and types. The
-// other modules know both under this name.
+// Each platform has its own crates for photos and videos with the same functions
+// and types. The other modules know both under these names.
 #[cfg(target_os = "linux")]
 extern crate visual_manager_media_linux as visual_manager_media;
+#[cfg(target_os = "linux")]
+extern crate visual_manager_video_linux as visual_manager_video;
 
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod browse;
@@ -12,6 +14,8 @@ mod compare;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod events;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod files;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod find;
@@ -21,6 +25,8 @@ mod inspect;
 mod journey;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod launch;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod live;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod loader;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

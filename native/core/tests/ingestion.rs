@@ -387,6 +387,7 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
         progress: held.progress.clone(),
         findings: Vec::new(),
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end: None,
     };
@@ -419,6 +420,7 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
         progress: Progress::default(),
         findings: Vec::new(),
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end: Some(ScanEnd::EntryLimit),
     };
@@ -433,6 +435,7 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
         progress: batch.progress.clone(),
         findings: Vec::new(),
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end: None,
     };
@@ -458,4 +461,25 @@ fn files_that_macos_makes_for_itself_are_left_out() {
         .collect();
     assert_eq!(names, [".DS_Store.jpg", ".hidden.jpg", "IMG_1.JPG"]);
     assert_eq!((progress.files, progress.errors), (3, 0));
+}
+
+/// Saving into the folder that is shown must not add the workspace to its own canvas.
+#[test]
+fn workspaces_and_unfinished_saves_are_no_media() {
+    let fixture = Fixture::new();
+    let photo = fixture.file("a.jpg");
+    fixture.file("a.vmanager");
+    fixture.file("deeper/b.vmanager");
+    fixture.file(".vmanager-0123456789abcdef-0.tmp");
+    // A home folder contains the previews that are stored while it is on screen.
+    fixture.file(".cache/previews/00112233445566778899aabbccddeeff-128.preview");
+    fixture.file(".cache/previews/4711-1700000000000000000-0.partial");
+    let other = fixture.file("a.tmp");
+    let (preview, partial) = (fixture.file("a.preview"), fixture.file("a.partial"));
+    // Whatever its name says, a folder is no workspace.
+    let inside = fixture.file("c.vmanager/c.jpg");
+    let (all, progress, _) = scan(&fixture.0, LIMITS);
+    let shown = [&*photo, &*other, &*preview, &*partial, &*inside];
+    assert_eq!(paths(&all), BTreeSet::from(shown));
+    assert_eq!(progress.files, 5);
 }

@@ -1,0 +1,22 @@
+[package]
+name = "visual-manager-matroska-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+visual-manager-matroska = { path = ".." }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+debug = 1
+panic = "abort"
+
+# Not part of any other build.
+[workspace]

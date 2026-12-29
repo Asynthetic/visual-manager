@@ -146,6 +146,13 @@ impl Inspector {
         self.needed = self.file.is_some();
     }
 
+    /// Like [`Self::recheck`], if the file is one of these.
+    pub fn recheck_of(&mut self, assets: &[AssetId]) {
+        if self.file.as_ref().is_some_and(|it| assets.contains(&it.0)) {
+            self.recheck();
+        }
+    }
+
     fn cancel(&mut self) {
         for read in &self.running {
             read.cancelled.store(true, Ordering::Relaxed);
@@ -167,6 +174,10 @@ fn explain(error: MediaError, path: &Path) -> &'static str {
         MediaError::Unsupported if pictures::is_raw(path) => {
             "This RAW file has no embedded preview that can be shown, and RAW images are \
              not developed."
+        }
+        MediaError::Unsupported if pictures::is_video(path) && cfg!(target_os = "linux") => {
+            "No picture can be shown for this video. Its format may not be supported, or \
+             the FFmpeg libraries are missing."
         }
         MediaError::Unsupported => "No picture can be shown for this kind of file.",
         MediaError::Corrupt => "The file is damaged or not complete.",
@@ -237,6 +248,7 @@ impl WorkspaceView {
                     Absence::Disconnected => "The disk of this file is not connected.",
                     Absence::Denied => "There is no permission to read this file.",
                     Absence::Unknown => "The file cannot be read at the moment.",
+                    Absence::Replaced => "Another file is in its place.",
                 });
                 None
             }
@@ -353,6 +365,16 @@ mod tests {
         details::{Origin, Shot},
         identity::{Catalog, Locator, Observation, Reconciled},
     };
+
+    #[test]
+    fn a_video_without_a_picture_says_what_may_be_missing() {
+        let explain = |name: &str| explain(MediaError::Unsupported, name.as_ref());
+        let general = "No picture can be shown for this kind of file.";
+        assert_eq!(explain("a.png"), general);
+        // Apple's frameworks are always there.
+        let is_named = explain("a.mp4").contains("FFmpeg");
+        assert_eq!(is_named, cfg!(target_os = "linux"));
+    }
 
     fn assets(count: usize) -> Vec<AssetId> {
         let mut catalog = Catalog::default();
@@ -480,6 +502,18 @@ mod tests {
         assert_eq!(inspector.state, State::Reading);
         inspector.finish(read.ticket, Ok(details(3)));
         assert_eq!(inspector.state, State::Known(Box::new(details(3))));
+    }
+
+    #[test]
+    fn a_check_of_other_files_does_not_read_this_one_again() {
+        let ids = assets(2);
+        let mut inspector = Inspector::default();
+        let read = inspector.follow(file(ids[0]), None).unwrap();
+        inspector.finish(read.ticket, Ok(details(1)));
+        inspector.recheck_of(&ids[1..]);
+        assert!(inspector.follow(file(ids[0]), None).is_none());
+        inspector.recheck_of(&ids);
+        assert!(inspector.follow(file(ids[0]), None).is_some());
     }
 
     #[test]

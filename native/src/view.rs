@@ -3,7 +3,10 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -16,12 +19,13 @@ use visual_manager_core::{
     canvas::{Canvas, Hint, Side},
     density::Plan,
     discovery::{self, Discovery, Poll, Progress, QUEUE_BATCHES, ScanEnd},
+    evidence,
     geometry::{Point, Rect, Turn},
     identity::{AssetId, Locator},
-    previews::{Demand, Failure, JobId, Outcome, Previews, Shown},
+    previews::{Demand, Failure, JobId, Outcome, Previews, Shown, Subject},
     scene::ObjectId,
     survey::{Absence, Known},
-    workspace::{Filter, Ingestion, Presence, Sheet, Workspace},
+    workspace::{Applied, Filter, Ingestion, Presence, Sheet, Workspace},
 };
 
 use crate::{
@@ -37,6 +41,7 @@ use crate::{
     files::{self, Files, Ready},
     find::Find,
     inspect::Inspector,
+    live::Live,
     loader::{self, Batch, Image, LIMITS},
     platform::{OPEN_SHORTCUT, UNANSWERED},
     playback::Playback,
@@ -44,13 +49,13 @@ use crate::{
     trace::Trace,
 };
 
-const DISCOVERY_LIMITS: discovery::Limits = discovery::Limits {
+pub const DISCOVERY_LIMITS: discovery::Limits = discovery::Limits {
     max_entries: 100_000,
     max_depth: 16,
 };
 /// Interval between checks for discovered files. Each check takes at most one
 /// full queue, which bounds the work added to a frame.
-const INGEST_INTERVAL: Duration = Duration::from_millis(16);
+pub const INGEST_INTERVAL: Duration = Duration::from_millis(16);
 /// How long a folder may take to answer before the window says what may be wrong.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Objects with a longest side of fewer physical pixels are drawn as plain tiles.
@@ -100,6 +105,13 @@ pub struct WorkspaceView {
     cleared: Option<String>,
     /// Files in the open folder that may have a preview, by their extension.
     images: HashSet<AssetId>,
+    /// Pictures whose size is known, but not whether their file is the right one: the
+    /// last survey has not seen it, or not as it is now, or has doubts about its disk.
+    early: HashSet<Shown>,
+    /// Reads what some files contain, to recognize their disk the next time.
+    pub sampling: Option<Reading>,
+    /// The survey that has just ended found files that the user has to decide about.
+    pub unsure: bool,
     pub previews: Previews<Image, Shown>,
     /// Something was shown turned since the workspace was opened.
     any_turned: bool,
@@ -111,11 +123,27 @@ pub struct WorkspaceView {
     _ingesting: Option<Task<()>>,
     /// Looks for more previews to load when none has returned for a while.
     retry: Option<Task<()>>,
+    /// Looks again at files that keep changing, and when.
+    nap: Option<(Instant, Task<()>)>,
+    /// What the system reports about the files.
+    pub live: Live,
     /// Running batches of several jobs.
     batches: Vec<Arc<Batch>>,
     /// Waits to take back what a slow batch has not begun.
     overdue: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
+}
+
+/// Reads until it is dropped. A read that hangs has to return first.
+pub struct Reading {
+    pub cancelled: Arc<AtomicBool>,
+    pub _task: Task<()>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 impl WorkspaceView {
@@ -147,6 +175,9 @@ impl WorkspaceView {
             notice: None,
             cleared: None,
             images: HashSet::new(),
+            early: HashSet::new(),
+            sampling: None,
+            unsure: false,
             previews: Previews::new(LIMITS),
             any_turned: false,
             cache: Arc::new(loader::cache()),
@@ -155,6 +186,8 @@ impl WorkspaceView {
             focus,
             _ingesting: None,
             retry: None,
+            nap: None,
+            live: Live::default(),
             batches: Vec::new(),
             overdue: None,
             _subscriptions: [
@@ -176,6 +209,7 @@ impl WorkspaceView {
                         // Files may have been edited in another app.
                         view.previews.recheck();
                         view.inspector.recheck();
+                        view.look_for_lost_files();
                     }
                     cx.notify();
                 }),
@@ -212,11 +246,17 @@ impl WorkspaceView {
     fn stop(&mut self) {
         self.playback.stop();
         self.discovery.stop();
+        self.discovery.watch_with(None);
+        self.live.stop();
         self.images.clear();
+        self.early.clear();
+        self.sampling = None;
+        self.unsure = false;
         self.previews.clear();
         self.inspector.reset();
         self.any_turned = false;
         self.retry = None;
+        self.nap = None;
         self.overdue = None;
     }
 
@@ -243,9 +283,12 @@ impl WorkspaceView {
         let directory = std::path::absolute(&directory).unwrap_or(directory);
         let locator = Locator::new(directory.clone());
         self.turn_over(locator.display_name().into_owned());
+        let watcher = (self.live.start)();
+        self.discovery.watch_with(watcher.clone());
         match self.discovery.start(directory.clone(), DISCOVERY_LIMITS) {
             Ok(generation) => {
                 self.workspace.begin(generation, directory);
+                self.follow_files(watcher, cx);
                 self.listen(cx);
             }
             Err(error) => {
@@ -278,16 +321,22 @@ impl WorkspaceView {
     }
 
     /// Finds out what has become of the files, and which ones are new.
-    fn survey(&mut self, known: Vec<Known>, cx: &mut Context<Self>) {
+    pub fn survey(&mut self, known: Vec<Known>, cx: &mut Context<Self>) {
+        self.sampling = None;
+        self.unsure = false;
         let root = self.workspace.root().filter(|root| root.scan);
         let root = root.map(|root| root.path.clone());
         let volumes = self.workspace.volumes().to_vec();
+        // The folders may be others than the last time.
+        let watcher = (self.live.start)();
+        self.discovery.watch_with(watcher.clone());
         let survey = self
             .discovery
             .survey(root, DISCOVERY_LIMITS, known, volumes);
         match survey {
             Ok(generation) => {
                 self.workspace.resume(generation);
+                self.follow_files(watcher, cx);
                 self.listen(cx);
             }
             Err(error) => self.notice = Some(format!("Could not look for the files: {error}")),
@@ -310,7 +359,7 @@ impl WorkspaceView {
 
     /// Applies what has been discovered since the last call and returns whether
     /// to keep checking.
-    fn ingest(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn ingest(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(trace) = &mut self.trace {
             trace.tick();
         }
@@ -318,10 +367,11 @@ impl WorkspaceView {
         for _ in 0..QUEUE_BATCHES {
             match self.discovery.poll() {
                 Poll::Batch(batch) => {
+                    let is_last = batch.end.is_some();
                     if let Some(applied) = self.workspace.apply(batch) {
-                        self.collect_images(applied.added);
-                        if !applied.changed.is_empty() {
-                            self.recheck(applied.changed);
+                        self.take_over(applied);
+                        if is_last {
+                            self.surveyed(cx);
                         }
                         cx.notify();
                     }
@@ -338,6 +388,68 @@ impl WorkspaceView {
             Some(trace) => trace.applied(self.workspace.catalog().len(), running),
             None => running,
         }
+    }
+
+    pub fn take_over(&mut self, applied: Applied) {
+        self.collect_images(applied.added);
+        self.learn_early();
+        if !applied.changed.is_empty() {
+            self.recheck(applied.changed);
+        }
+    }
+
+    /// Everything is known that the last look at the files could find out.
+    fn surveyed(&mut self, cx: &mut Context<Self>) {
+        // These have changed between their picture and the survey.
+        let is_there = |asset| self.workspace.presence(asset) == Some(Presence::Found);
+        let early = self.early.iter().map(|shown| shown.asset);
+        let changed: Vec<_> = early.filter(|&asset| is_there(asset)).collect();
+        if !changed.is_empty() {
+            self.recheck(changed);
+        }
+        self.unsure = self.workspace.doubts().is_some();
+        self.sample_contents(cx);
+    }
+
+    /// Learns what a few files of each disk contain. Never while a survey runs, and
+    /// saving does not wait for it.
+    pub fn sample_contents(&mut self, cx: &mut Context<Self>) {
+        self.sampling = None;
+        let files = self.workspace.unsampled();
+        if files.is_empty() {
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let is_cancelled = {
+            let cancelled = cancelled.clone();
+            move || cancelled.load(Ordering::Relaxed)
+        };
+        let work = cx
+            .background_executor()
+            .spawn(async move { evidence::read_all(files, is_cancelled) });
+        let task = cx.spawn(async move |view, cx| {
+            let contents = work.await;
+            let _ = view.update(cx, |view, _| {
+                view.sampling = None;
+                view.workspace.learn_contents(contents);
+            });
+        });
+        self.sampling = Some(Reading {
+            cancelled,
+            _task: task,
+        });
+    }
+
+    /// Takes the files that the last survey held back, because the user agrees.
+    pub fn use_files(&mut self, cx: &mut Context<Self>) {
+        let applied = self.workspace.accept();
+        self.collect_images(applied.added);
+        self.learn_early();
+        self.recheck(applied.changed);
+        self.sample_contents(cx);
+        // Files on other disks may be a question of their own.
+        self.unsure = self.workspace.doubts().is_some();
+        cx.notify();
     }
 
     /// Notices a folder that does not answer. The system call that opens it waits
@@ -373,15 +485,25 @@ impl WorkspaceView {
         for asset in &changed {
             self.images.remove(asset);
         }
+        self.previews.recheck_files(changed.iter().copied());
+        self.inspector.recheck_of(&changed);
         self.collect_images(changed);
-        self.previews.recheck();
-        self.inspector.recheck();
     }
 
     /// Whether an asset may have a preview.
     fn has_picture(&self, asset: AssetId) -> bool {
         self.images.contains(&asset)
             && !matches!(self.workspace.presence(asset), Some(Presence::Absent(_)))
+    }
+
+    /// What to paint for an object of this size on screen, if there is anything. That
+    /// of a file that went away stays in memory, but showing it would hide the loss.
+    pub fn picture(&mut self, object: ObjectId, pixels: f64) -> Option<Image> {
+        let shown = self.shown(object)?;
+        if let Some(Presence::Absent(_)) = self.workspace.presence(shown.asset) {
+            return None;
+        }
+        self.previews.paint(shown, pixels).cloned()
     }
 
     /// Asks for previews of what a frame shows, then for what lies around it.
@@ -486,7 +608,7 @@ impl WorkspaceView {
     }
 
     /// Starts as many jobs as the limits allow.
-    fn load_previews(&mut self, cx: &mut Context<Self>) {
+    pub fn load_previews(&mut self, cx: &mut Context<Self>) {
         loop {
             let mut jobs = Vec::new();
             for job in self.previews.dispatch_batch() {
@@ -556,6 +678,31 @@ impl WorkspaceView {
                 });
             }));
         }
+        self.sleep(cx);
+    }
+
+    /// Wakes up when the first of the files that keep changing is due.
+    fn sleep(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.previews.wakes_at() else {
+            return;
+        };
+        if self.nap.as_ref().is_some_and(|(until, _)| *until <= at) {
+            return;
+        }
+        let rest = at.saturating_duration_since(Instant::now());
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(rest).await;
+            let _ = view.update(cx, |view, cx| view.wake(at, cx));
+        });
+        self.nap = Some((at, task));
+    }
+
+    /// Looks again at the files that were due `at` a moment that has come, and at those
+    /// that have become due since. One at a time, many files would take long.
+    fn wake(&mut self, at: Instant, cx: &mut Context<Self>) {
+        self.nap = None;
+        self.previews.wake(at.max(Instant::now()));
+        self.load_previews(cx);
     }
 
     fn finish_batch(&mut self, batch: &Batch, cx: &mut Context<Self>) {
@@ -573,16 +720,54 @@ impl WorkspaceView {
     ) {
         let probed = matches!(outcome, Outcome::Probed(_) | Outcome::Found { .. });
         let changed = self.previews.complete(id, outcome);
-        if changed
-            && probed
-            && let Some(source) = self.previews.source(shown)
-        {
+        // What was seen of the file earlier counts for all its objects, which may have been
+        // turned since. The job may have been the check that it waits for.
+        let is_early = shown.siblings().any(|it| self.early.contains(&it));
+        if changed && probed || is_early {
+            // Another disk may be in the place of the right one, also since the last
+            // survey. Its pictures must not shape anything that is saved.
+            match self.is_surveyed(shown) {
+                true => self.learn_size(shown),
+                false => drop(self.early.insert(shown)),
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn learn_size(&mut self, shown: Shown) {
+        for sibling in shown.siblings() {
+            self.early.remove(&sibling);
+        }
+        if let Some(source) = self.previews.source(shown) {
             let (width, height) = (source.width, source.height);
             self.workspace
                 .learn_size(&mut self.canvas, shown.asset, width, height);
         }
-        if changed {
-            cx.notify();
+    }
+
+    /// Whether a picture came from the very file that the last survey has found, and the
+    /// disk of that file is not in doubt. If the file has to be checked again, the
+    /// picture may be one of another disk that was there before.
+    fn is_surveyed(&self, shown: Shown) -> bool {
+        let source = self.previews.source(shown);
+        let revision = self.workspace.revision(shown.asset);
+        self.workspace.presence(shown.asset) == Some(Presence::Found)
+            && !self.workspace.is_unconfirmed(shown.asset)
+            && self.previews.is_checked(shown)
+            && source.is_some_and(|source| {
+                revision.is_none_or(|it| evidence::is_as_seen(&source.fingerprint, &it))
+            })
+    }
+
+    /// Learns the sizes of pictures that were there before the survey, if it has found
+    /// the very files that they came from.
+    fn learn_early(&mut self) {
+        let is_right = |shown: &&Shown| self.is_surveyed(**shown);
+        let right: Vec<_> = self.early.iter().filter(is_right).copied().collect();
+        for shown in right {
+            self.learn_size(shown);
         }
     }
 
@@ -610,7 +795,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn status(&self) -> String {
+    pub fn status(&self) -> String {
         if let Some(notice) = self.notice.as_ref().or(self.cleared.as_ref()) {
             return notice.clone();
         }
@@ -646,17 +831,36 @@ impl WorkspaceView {
             (Absence::Disconnected, "on a disk that is not connected"),
             (Absence::Denied, "without permission to read"),
             (Absence::Unknown, "that cannot be read"),
+            (Absence::Replaced, "replaced by other files"),
         ] {
             if let Some(count) = absences.get(&absence) {
                 status.push_str(&format!(" · {count} {reason}"));
             }
         }
-        match self.workspace.exchanged() {
+        // The others are there, but share nothing with the saved ones but the name.
+        let held = absences.get(&Absence::Replaced).copied().unwrap_or(0);
+        match self.workspace.exchanged() - held {
             0 => {}
             count => status.push_str(&format!(
                 " · {} replaced since this was saved",
                 plural(count, "file")
             )),
+        }
+        match self.workspace.left_out() {
+            0 => {}
+            new => status.push_str(&format!(" · {} left out", plural(new, "new file"))),
+        }
+        // Nothing is learned about them meanwhile, even after "Not Now".
+        match self.workspace.unconfirmed() {
+            0 => {}
+            count => status.push_str(&format!(" · {count} on a disk that is not confirmed")),
+        }
+        // A look while the window is open finds them without a question.
+        if self.live.is_watching() && self.workspace.is_in_doubt() {
+            status.push_str(" · Ctrl+R asks about them");
+        }
+        if let Some(remark) = self.live.remark() {
+            status.push_str(&format!(" · {remark} (Ctrl+R looks again)"));
         }
         if self.is_saving() {
             status.push_str(" · Saving…");
@@ -695,6 +899,7 @@ impl WorkspaceView {
             observations: (0..objects).map(observation).collect(),
             findings: Vec::new(),
             volumes: Vec::new(),
+            folders: Vec::new(),
             progress: Progress::default(),
             flushed_at: std::time::Instant::now(),
             end: Some(ScanEnd::Exhausted),
@@ -712,10 +917,17 @@ impl WorkspaceView {
         Some(self.workspace.scene().get(object)?.payload.shown())
     }
 
-    /// Size of the media the way that an object shows it, once known.
+    /// Size of the media the way that an object shows it, once known. If the file was
+    /// edited since the last survey, only its picture says so.
     pub fn pixels(&self, object: ObjectId) -> Option<(u32, u32)> {
         let shown = self.shown(object)?;
-        Some(shown.turn.sides(self.workspace.pixels(shown.asset)?))
+        let asset = shown.asset;
+        let is_absent = matches!(self.workspace.presence(asset), Some(Presence::Absent(_)));
+        let source = self.previews.source(shown).filter(|_| !is_absent);
+        let size = source.map(|source| (source.width, source.height));
+        let size = size.filter(|&(width, height)| width > 0 && height > 0);
+        let size = size.or_else(|| self.workspace.pixels(asset));
+        Some(shown.turn.sides(size?))
     }
 
     /// Why an object has no preview, unless it may still get one.
@@ -727,6 +939,7 @@ impl WorkspaceView {
                 Absence::Disconnected => "disk not connected",
                 Absence::Denied => "no permission",
                 Absence::Unknown => "unreadable",
+                Absence::Replaced => "another file",
             });
         }
         let failure = match self.images.contains(&asset) {
@@ -1207,6 +1420,9 @@ impl Drop for WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.attend(window, cx);
+        if std::mem::take(&mut self.unsure) {
+            cx.defer_in(window, Self::question_files);
+        }
         self.follow_comparison();
         self.follow_video(window, cx);
         self.inspect(cx);
@@ -1321,7 +1537,7 @@ impl Render for WorkspaceView {
     }
 }
 
-fn plural(count: usize, noun: &str) -> String {
+pub fn plural(count: usize, noun: &str) -> String {
     match count {
         1 => format!("1 {noun}"),
         _ => format!("{count} {noun}s"),
@@ -1354,6 +1570,7 @@ fn summary(progress: &Progress) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::loader::raw_files;
     use gpui::{
         Entity, Modifiers, PinchEvent, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
         point, size,
@@ -1369,8 +1586,10 @@ pub mod tests {
         time::Instant,
     };
     use visual_manager_core::{
-        layout,
+        document, layout,
         previews::{Job, Limits, TIERS},
+        store::{self, Replace},
+        survey::{self, Finding},
     };
 
     /// Enough files to need several ingestion ticks.
@@ -1813,6 +2032,398 @@ pub mod tests {
         })
     }
 
+    /// The picture is there before anybody has looked whether the disk is the right one.
+    #[gpui::test]
+    fn a_picture_from_another_disk_shapes_nothing(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let media = place.0.join("media");
+        fs::create_dir(&media).unwrap();
+        let picture = |path: &str| {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            fs::copy(source, media.join("a.png")).unwrap();
+        };
+        picture("../public/fixtures/mock-image.png");
+        fs::write(media.join("b.txt"), "b").unwrap();
+        fs::write(media.join("c.txt"), "c").unwrap();
+        let mut workspace = Workspace::default();
+        let mut discovery = Discovery::default();
+        let generation = discovery.start(media.clone(), DISCOVERY_LIMITS).unwrap();
+        workspace.begin(generation, media.clone());
+        while matches!(workspace.ingestion(), Ingestion::Running(_)) {
+            if let Poll::Batch(batch) = discovery.poll() {
+                workspace.apply(batch);
+            }
+        }
+        // Nobody has seen the picture yet.
+        let saved = workspace.snapshot(Canvas::default().looks_at());
+        assert!(!saved.objects[0].settled);
+        let file = place.0.join("a.vmanager");
+        store::save(&saved, &file, Replace::Nothing).unwrap();
+
+        let shape = |view: &Entity<WorkspaceView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let now = view
+                    .workspace
+                    .snapshot(view.workspace.looks_at(&view.canvas));
+                (now.objects[0], now.assets[0].pixels)
+            })
+        };
+        {
+            let (view, cx) = open_view(Some(file.clone()), cx);
+            cx.run_until_parked();
+            settle(&view, cx);
+            let (object, pixels) = shape(&view, cx);
+            assert_eq!((object.settled, pixels), (true, Some((640, 360))));
+        }
+
+        picture("media-linux/tests/adam7.png");
+        fs::write(media.join("b.txt"), "another b").unwrap();
+        fs::write(media.join("c.txt"), "another c").unwrap();
+        let (view, cx) = open_view(Some(file), cx);
+        cx.run_until_parked();
+        let is_early = view.read_with(cx, |view, _| {
+            let shown = view.workspace.scene().objects()[0].payload.shown();
+            view.previews.source(shown).is_some()
+        });
+        assert!(is_early, "or this shows nothing");
+        settle(&view, cx);
+        assert_eq!(shape(&view, cx), (saved.objects[0], None));
+
+        cx.simulate_prompt_answer("Use These Files");
+        cx.run_until_parked();
+        settle(&view, cx);
+        let (object, pixels) = shape(&view, cx);
+        assert!(object.settled && pixels.is_some_and(|size| size != (640, 360)));
+    }
+
+    /// The check may end after the survey, and then finds nothing new.
+    #[gpui::test]
+    fn a_picture_that_is_checked_again_during_the_survey_is_learned_all_the_same(
+        cx: &mut TestAppContext,
+    ) {
+        let place = Fixture::new(0);
+        place.image("a.png");
+        let path = place.0.join("a.png");
+        let (view, cx) = open_view(Some(place.0.clone()), cx);
+        settle(&view, cx);
+        let mut saved = view.read_with(cx, |view, _| {
+            view.workspace.snapshot(Canvas::default().looks_at())
+        });
+        // Nobody has seen the picture yet.
+        saved.assets[0].pixels = None;
+        saved.objects[0].settled = false;
+        let elsewhere = Fixture::new(0);
+        let file = elsewhere.0.join("a.vmanager");
+        store::save(&saved, &file, Replace::Nothing).unwrap();
+
+        let (view, cx) = open_view(Some(file), cx);
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.early.len(), 1, "or this shows nothing");
+            view.previews.recheck();
+            while matches!(view.workspace.ingestion(), Ingestion::Running(_)) {
+                view.ingest(cx);
+            }
+        });
+        assert_eq!(saved_shape(&view, &path, cx).1, None);
+        settle(&view, cx);
+        let (object, pixels) = saved_shape(&view, &path, cx);
+        assert_eq!((object.settled, pixels), (true, Some((640, 360))));
+        assert!(view.read_with(cx, |view, _| view.early.is_empty()));
+    }
+
+    /// The object that shows the file at `path`. A folder lists its files in any order.
+    fn object_at(workspace: &Workspace, path: &Path) -> ObjectId {
+        let is_it = |id: &ObjectId| (workspace.locator(*id)).is_some_and(|at| at.as_path() == path);
+        let mut objects = workspace.scene().objects().iter().map(|object| object.id);
+        objects.find(is_it).unwrap()
+    }
+
+    /// What is saved about the picture at `path`: its object and its size.
+    fn saved_shape(
+        view: &Entity<WorkspaceView>,
+        path: &Path,
+        cx: &mut VisualTestContext,
+    ) -> (document::Object, Option<(u32, u32)>) {
+        view.read_with(cx, |view, _| {
+            let view = &view.workspace;
+            let now = view.snapshot(Canvas::default().looks_at());
+            let is_it = |asset: &&document::Asset| asset.locator.as_path() == path;
+            let asset = now.assets.iter().find(is_it).unwrap();
+            let shows_it = |object: &&document::Object| object.asset == asset.key;
+            (*now.objects.iter().find(shows_it).unwrap(), asset.pixels)
+        })
+    }
+
+    /// Looks at the files again, as Ctrl+R does.
+    fn look_again(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            view.survey(view.workspace.known(), cx);
+        });
+        settle(view, cx);
+    }
+
+    /// Nobody has looked at the picture before the card is changed.
+    #[gpui::test]
+    fn a_card_that_is_changed_while_it_is_open_shapes_nothing(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let media = place.0.join("media");
+        fs::create_dir(&media).unwrap();
+        let last = media.join("z.png");
+        let picture = |path: &str| {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            fs::copy(source, &last).unwrap();
+        };
+        let others = |longer: usize| {
+            for index in 0..600 {
+                let path = media.join(format!("{index:03}.txt"));
+                fs::write(path, "x".repeat(index + longer)).unwrap();
+            }
+        };
+        picture("../public/fixtures/mock-image.png");
+        others(1);
+        let (view, cx) = open_view(Some(media.clone()), cx);
+        settle(&view, cx);
+        let unseen = saved_shape(&view, &last, cx);
+        assert_eq!((unseen.0.settled, unseen.1), (false, None));
+
+        picture("media-linux/tests/adam7.png");
+        others(1_001);
+        // The window comes back to the front, and the user looks at the picture.
+        let shown = view.update(cx, |view, cx| {
+            view.previews.recheck();
+            view.canvas.look_from(unseen.0.bounds.origin, 1.0);
+            cx.notify();
+            let objects = view.workspace.scene().objects();
+            let id = object_at(&view.workspace, &last);
+            let shown = objects.iter().find(|object| object.id == id).unwrap();
+            shown.payload.shown()
+        });
+        settle(&view, cx);
+        let is_there = view.read_with(cx, |view, _| view.previews.source(shown).is_some());
+        assert!(is_there, "or this shows nothing");
+        assert_eq!(saved_shape(&view, &last, cx), unseen);
+        look_again(&view, cx);
+        cx.simulate_prompt_answer("Not Now");
+        cx.run_until_parked();
+        assert_eq!(saved_shape(&view, &last, cx), unseen);
+
+        // The first card is back.
+        picture("../public/fixtures/mock-image.png");
+        others(1);
+        look_again(&view, cx);
+        let (object, pixels) = saved_shape(&view, &last, cx);
+        assert_eq!((object.settled, pixels), (true, Some((640, 360))));
+    }
+
+    /// It has the size and the time of the right one, which is all that is known of it.
+    #[gpui::test]
+    fn a_picture_that_fits_on_a_disk_in_doubt_shapes_nothing_until_the_user_agrees(
+        cx: &mut TestAppContext,
+    ) {
+        for agrees in [false, true] {
+            let place = Fixture::new(0);
+            let media = place.0.join("media");
+            fs::create_dir(&media).unwrap();
+            let last = media.join("z.png");
+            let read = |path: &str| {
+                let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+                fs::read(source).unwrap()
+            };
+            let right = read("../public/fixtures/mock-image.png");
+            let mut other = read("media-linux/tests/adam7.png");
+            other.resize(right.len(), 0);
+            let time = std::time::UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_700);
+            let picture = |bytes: &[u8]| {
+                fs::write(&last, bytes).unwrap();
+                let file = fs::File::options().write(true).open(&last).unwrap();
+                file.set_modified(time).unwrap();
+            };
+            // So many that the contents of the picture are not taken.
+            let others = |longer: usize| {
+                for index in 0..600 {
+                    let path = media.join(format!("{index:03}.txt"));
+                    fs::write(path, "x".repeat(index + longer)).unwrap();
+                }
+            };
+            picture(&right);
+            others(1);
+            let (view, cx) = open_view(Some(media.clone()), cx);
+            settle(&view, cx);
+            let unseen = saved_shape(&view, &last, cx);
+            assert_eq!((unseen.0.settled, unseen.1), (false, None));
+
+            picture(&other);
+            others(1_001);
+            look_again(&view, cx);
+            cx.simulate_prompt_answer("Not Now");
+            cx.run_until_parked();
+            let shown = view.update(cx, |view, cx| {
+                view.canvas.look_from(unseen.0.bounds.origin, 1.0);
+                cx.notify();
+                object_at(&view.workspace, &last)
+            });
+            settle(&view, cx);
+            let pixels = view.read_with(cx, |view, _| view.pixels(shown));
+            assert_eq!(pixels, Some((32, 24)), "or this shows nothing");
+            assert_eq!(saved_shape(&view, &last, cx), unseen);
+
+            let expected = if agrees {
+                look_again(&view, cx);
+                assert_eq!(saved_shape(&view, &last, cx), unseen);
+                cx.simulate_prompt_answer("Use These Files");
+                cx.run_until_parked();
+                (32, 24)
+            } else {
+                picture(&right);
+                others(1);
+                look_again(&view, cx);
+                (640, 360)
+            };
+            let (object, pixels) = saved_shape(&view, &last, cx);
+            assert_eq!((object.settled, pixels), (true, Some(expected)));
+            let shape = object.bounds.width / object.bounds.height;
+            let expected = f64::from(expected.0) / f64::from(expected.1);
+            assert!((shape - expected).abs() < 1e-6, "{shape}");
+        }
+    }
+
+    /// The size belongs to the file, and not to the way that an object shows it.
+    #[gpui::test]
+    fn a_picture_that_was_turned_while_its_disk_was_in_doubt_is_learned_afterwards(
+        cx: &mut TestAppContext,
+    ) {
+        for is_turned in [false, true] {
+            let place = Fixture::new(0);
+            let media = place.0.join("media");
+            fs::create_dir(&media).unwrap();
+            let last = media.join("z.png");
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+            fs::copy(source.join("../public/fixtures/mock-image.png"), &last).unwrap();
+            let others = |longer: usize| {
+                for index in 0..600 {
+                    let path = media.join(format!("{index:03}.txt"));
+                    fs::write(path, "x".repeat(index + longer)).unwrap();
+                }
+            };
+            others(1);
+            let (view, cx) = open_view(Some(media.clone()), cx);
+            settle(&view, cx);
+            others(1_001);
+            look_again(&view, cx);
+            cx.simulate_prompt_answer("Not Now");
+            cx.run_until_parked();
+            let unseen = saved_shape(&view, &last, cx);
+            assert_eq!((unseen.0.settled, unseen.1), (false, None));
+            view.update(cx, |view, cx| {
+                view.canvas.look_from(unseen.0.bounds.origin, 1.0);
+                cx.notify();
+            });
+            settle(&view, cx);
+            if is_turned {
+                view.update(cx, |view, cx| {
+                    let id = object_at(&view.workspace, &last);
+                    view.canvas.select([id].into_iter().collect());
+                    view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+                });
+                settle(&view, cx);
+            }
+            assert!(view.read_with(cx, |view, _| !view.early.is_empty()));
+
+            others(1);
+            view.update(cx, |view, cx| {
+                // The picture is checked after the survey has ended.
+                view.previews.recheck();
+                view.survey(view.workspace.known(), cx);
+                while matches!(view.workspace.ingestion(), Ingestion::Running(_)) {
+                    view.ingest(cx);
+                }
+                assert_eq!(view.workspace.doubts(), None);
+            });
+            settle(&view, cx);
+            let (object, pixels) = saved_shape(&view, &last, cx);
+            let found = (object.settled, pixels);
+            assert_eq!(found, (true, Some((640, 360))), "turned: {is_turned}");
+            assert_eq!(object.bounds.width < object.bounds.height, is_turned);
+            assert!(view.read_with(cx, |view, _| view.early.is_empty()));
+        }
+    }
+
+    /// One question names one disk with what is held there. The other gets its own.
+    #[gpui::test]
+    fn a_disk_that_the_question_did_not_name_is_asked_about_afterwards(cx: &mut TestAppContext) {
+        let place = Fixture::new(3);
+        let (view, cx) = open_view(Some(place.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            let mut findings = Vec::new();
+            for (index, known) in view.workspace.known().into_iter().enumerate() {
+                let mut found = survey::look(known.locator.as_path()).unwrap();
+                found.file_key.as_mut().unwrap().volume = index as u64;
+                found.revision.as_mut().unwrap().modified_ns += 1;
+                findings.push(match index {
+                    0 => Finding::Doubtful(known.id, found),
+                    _ => Finding::Likely(known.id, found),
+                });
+            }
+            let mut discovery = Discovery::default();
+            let generation = discovery.start(place.0.clone(), DISCOVERY_LIMITS).unwrap();
+            discovery.stop();
+            view.workspace.resume(generation);
+            let batch = discovery::Batch {
+                generation,
+                observations: Vec::new(),
+                progress: Progress::default(),
+                findings,
+                volumes: Vec::new(),
+                folders: Vec::new(),
+                flushed_at: Instant::now(),
+                end: Some(ScanEnd::Exhausted),
+            };
+            view.workspace.apply(batch).unwrap();
+            view.surveyed(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let agree = |question: &str, cx: &mut VisualTestContext| {
+            assert_eq!(cx.pending_prompt().expect("a question").0, question);
+            cx.simulate_prompt_answer("Use These Files");
+            cx.run_until_parked();
+        };
+        agree("1 file is not the one that was saved", cx);
+        let both = "2 saved files are on a disk that may not be the right one";
+        agree(both, cx);
+        assert!(!cx.has_pending_prompt());
+        assert!(view.read_with(cx, |view, _| view.workspace.doubts().is_none()));
+    }
+
+    #[gpui::test]
+    fn an_edited_picture_is_shown_in_its_shape_at_once_and_learned_later(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let path = fixture.0.join("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let before = saved_shape(&view, &path, cx);
+        assert!(before.0.settled);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("media-linux/tests/adam7.png");
+        fs::copy(source, &path).unwrap();
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            cx.notify();
+        });
+        settle(&view, cx);
+        let shown = view.read_with(cx, |view, _| {
+            view.pixels(view.workspace.scene().objects()[0].id)
+        });
+        assert_eq!(shown, Some((32, 24)));
+        assert_eq!(saved_shape(&view, &path, cx), before);
+        look_again(&view, cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(saved_shape(&view, &path, cx), (before.0, Some((32, 24))));
+    }
+
     #[gpui::test]
     fn previews_follow_the_screen_and_are_released_with_their_folder(cx: &mut TestAppContext) {
         let (images, plain) = (Fixture::new(0), Fixture::new(1));
@@ -1984,6 +2595,125 @@ pub mod tests {
             view.remark(view.workspace.scene().objects()[0].id)
         });
         assert_eq!(failure, Some("unavailable"));
+    }
+
+    #[gpui::test]
+    fn a_file_that_was_being_written_is_looked_at_again_by_itself(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let remark = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.remark(view.workspace.scene().objects()[0].id)
+            })
+        };
+        view.update(cx, |view, cx| {
+            view.previews.clear();
+            view.previews.want([Demand {
+                asset: view.workspace.scene().objects()[0].payload.shown(),
+                pixels: 100.0,
+                distance: 0.0,
+                selected: false,
+                visible: true,
+            }]);
+            while let Some(job) = view.previews.dispatch() {
+                let failed = Outcome::Failed(Failure::Changing);
+                view.previews.complete(job.id, failed);
+            }
+            view.load_previews(cx);
+        });
+        settle(&view, cx);
+        assert_eq!(remark(cx), Some("being written"));
+        assert_eq!(held(&view, 0, cx), [0; 0]);
+
+        // The window stays active, and nobody asks.
+        cx.executor().advance_clock(Duration::from_millis(500));
+        settle(&view, cx);
+        assert_eq!(remark(cx), None);
+        assert!(!held(&view, 0, cx).is_empty());
+        view.read_with(cx, |view, _| assert!(view.nap.is_none()));
+    }
+
+    /// Each time costs a look at everything that is wanted.
+    #[gpui::test]
+    fn all_files_that_are_due_are_looked_at_together(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            while let Some(job) = view.previews.dispatch() {
+                let failed = Outcome::Failed(Failure::Changing);
+                view.previews.complete(job.id, failed);
+            }
+            let first = view.previews.wakes_at().expect("all of them rest");
+            // Rests are measured with the real clock. The last has begun by now.
+            let last = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < last {
+                std::thread::sleep(last.saturating_duration_since(Instant::now()));
+            }
+            view.wake(first, cx);
+            assert_eq!(view.previews.wakes_at(), None);
+        });
+        settle(&view, cx);
+        for index in 0..3 {
+            assert!(!held(&view, index, cx).is_empty());
+        }
+    }
+
+    #[gpui::test]
+    fn one_changed_file_probes_one_file(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let probes =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.previews.stats().probes);
+        let before = probes(cx);
+        view.update(cx, |view, cx| {
+            let changed = view.workspace.scene().objects()[1].payload.asset;
+            view.recheck([changed]);
+            cx.notify();
+        });
+        settle(&view, cx);
+        assert_eq!(probes(cx), before + 1);
+    }
+
+    #[gpui::test]
+    fn the_picture_of_a_file_that_went_away_is_not_shown(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        fixture.image("b.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        let state = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                let objects = view.workspace.scene().objects();
+                let ids = [objects[0].id, objects[1].id];
+                ids.map(|id| (view.picture(id, 100.).is_some(), view.remark(id)))
+            })
+        };
+        assert_eq!(state(cx), [(true, None); 2]);
+
+        let path = fixture.0.join("a.png");
+        let other = Fixture::new(0);
+        let elsewhere = other.0.join("a.png");
+        fs::rename(&path, &elsewhere).unwrap();
+        cx.dispatch_action(CheckFiles);
+        settle(&view, cx);
+        assert_eq!(state(cx), [(false, Some("missing")), (true, None)]);
+
+        fs::rename(&elsewhere, &path).unwrap();
+        cx.dispatch_action(CheckFiles);
+        settle(&view, cx);
+        assert_eq!(state(cx), [(true, None); 2]);
     }
 
     #[gpui::test]
@@ -2372,6 +3102,62 @@ pub mod tests {
         cx.simulate_keystrokes("secondary-z secondary-z");
         assert_eq!(count(cx).0, 12);
         assert!(!view.read_with(cx, |view, _| view.is_edited()));
+    }
+
+    #[gpui::test]
+    fn the_panel_says_what_a_raw_file_shows(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        let (preview, thumbnail) = (raw_files::jpeg(600, 400), raw_files::jpeg(160, 120));
+        for (name, preview) in [("a.arw", &preview), ("b.arw", &thumbnail)] {
+            let bytes = raw_files::arw(1, preview, &thumbnail);
+            fs::write(fixture.0.join(name), bytes).unwrap();
+        }
+        cx.update(|cx| cx.bind_keys(crate::desktop::key_bindings()));
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        cx.simulate_keystrokes("i");
+        for (name, expected) in [
+            (
+                "a.arw",
+                &[
+                    "Kind=ARW RAW",
+                    "RAW image=3968 × 2648",
+                    "Shown at most=600 × 400, a JPEG embedded in the file. The RAW is not",
+                    "Camera=Maker Model 1",
+                    // The preview is gray, and ImageIO has a name for that.
+                    match cfg!(target_os = "macos") {
+                        true => "Color=Generic Gray Gamma 2.2 Profile",
+                        false => "Color=sRGB IEC61966-2.1",
+                    },
+                    "Loaded preview=",
+                ][..],
+            ),
+            (
+                "b.arw",
+                &["This RAW file has no embedded preview that can be shown"],
+            ),
+        ] {
+            let index = view.read_with(cx, |view, _| {
+                let objects = view.workspace.scene().objects();
+                let named = |id| view.locator(id).unwrap().display_name() == name;
+                objects.iter().position(|object| named(object.id)).unwrap()
+            });
+            choose_objects(&view, &[index], cx);
+            view.update(cx, |_, cx| cx.notify());
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let text = loop {
+                tick(cx);
+                let text = view.read_with(cx, |view, _| view.inspected_text());
+                if !text.contains("Reading…") {
+                    break text;
+                }
+                assert!(Instant::now() < deadline, "{text}");
+            };
+            for part in expected {
+                assert!(text.contains(part), "{part} is not in {text}");
+            }
+        }
     }
 
     #[gpui::test]

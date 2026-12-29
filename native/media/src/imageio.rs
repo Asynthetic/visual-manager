@@ -25,6 +25,7 @@ use objc2_image_io::{
 };
 
 use visual_manager_core::details::{Shot, clean, measured};
+pub use visual_manager_core::raw::Drawing;
 
 use crate::{Format, MAX_SOURCE_PIXELS, MediaError, companion::Capture};
 
@@ -293,22 +294,6 @@ unsafe extern "C-unwind" fn release(owner: *mut c_void, _: NonNull<c_void>, _: u
 
 fn integer(properties: &Dictionary, key: &CFString) -> Option<i64> {
     properties.get(key)?.downcast_ref::<CFNumber>()?.as_i64()
-}
-
-/// How to draw a decoded picture.
-#[derive(Clone, Copy)]
-pub struct Drawing {
-    /// An EXIF orientation, 1 to 8, that still has to be applied.
-    pub orientation: u8,
-    /// What colors without a profile mean. They are sRGB otherwise.
-    pub adobe_rgb: bool,
-}
-
-impl Drawing {
-    pub const PLAIN: Self = Self {
-        orientation: 1,
-        adobe_rgb: false,
-    };
 }
 
 /// The color space that an ICC profile describes. CoreGraphics ignores what follows

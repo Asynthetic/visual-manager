@@ -764,7 +764,11 @@ mod tests {
         };
         let present = cx.update(|window, cx| {
             window.activate_window();
-            let options = Options { objects, images: 0 };
+            let options = Options {
+                objects,
+                images: 0,
+                live: 0,
+            };
             session.begin(workspace, &options, print, window, cx);
             window.simulate_next_frame(cx);
             window.root::<Present>().flatten().expect("a new root")
