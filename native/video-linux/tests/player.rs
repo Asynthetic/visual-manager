@@ -16,7 +16,7 @@ use std::{
 
 use support::{Copy, assert_close, at, fixture, poster, quarters};
 use visual_manager_video_linux::{
-    Fingerprint, MediaError, Pixels,
+    Fingerprint, MediaError, Pixels, memory,
     player::{self, Options, QUEUE},
     probe,
 };
@@ -774,6 +774,53 @@ fn play_a_file() {
     let status = fs::read_to_string("/proc/self/status").unwrap();
     let peak = status.lines().find(|line| line.starts_with("VmHWM"));
     println!("{}", peak.unwrap());
+}
+
+#[cfg(target_env = "gnu")]
+fn anonymous_mib() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"));
+    let kib = line.unwrap().trim().trim_end_matches(" kB");
+    kib.parse::<u64>().unwrap() >> 10
+}
+
+/// What stays of freed frames, with something small behind each, as decoders leave it.
+#[cfg(target_env = "gnu")]
+fn left_of_frames() -> u64 {
+    let before = anonymous_mib();
+    // From this one, glibc learns to keep the smaller ones after it.
+    drop(vec![1_u8; 24 << 20]);
+    let frames: Vec<_> = (0..20)
+        .map(|_| (vec![1_u8; 8 << 20], vec![1_u8; 100]))
+        .collect();
+    let (large, small): (Vec<_>, Vec<_>) = frames.into_iter().unzip();
+    drop(large);
+    let left = anonymous_mib().saturating_sub(before);
+    drop(small);
+    left
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+#[ignore = "started by another test"]
+fn free_frames_around_a_player() {
+    memory::give_back();
+    assert!(left_of_frames() < 16);
+    let player = start(&support::given(), Options::default());
+    settle(&player);
+    assert!(left_of_frames() > 100, "it keeps them while a film is open");
+    player.close().unwrap().join().unwrap();
+    assert!(anonymous_mib() < 64, "{} MiB", anonymous_mib());
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn freed_frames_go_back_to_the_system_unless_a_film_is_open() {
+    let output = support::alone("free_frames_around_a_player", &fixture("h264.mp4"));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
 }
 
 #[test]

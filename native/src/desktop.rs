@@ -116,6 +116,8 @@ pub fn run() -> ExitCode {
             }
         };
     }
+    #[cfg(target_os = "linux")]
+    visual_manager_video::memory::give_back();
     let application = match platform::application() {
         Ok(application) => application,
         Err(reason) => {
