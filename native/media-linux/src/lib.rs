@@ -86,6 +86,8 @@ pub struct Embedded {
     pub side: u32,
     /// What has to be read for it, or for a smaller one that takes more bytes.
     pub bytes: u64,
+    /// How many there are to choose from.
+    pub previews: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -156,6 +158,7 @@ fn probe_open(
             embedded: Some(Embedded {
                 side: largest.side(),
                 bytes: raw.encoded_bytes(),
+                previews: raw.previews.len(),
             }),
             fingerprint,
         });
@@ -292,7 +295,13 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
             let by = jpeg::reduction(longest, side);
             // Two bytes for each of them, and up to three for each pixel.
             let coefficients = if probe.interlaced { 6 * pixels } else { 0 };
-            coefficients + 4 * pixels / square(by) + 4 * result
+            let mut decoded = pixels / square(by);
+            if probe.embedded.is_some_and(|embedded| embedded.previews > 1) {
+                // A smaller one may be just too small to be shrunk by two. Its sides
+                // are less than twice as long as those of the result.
+                decoded = decoded.max(pixels.min(4 * result));
+            }
+            coefficients + 4 * decoded + 4 * result
         }
         Format::Png if probe.interlaced => 4 * (pixels + result),
         Format::Png => 8 * result,

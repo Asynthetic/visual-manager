@@ -403,6 +403,27 @@ fn a_jpeg_whose_first_scan_lacks_components_counts_its_coefficients() {
 }
 
 #[test]
+fn a_raw_preview_that_is_just_too_small_to_be_shrunk_counts_in_full() {
+    let directory = Directory::new();
+    let (large, small) = (raw::jpeg(1200, 800), raw::jpeg(1020, 680));
+    let work = |previews: &[&[u8]], side| {
+        let path = directory.file("a.dng", dng(1, previews, 2));
+        let probed = probe(&path).unwrap();
+        working_bytes(&probed, side) - probed.embedded.unwrap().bytes
+    };
+    // It is decoded at its own size and shrunk afterwards.
+    let least = (2 << 20) + 4 * (1020 * 680 + 512 * 341);
+    assert!(work(&[&large, &small], 512) >= least);
+    // Two of them never count for more than the largest in full.
+    let most = |side: u64| 4 * (1200 * 800 + side * side) + (2 << 20);
+    for side in [64, 256, 512, 1024] {
+        assert!(work(&[&large, &small], side) <= most(side.into()));
+    }
+    // The only one is shrunk by two while it is decoded.
+    assert!(work(&[&large], 512) < least);
+}
+
+#[test]
 fn a_raw_preview_is_decoded_at_the_size_that_its_probe_states() {
     let directory = Directory::new();
     let preview = raw::misleading(&jpeg(600, 400), 0x01);
