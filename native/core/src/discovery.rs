@@ -446,13 +446,13 @@ fn traverse(
 /// Whether macOS made this file for itself. On volumes that cannot store extended
 /// attributes, such as the exFAT of camera cards, it writes a `._IMG_1.JPG` beside
 /// each `IMG_1.JPG`. That is no picture, whatever its name says.
-fn is_bookkeeping(name: &OsStr) -> bool {
+pub(crate) fn is_bookkeeping(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b"._") || name == ".DS_Store"
 }
 
 /// Whether this app wrote the file: a workspace, or one that is just being saved. In a
 /// folder that is watched, each save would otherwise add the workspace to itself.
-fn is_ours(name: &OsStr) -> bool {
+pub(crate) fn is_ours(name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     Path::new(name).extension() == Some(OsStr::new("vmanager"))
         || bytes.starts_with(b".vmanager-") && bytes.ends_with(b".tmp")
