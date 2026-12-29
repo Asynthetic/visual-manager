@@ -1206,6 +1206,61 @@ fn a_look_that_finds_the_file_does_not_make_unavailable_final() {
     }
 }
 
+/// Runs what there is and ends each rest, until the file is left alone. Every decoder
+/// fails, and the probe of one turn returns only after the decoder that the probe of the
+/// other has led to. Returns how many rests there were.
+fn rests(p: &mut Previews<Img, Shown>, both: &[Demand<Shown>], failure: Failure) -> usize {
+    let mut rests = 0;
+    loop {
+        frame(p, both);
+        let Some(first) = p.dispatch() else {
+            if p.wakes_at().is_none() {
+                return rests;
+            }
+            rests += 1;
+            assert!(rests < 20, "{failure:?}: looked at without end");
+            wake(p);
+            continue;
+        };
+        let late = p.dispatch();
+        let answer = |p: &mut Previews<Img, Shown>, job: Job<Shown>| {
+            let outcome = match job.work {
+                Work::Probe => read(&job, 1),
+                _ => Outcome::Failed(failure),
+            };
+            done(p, &job, outcome);
+        };
+        answer(p, first);
+        if let Some(decode) = p.dispatch() {
+            answer(p, decode);
+        }
+        if let Some(late) = late {
+            answer(p, late);
+        }
+    }
+}
+
+/// On a failing disk, for example: it can be opened, but its contents cannot be read.
+#[test]
+fn a_file_that_is_found_but_never_read_is_left_alone_in_the_end() {
+    let both = turns(assets(1)[0]).map(|it| d(it, 100.));
+    let one = both[0].asset;
+    let mut p = Previews::<Img, Shown>::new(LIMITS);
+    // Every check has looks of its own.
+    for _ in 0..2 {
+        assert_eq!(rests(&mut p, &both, Failure::Unavailable), 3);
+        assert_eq!(p.failure(one), Some(Failure::Unavailable));
+        assert!(p.is_settled());
+        p.recheck();
+    }
+    // Damage does not pass, so there is nothing to wait for.
+    assert_eq!(rests(&mut p, &both, Failure::Corrupt), 0);
+    assert_eq!(p.failure(one), Some(Failure::Corrupt));
+    p.recheck();
+    finish(&mut p, &both, 1);
+    assert_eq!((p.failure(one), p.wakes_at()), (None, None));
+}
+
 /// Some programs delete the file and write it anew, so that it is missing at times.
 #[test]
 fn a_file_that_is_written_anew_over_and_over_is_shown_in_the_end() {

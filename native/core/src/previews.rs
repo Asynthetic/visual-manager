@@ -80,6 +80,9 @@ const LONGEST_REST: Duration = Duration::from_secs(16);
 /// Looks in a row that find nothing where a file was being written, before it is taken
 /// for gone. Some programs delete a file and write it anew.
 const MISSES: u8 = 3;
+/// Looks that find a file which is said to be unavailable and settle nothing, before that
+/// stays until the next check. On a failing disk, a file can be there and never be read.
+const FINDS: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -360,6 +363,9 @@ struct File {
     pause: Duration,
     /// How many more looks may find nothing, because the file was being written.
     misses: u8,
+    /// Looks that found it and settled nothing, since the check named by `tried` or since
+    /// it was last said to be changing.
+    finds: u8,
 }
 
 impl File {
@@ -383,6 +389,7 @@ impl File {
             rest: None,
             pause: Duration::ZERO,
             misses: 0,
+            finds: 0,
         }
     }
 
@@ -448,7 +455,7 @@ impl File {
             self.tried = check;
             self.start_over();
             (self.doubts, self.rest, self.pause) = (0, None, Duration::ZERO);
-            self.misses = 0;
+            (self.misses, self.finds) = (0, 0);
         }
     }
 
@@ -489,14 +496,25 @@ impl File {
         if let Some(failure) = self.failure {
             // It may be about what was there for a moment.
             self.dispute(now, self.failed_tier.is_some());
-            if self.doubted.is_none() && failure.is_temporary() {
-                // This was the look that had been asked for, and it did not count. But
-                // it has found the file, so it is no miss, and never the last look.
-                self.misses = self.misses.max(1);
-                self.rest(now);
-            }
+            self.look_once_more(now, failure);
         }
         true
+    }
+
+    /// Has the file looked at again after a rest if a job has found it, but did not count
+    /// as news about this failure, and no other look is to come. Not without end, unless
+    /// the file is changing.
+    fn look_once_more(&mut self, now: u64, failure: Failure) {
+        if self.doubted.is_some() || !failure.is_temporary() {
+            return;
+        }
+        if failure == Failure::Unavailable {
+            if self.finds >= FINDS {
+                return;
+            }
+            self.finds += 1;
+        }
+        self.rest(now);
     }
 
     /// Takes note that a job has failed to make a tier of the revision `of`, or
@@ -560,7 +578,7 @@ impl File {
     /// changing, or was `found` to be. While it is written it may be missing at times.
     fn keep_looking(&mut self, now: u64, found: Failure) {
         if [Some(found), self.failure].contains(&Some(Failure::Changing)) {
-            self.misses = MISSES;
+            (self.misses, self.finds) = (MISSES, 0);
             self.rest(now);
         } else if found == Failure::Unavailable && self.doubted.is_none() {
             // Several turns may have missed it in the same look, which counts once.
