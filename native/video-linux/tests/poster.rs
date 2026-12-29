@@ -965,6 +965,118 @@ fn attachments_are_not_read() {
     }
 }
 
+/// `live.mkv` with something in front of its frames, and more behind them.
+fn matroska(name: &str, front: &[u8], end: &[u8]) -> Copy {
+    let whole = fs::read(fixture("live.mkv")).unwrap();
+    let frames = whole
+        .windows(4)
+        .position(|id| id == [0x1F, 0x43, 0xB6, 0x75]);
+    let (head, frames) = whole.split_at(frames.unwrap());
+    Copy::with(name, &[head, front, frames, end].concat())
+}
+
+/// Where the contents of the segment of `live.mkv` begin, and its length.
+fn origin() -> (usize, usize) {
+    let whole = fs::read(fixture("live.mkv")).unwrap();
+    let segment = whole
+        .windows(4)
+        .position(|id| id == [0x18, 0x53, 0x80, 0x67]);
+    (segment.unwrap() + 12, whole.len())
+}
+
+/// A list that says that the element with this number is at a place in the segment.
+fn listing(id: &[u8; 4], place: usize) -> Vec<u8> {
+    let mut entry = element(&[0x53, 0xAB], 4, id);
+    entry.extend(element(&[0x53, 0xAC], 8, &(place as u64).to_be_bytes()));
+    let entry = element(&[0x4D, 0xBB], entry.len() as u64, &entry);
+    element(&SEEK_HEAD, entry.len() as u64, &entry)
+}
+
+const SEEK_HEAD: [u8; 4] = [0x11, 0x4D, 0x9B, 0x74];
+const CHAPTERS: [u8; 4] = [0x10, 0x43, 0xA7, 0x70];
+const TAGS: [u8; 4] = [0x12, 0x54, 0xC3, 0x67];
+
+#[test]
+fn chapters_and_tags_are_not_read() {
+    // FFmpeg looks through all chapters for each of them, and an empty tag takes 26
+    // times as much memory as in the file.
+    let chapter: Vec<u8> = [0xB6, 0x86, 0x73, 0xC4, 0x81, 1, 0x91, 0x80].repeat(400_000);
+    let chapters = element(&[0x45, 0xB9], chapter.len() as u64, &chapter);
+    let tag = [0x67, 0xC8, 0x80].repeat(1_000_000);
+    let tags = element(&[0x73, 0x73], tag.len() as u64, &tag);
+    let (origin, length) = origin();
+    for (kind, id, contents) in [("chapters", CHAPTERS, chapters), ("tags", TAGS, tags)] {
+        let large = element(&id, contents.len() as u64, &contents);
+        let list = |id| listing(id, length - origin + listing(id, 0).len());
+        // The list in front leads to another one behind the frames.
+        let second = listing(&id, length - origin + 2 * listing(&id, 0).len());
+        // Its length is not known, so it ends where something else begins.
+        let mut open = [&[0x15, 0x49, 0xA9, 0x66, 1][..], &[255; 7]].concat();
+        open.extend(&large);
+        for (place, front, end) in [
+            ("first", large.clone(), vec![]),
+            ("last", list(&id), large.clone()),
+            ("renamed", list(&[0x19, 0x41, 0xA4, 0x69]), large.clone()),
+            (
+                "listed twice",
+                list(&SEEK_HEAD),
+                [second, large.clone()].concat(),
+            ),
+            ("after an open one", open, vec![]),
+        ] {
+            let copy = matroska("film.mkv", &front, &end);
+            let cancelled = AtomicBool::new(false);
+            let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
+            let name = format!("{kind} {place}");
+            assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, &name);
+            assert!(cost.bytes < 1 << 20, "{name}: {cost:?}");
+        }
+    }
+}
+
+#[test]
+fn descriptions_of_tracks_and_an_index_can_be_too_long() {
+    // One track with many empty ways to pack its frames, at 26 times their memory.
+    let packed = [0x62, 0x40, 0x80].repeat(2_000_000);
+    let packed = element(&[0x6D, 0x80], packed.len() as u64, &packed);
+    let track = element(&[0xAE], packed.len() as u64, &packed);
+    let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], track.len() as u64, &track);
+    // The same without its length, which says that it has none.
+    let mut open = tracks.clone();
+    open[5..12].fill(255);
+    let (origin, length) = origin();
+    let list = listing(&[0x16, 0x54, 0xAE, 0x6B], 0);
+    let list = listing(&[0x16, 0x54, 0xAE, 0x6B], length - origin + list.len());
+    for (name, front, end) in [
+        ("first", &tracks, &vec![]),
+        ("open", &open, &vec![]),
+        ("last", &list, &tracks),
+        ("last and open", &list, &open),
+    ] {
+        let copy = matroska("tracks.mkv", front, end);
+        let unsupported = Some(MediaError::Unsupported);
+        assert_eq!(poster(&copy.0, 64).err(), unsupported, "{name}");
+        let probed = video::probe(&copy.0, &AtomicBool::new(false));
+        assert_eq!(probed.err(), unsupported, "{name}");
+    }
+    // A list that leads into the frames is only wrong.
+    let copy = matroska(
+        "wrong-list.mkv",
+        &listing(&TAGS, length - origin - 200),
+        &[],
+    );
+    let picture = poster(&copy.0, 4000).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 3, "wrong-list.mkv");
+    // A film can do without its index.
+    let points = [0xBB, 0x80].repeat(5_000_000);
+    let index = element(&[0x1C, 0x53, 0xBB, 0x6B], points.len() as u64, &points);
+    let copy = matroska("index.mkv", &index, &[]);
+    let cancelled = AtomicBool::new(false);
+    let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
+    assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, "index.mkv");
+    assert!(cost.bytes < 1 << 20, "{cost:?}");
+}
+
 /// The demuxer and the decoder may refuse or show something, but must return.
 #[test]
 fn damaged_files_end_in_an_answer() {
