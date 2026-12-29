@@ -720,9 +720,12 @@ fn a_part_with_many_frames_is_not_searched() {
     assert_eq!(cost.packets, 13);
 }
 
-/// `listed.mp4` without its list, but with its four parts of half a second again and
-/// again, each with this many bytes for its frames. Most of them are holes.
-fn in_parts(name: &str, count: u32, bytes: u32) -> Copy {
+/// Makes the lists in front of a film from the length of each part.
+type Lists = dyn Fn(&[u32]) -> Vec<u8>;
+
+/// `listed.mp4` with its four parts of half a second again and again, each with this many
+/// bytes for its frames. Most of them are holes. Their `lists` are in front.
+fn in_parts(name: &str, count: u32, bytes: u32, lists: &Lists) -> Copy {
     let listed = fs::read(fixture("listed.mp4")).unwrap();
     let (list, _) = find_box(&listed, b"sidx");
     let mut parts = Vec::new();
@@ -732,27 +735,87 @@ fn in_parts(name: &str, count: u32, bytes: u32) -> Copy {
         let (part, others) = rest.split_at(data + length);
         let mut part = part.to_vec();
         put(&mut part, b"mdat", 0, 8 + bytes);
-        parts.push((data as u64 + 8, part));
+        parts.push((data as u32 + 8, part));
         rest = others;
     }
-    let copy = Copy::with(name, &listed[..list]);
-    let file = File::options().write(true).open(&copy.0).unwrap();
-    let mut at = list as u64;
     let kinds = parts.len();
-    for number in 0..count {
-        let (data, part) = &mut parts[number as usize % kinds];
+    let kind = |number: u32| number as usize % kinds;
+    let lengths: Vec<u32> = (0..count)
+        .map(|number| parts[kind(number)].0 + bytes)
+        .collect();
+    let front = [&listed[..list], &lists(&lengths)].concat();
+    let copy = Copy::with(name, &front);
+    let file = File::options().write(true).open(&copy.0).unwrap();
+    let mut at = front.len() as u64;
+    for (number, length) in (0..count).zip(lengths) {
+        let part = &mut parts[kind(number)].1;
         put(part, b"tfdt", 16, number * 8_000);
         file.write_all_at(part, at).unwrap();
-        at += *data + u64::from(bytes);
+        at += u64::from(length);
     }
     file.set_len(at).unwrap();
     copy
 }
 
+/// A list of parts of half a second, which begin so many bytes behind it.
+fn list_of(version: u32, track: u32, distance: u32, lengths: &[u32]) -> Vec<u8> {
+    let times = match version {
+        0 => numbers(&[0, distance]),
+        _ => numbers(&[0, 0, 0, distance]),
+    };
+    let head = numbers(&[version << 24, track, 16_000]);
+    let entries = lengths.iter().flat_map(|length| [*length, 8_000, 9 << 28]);
+    let entries: Vec<u32> = [lengths.len() as u32].into_iter().chain(entries).collect();
+    boxed(b"sidx", &[head, times, numbers(&entries)].concat())
+}
+
+#[test]
+fn only_a_list_of_the_film_itself_is_a_list_of_its_parts() {
+    // FFmpeg writes one for each track, and that of the sound last. Reading all parts
+    // would take 80 MiB.
+    let cancelled = AtomicBool::new(false);
+    const PARTS: u32 = 2_600;
+    // The last ones can have only sound.
+    for (version, last) in [(0, 0), (1, 0), (1, 2)] {
+        let copy = in_parts("both-lists.mp4", PARTS, 32_000, &move |lengths| {
+            let sound = list_of(version, 2, 0, lengths);
+            let lengths = &lengths[..lengths.len() - last as usize];
+            let film = list_of(version, 1, sound.len() as u32, lengths);
+            [film, sound].concat()
+        });
+        let name = format!("{version} {last}");
+        let probe = video::probe(&copy.0, &cancelled).unwrap();
+        let parts = Duration::from_millis(u64::from(PARTS - last) * 500);
+        assert_eq!(probe.duration, Some(parts), "{name}");
+        let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
+        assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, &name);
+        assert!(cost.bytes < 1 << 20, "{name}: {cost:?}");
+    }
+    // Nothing leads to the other parts here. One for the film that is nested, or not
+    // complete, is of no use either.
+    let nested = |lengths: &[u32]| {
+        let mut list = list_of(0, 1, 0, lengths);
+        put(&mut list, b"sidx", 32, 1 << 31 | lengths[0]);
+        list
+    };
+    let lists: [&Lists; 3] = [
+        &|lengths| list_of(0, 2, 0, lengths),
+        &|lengths| list_of(0, 1, 0, &lengths[1..]),
+        &nested,
+    ];
+    for (number, list) in lists.into_iter().enumerate() {
+        let copy = in_parts("sound-list.mp4", 2_600, 32_000, list);
+        let probe = video::probe(&copy.0, &cancelled);
+        assert_eq!(probe.unwrap().duration, None, "{number}");
+        let picture = poster(&copy.0, 4000).unwrap();
+        assert_close(quarters(&picture), UPRIGHT, 3, "sound-list.mp4");
+    }
+}
+
 #[test]
 fn a_film_in_many_parts_without_a_list_of_them_has_a_poster() {
     // Five minutes. FFmpeg reads the head of every part.
-    let copy = in_parts("parts.mp4", 600, 150_000);
+    let copy = in_parts("parts.mp4", 600, 150_000, &|_| vec![]);
     let cancelled = AtomicBool::new(false);
     let long = video::probe(&copy.0, &cancelled).unwrap().duration.unwrap();
     assert!(long.abs_diff(Duration::from_secs(300)) < Duration::from_millis(2));
@@ -766,7 +829,7 @@ fn a_film_in_many_parts_without_a_list_of_them_has_a_poster() {
 fn a_film_in_too_many_parts_shows_its_beginning() {
     // So little data for each part that FFmpeg reads it to get to the next one, 80 MiB
     // in all.
-    let copy = in_parts("small-parts.mp4", 2_600, 32_000);
+    let copy = in_parts("small-parts.mp4", 2_600, 32_000, &|_| vec![]);
     let cancelled = AtomicBool::new(false);
     let probe = video::probe(&copy.0, &cancelled).unwrap();
     // Nobody knows how long it is, and the length of the beginning would be wrong.

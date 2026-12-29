@@ -10,7 +10,12 @@
 //! The demuxer of MP4 also takes most boxes wherever they are, a table of frames in
 //! the header of a track as well as in its place. So only what is at its place stays.
 
-use std::{cell::Cell, collections::BTreeSet, ops::Deref, sync::atomic::AtomicBool};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    ops::{Deref, Range},
+    sync::atomic::AtomicBool,
+};
 
 use visual_manager_core::media::MediaError;
 
@@ -49,6 +54,8 @@ const SHORT: u64 = (32 << 10) + JUMP;
 /// Most parts that lists of them may have together, which is as many as one can have. A
 /// list can say that its parts are in front of all others, and FFmpeg moves those then.
 const MAX_LISTED: u64 = 65_535;
+/// Most bytes of a listed part. With one more bit, it would be another list.
+const MAX_PART: u32 = u32::MAX >> 1;
 
 /// Most bytes of Matroska that describe a film and its tracks. In memory they can take
 /// thirty times as much. Usual are a few thousand, and fonts are somewhere else.
@@ -98,6 +105,22 @@ struct Part<T> {
     /// Where its contents begin and end.
     body: u64,
     end: u64,
+}
+
+/// A list of the parts of a fragmented film that have something of one track.
+struct List {
+    at: u64,
+    track: u32,
+    /// Whether its length has 32 bits.
+    has_short_length: bool,
+    /// Where it says how far the parts are.
+    distances: [Option<u64>; 2],
+    count: u64,
+    /// The size of its last part, and where that is said.
+    last: (u64, u32),
+    end: u64,
+    /// Where its parts begin and end.
+    parts: Range<u64>,
 }
 
 /// Where the name of a box is, behind its length.
@@ -180,9 +203,10 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
     }
 
     fn movie(&self) -> Result<Shown, MediaError> {
-        let mut hidden = Vec::new();
-        let (mut has_header, mut spare) = (false, None);
-        let (mut parts, mut listed, mut is_listed) = (None, 0, false);
+        let (mut hidden, mut patches) = (Vec::new(), Vec::new());
+        let (mut has_header, mut film, mut spare) = (false, None, None);
+        let (mut parts, mut listed) = (None, 0);
+        let (mut lists, mut others) = (Vec::new(), Vec::new());
         self.atoms(0, self.size, &mut |atom| {
             match &atom.kind {
                 // The parts of a fragmented film follow, which can be thousands.
@@ -190,21 +214,23 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
                     parts = Some(atom.at);
                     return Ok(false);
                 }
-                b"sidx" if has_header => {
-                    let count = self.parts_in(&atom)?;
-                    if listed + count > MAX_LISTED {
-                        hidden.push(name(&atom));
-                    } else {
-                        listed += count;
-                        is_listed |= self.is_complete(&atom)?;
+                b"sidx" => match self.list(&atom)? {
+                    Some(list) if film == Some(list.track) && listed + list.count <= MAX_LISTED => {
+                        listed += list.count;
+                        lists.push(list);
                     }
-                }
+                    // FFmpeg passes those of tracks that it does not see.
+                    other => {
+                        others.extend(other);
+                        hidden.push(name(&atom));
+                    }
+                },
                 b"moov" | b"hoov" if !has_header && self.is_header(&atom)? => {
                     has_header = true;
-                    self.header(&atom, &mut hidden)?;
+                    film = self.header(&atom, &mut hidden)?;
                 }
                 b"free" if spare.is_none() && self.is_header(&atom)? => spare = Some(atom),
-                b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"sidx" => {}
+                b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" => {}
                 _ => hidden.push(name(&atom)),
             }
             Ok(true)
@@ -213,14 +239,20 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         if let Some(atom) = spare.filter(|_| !has_header) {
             self.header(&atom, &mut hidden)?;
         }
-        // A box without a meaning.
-        let hide = |at| (at, *b"skip");
-        let mut patches: Vec<Patch> = hidden.into_iter().map(hide).collect();
         // With a complete list, FFmpeg reads only the first part now.
+        let list = match parts {
+            Some(first) => self.complete(&lists, &others, first)?,
+            None => None,
+        };
+        let is_listed = list.is_some();
+        patches.extend(list.into_iter().flatten());
         let rest = match parts.filter(|_| !is_listed) {
             Some(at) => self.rest(at, listed)?,
             None => None,
         };
+        // A box without a meaning.
+        let hide = |at| (at, *b"skip");
+        patches.extend(hidden.into_iter().map(hide));
         // A box with a length of zero goes on to the end of the file.
         patches.extend(rest.into_iter().flat_map(|at| [(at, [0; 4]), hide(at + 4)]));
         Ok(Shown {
@@ -271,20 +303,76 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         Ok(u16::from_be_bytes(count).into())
     }
 
-    /// Whether a list has all parts up to the end of the film. Only another list may be
-    /// behind them, which has its length at its end.
-    fn is_complete(&self, sidx: &Part<[u8; 4]>) -> Result<bool, MediaError> {
+    /// `None` for a list that FFmpeg passes, or that ends the film for it: without parts, or
+    /// with other lists in it.
+    fn list(&self, sidx: &Part<[u8; 4]>) -> Result<Option<List>, MediaError> {
         const ENTRY: usize = 12;
-        let first = self.entries(sidx)?;
-        // How far the first part is from the list.
-        let distance = self.number(first - 8)?;
-        let mut entries = vec![0; self.parts_in(sidx)? as usize * ENTRY];
+        let ([version], _) = self.bytes(sidx.body)?;
+        let (first, count) = (self.entries(sidx)?, self.parts_in(sidx)?);
+        let mut entries = vec![0; count as usize * ENTRY];
         self.input.read_from(first, &mut entries)?;
         let sizes = entries.as_chunks::<ENTRY>().0.iter();
-        let sizes = sizes.map(|[a, b, c, d, ..]| u64::from(u32::from_be_bytes([*a, *b, *c, *d])));
-        let end = sidx.end + sizes.sum::<u64>();
+        let sizes = sizes.map(|[a, b, c, d, ..]| u32::from_be_bytes([*a, *b, *c, *d]));
+        let Some(last) = sizes.clone().next_back() else {
+            return Ok(None);
+        };
+        if version > 1 || sizes.clone().any(|size| size > MAX_PART) {
+            return Ok(None);
+        }
+        // How far the first part is from the list, in 64 bits in the second version.
+        let (near, far) = (first - 8, (version == 1).then_some(first - 12));
+        let distance = far.map_or(Ok(0), |at| self.number(at))?;
+        let distance = u64::from(distance) << 32 | u64::from(self.number(near)?);
+        let parts = sidx.end.saturating_add(distance);
+        Ok(Some(List {
+            at: sidx.at,
+            track: self.number(sidx.body + 4)?,
+            has_short_length: sidx.body == sidx.at + 8,
+            distances: [Some(near), far],
+            count,
+            last: (first + (count - 1) * ENTRY as u64, last),
+            end: sidx.end,
+            parts: parts..parts.saturating_add(sizes.map(u64::from).sum()),
+        }))
+    }
+
+    /// What makes FFmpeg find all parts of the film with one of its `lists`, if that can be.
+    /// The parts begin at `first`.
+    ///
+    /// FFmpeg goes by a list only if its parts begin right behind it and go on to the end of
+    /// the film. But those of other tracks can be between them, and the last parts can have
+    /// nothing but sound. So such a list gets longer, and so does its last part.
+    fn complete(
+        &self,
+        lists: &[List],
+        others: &[List],
+        first: u64,
+    ) -> Result<Option<Vec<Patch>>, MediaError> {
+        // Only another list may be behind all parts, which has its length at its end.
         let other = u64::from(self.number(self.size.saturating_sub(4))?);
-        Ok(distance == 0 && (end == self.size || end + other == self.size))
+        let ends = [self.size, self.size.saturating_sub(other)];
+        let is_whole = |list: &&List| ends.contains(&list.parts.end);
+        let is_used = |list: &&List| list.parts.start == list.end && is_whole(list);
+        if lists.iter().any(|list| is_used(&list)) {
+            return Ok(Some(Vec::new()));
+        }
+        let ([list], Some(whole)) = (lists, lists.iter().chain(others).find(is_whole)) else {
+            return Ok(None);
+        };
+        let (last, size) = list.last;
+        let length = first.checked_sub(list.at);
+        let size = (whole.parts.end.checked_sub(list.parts.end)).map(|more| u64::from(size) + more);
+        let short = |number: Option<u64>| number.and_then(|number| u32::try_from(number).ok());
+        let (Some(length), Some(size)) = (short(length), short(size)) else {
+            return Ok(None);
+        };
+        if list.parts.start != first || !list.has_short_length || size > MAX_PART {
+            return Ok(None);
+        }
+        let mut patches = vec![(list.at, length.to_be_bytes()), (last, size.to_be_bytes())];
+        let distances = list.distances.into_iter().flatten();
+        patches.extend(distances.map(|at| (at, [0; 4])));
+        Ok(Some(patches))
     }
 
     /// Whether FFmpeg takes this for the header of a film. Some recorders give it its
@@ -295,7 +383,12 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
                 && matches!(&self.bytes(atom.at + 12)?.0, b"mvhd" | b"cmov"))
     }
 
-    fn header(&self, moov: &Part<[u8; 4]>, hidden: &mut Vec<u64>) -> Result<(), MediaError> {
+    /// Hides all tracks but one, and returns its number.
+    fn header(
+        &self,
+        moov: &Part<[u8; 4]>,
+        hidden: &mut Vec<u64>,
+    ) -> Result<Option<u32>, MediaError> {
         let mut tracks = Vec::new();
         self.atoms(moov.body, moov.end, &mut |atom| {
             match &atom.kind {
@@ -322,7 +415,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         let is_shown = |track: &Track| track.is_video && !chapters.contains(&track.id);
         let Some(shown) = tracks.iter().position(is_shown) else {
             return match tracks.is_empty() {
-                true => Ok(()),
+                true => Ok(None),
                 false => Err(MediaError::Unsupported),
             };
         };
@@ -332,7 +425,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         }
         hidden.extend(film.hidden);
         hidden.extend(tracks.iter().map(|track| track.name));
-        Ok(())
+        Ok(Some(film.id))
     }
 
     fn track(&self, trak: &Part<[u8; 4]>) -> Result<Track, MediaError> {
