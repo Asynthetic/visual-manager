@@ -494,8 +494,10 @@ mod tests {
         #[cfg(unix)]
         {
             let link = folder.0.join("link");
-            std::os::unix::fs::symlink(&file.0, &link).unwrap();
-            assert_eq!(read(&(link, file.1)), None);
+            // FAT and exFAT have none.
+            if std::os::unix::fs::symlink(&file.0, &link).is_ok() {
+                assert_eq!(read(&(link, file.1)), None);
+            }
         }
     }
 
