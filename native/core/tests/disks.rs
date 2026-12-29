@@ -656,6 +656,41 @@ fn agreeing_to_a_photo_changed_with_its_time_kept_ends_the_question() {
     );
 }
 
+/// Agreeing says that this is the right disk, so what was renamed there is found.
+#[test]
+fn agreeing_finds_photos_that_were_renamed_beside_several_edits() {
+    let folder = Folder::new();
+    if !is_exact(&folder.0) {
+        return; // Its numbers may change at any time.
+    }
+    card(&folder.card(), 1, 0);
+    let mut document = saved(&folder.card(), true);
+    for asset in &mut document.assets {
+        asset.flagged = true;
+    }
+    for index in 0..25 {
+        write(&folder.card(), index, 200_000 + 2 * index, 9);
+    }
+    fs::rename(path(&folder.card(), 39), path(&folder.card(), 139)).unwrap();
+    photo(&folder.card(), 200, 1, 9);
+    let (mut workspace, applied) = reopen(&document);
+    assert_eq!(applied.added.len(), 0);
+    let doubts = workspace.doubts().unwrap();
+    assert_eq!((doubts.files, doubts.new), (25, 2));
+
+    let applied = workspace.accept();
+    assert_eq!(applied.added.len(), 1);
+    let locators: Vec<_> = workspace.catalog().iter().collect();
+    assert_eq!(locators.len(), COUNT + 1);
+    let new_name = path(&folder.card(), 139);
+    let renamed = locators
+        .iter()
+        .find(|(_, it)| it.locator.as_path() == new_name);
+    assert!(workspace.is_flagged(renamed.unwrap().0));
+    assert_eq!(found_and_held(&workspace), (COUNT + 1, 0));
+    assert_eq!(reopen(&snapshot(&workspace)).0.doubts(), None);
+}
+
 #[test]
 fn a_rename_is_not_taken_from_another_disk() {
     let folder = Folder::new();
