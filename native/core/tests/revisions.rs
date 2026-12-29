@@ -1261,6 +1261,54 @@ fn a_file_that_is_found_but_never_read_is_left_alone_in_the_end() {
     assert_eq!((p.failure(one), p.wakes_at()), (None, None));
 }
 
+/// The probes of one turn miss the file and those of the other find it, over and over,
+/// until contradictions do not count any more. A look that found it is still not the last.
+#[test]
+fn a_file_that_only_some_probes_find_is_looked_at_a_few_times_more() {
+    let both = turns(assets(1)[0]).map(|it| d(it, 100.));
+    let one = both[0].asset;
+    for is_back in [true, false] {
+        let mut p = Previews::<Img, Shown>::new(LIMITS);
+        frame(&mut p, &both);
+        let look = |p: &mut Previews<Img, Shown>, failure| {
+            let [a, b] = std::array::from_fn(|_| {
+                p.dispatch().unwrap_or_else(|| {
+                    wake(p);
+                    p.dispatch().unwrap()
+                })
+            });
+            assert_eq!((a.work, b.work), (Work::Probe, Work::Probe));
+            done(p, &a, Outcome::Failed(failure));
+            done(p, &b, read(&b, 1));
+        };
+        for _ in 0..20 {
+            look(&mut p, Failure::Changing);
+        }
+        for _ in 0..3 {
+            look(&mut p, Failure::Unavailable);
+        }
+        assert_eq!(p.failure(one), Some(Failure::Unavailable));
+        assert!(p.wakes_at().is_some(), "the last look has found it");
+        if is_back {
+            wake(&mut p);
+            finish(&mut p, &both, 1);
+            assert_eq!((p.failure(one), p.wakes_at()), (None, None));
+        } else {
+            // Whenever it is being written again, all of this starts anew.
+            for _ in 0..3 {
+                look(&mut p, Failure::Changing);
+                for _ in 0..5 {
+                    look(&mut p, Failure::Unavailable);
+                    assert!(p.wakes_at().is_some());
+                }
+            }
+            look(&mut p, Failure::Unavailable);
+            assert_eq!(p.failure(one), Some(Failure::Unavailable));
+            assert!(p.dispatch().is_none() && p.wakes_at().is_none());
+        }
+    }
+}
+
 /// Some programs delete the file and write it anew, so that it is missing at times.
 #[test]
 fn a_file_that_is_written_anew_over_and_over_is_shown_in_the_end() {

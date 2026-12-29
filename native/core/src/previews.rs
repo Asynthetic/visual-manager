@@ -479,7 +479,10 @@ impl File {
         };
         if !agrees && !is_newer {
             match self.failure {
-                Some(_) => _ = self.dispute(now, false),
+                Some(failure) => {
+                    self.dispute(now, false);
+                    self.look_once_more(now, failure);
+                }
                 None => self.doubt(now),
             }
             return false;
