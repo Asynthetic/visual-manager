@@ -2132,6 +2132,13 @@ pub mod tests {
         assert!(view.read_with(cx, |view, _| view.early.is_empty()));
     }
 
+    /// The object that shows the file at `path`. A folder lists its files in any order.
+    fn object_at(workspace: &Workspace, path: &Path) -> ObjectId {
+        let is_it = |id: &ObjectId| (workspace.locator(*id)).is_some_and(|at| at.as_path() == path);
+        let mut objects = workspace.scene().objects().iter().map(|object| object.id);
+        objects.find(is_it).unwrap()
+    }
+
     /// What is saved about the picture at `path`: its object and its size.
     fn saved_shape(
         view: &Entity<WorkspaceView>,
@@ -2188,8 +2195,10 @@ pub mod tests {
             view.previews.recheck();
             view.canvas.look_from(unseen.0.bounds.origin, 1.0);
             cx.notify();
-            let objects = view.workspace.scene().objects().iter();
-            objects.last().unwrap().payload.shown()
+            let objects = view.workspace.scene().objects();
+            let id = object_at(&view.workspace, &last);
+            let shown = objects.iter().find(|object| object.id == id).unwrap();
+            shown.payload.shown()
         });
         settle(&view, cx);
         let is_there = view.read_with(cx, |view, _| view.previews.source(shown).is_some());
@@ -2253,7 +2262,7 @@ pub mod tests {
             let shown = view.update(cx, |view, cx| {
                 view.canvas.look_from(unseen.0.bounds.origin, 1.0);
                 cx.notify();
-                view.workspace.scene().objects().last().unwrap().id
+                object_at(&view.workspace, &last)
             });
             settle(&view, cx);
             let pixels = view.read_with(cx, |view, _| view.pixels(shown));
@@ -2314,7 +2323,7 @@ pub mod tests {
             settle(&view, cx);
             if is_turned {
                 view.update(cx, |view, cx| {
-                    let id = view.workspace.scene().objects().last().unwrap().id;
+                    let id = object_at(&view.workspace, &last);
                     view.canvas.select([id].into_iter().collect());
                     view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
                 });
