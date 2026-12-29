@@ -707,7 +707,13 @@ pub fn look(
                 Finding::Renamed(_, before, _) => before,
                 _ => &now.locator,
             };
-            revisions.get(id) != Some(&now.revision) && !is_same_disk(&places, path.as_path())
+            // One that came and went meanwhile has left nothing but this.
+            let is_there = || {
+                let volume = |it: &Observation| it.file_key.map(|key| key.volume);
+                survey::look(now.locator.as_path()).is_ok_and(|it| volume(&it) == volume(now))
+            };
+            revisions.get(id) != Some(&now.revision)
+                && !(is_same_disk(&places, path.as_path()) && is_there())
         };
         // Several are gone from a disk that nobody has judged, and others are there.
         let is_gone = |finding: &&Finding| matches!(finding, Finding::Absent(_, path, _) if !is_same_disk(&places, path.as_path()));

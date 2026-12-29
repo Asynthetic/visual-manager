@@ -452,8 +452,12 @@ pub(crate) fn traverse(
                     if is_ours(&entry.file_name()) {
                         continue;
                     }
+                    let metadata = match entry.metadata() {
+                        // It was deleted since it was listed.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        metadata => metadata.ok(),
+                    };
                     progress.files += 1;
-                    let metadata = entry.metadata().ok();
                     batcher
                         .observations
                         .push(observation(entry.path(), metadata.as_ref()));
