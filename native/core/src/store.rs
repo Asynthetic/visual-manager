@@ -13,18 +13,23 @@
 //! synced afterwards, a power failure could still bring the old file back, which
 //! [`Saved::doubt`] reports.
 //!
-//! Only files that begin like a workspace are ever replaced, whatever the user
+//! Only files that say that they are workspaces are ever replaced, whatever the user
 //! has confirmed, so a mistaken choice cannot destroy a photo. That holds against
 //! any program for a name that was free: the new file never replaces one that
 //! appears in the last instant. An existing workspace is checked and replaced under
 //! its lock, which other running apps respect. Any other program that writes it
 //! between these two steps loses its version.
 //!
+//! A free name goes to the finished file by a rename that fails if the name is
+//! taken, or else by a hard link. A few volumes have neither, such as FAT and exFAT
+//! under macOS. Only there, a new file is filled under its own name. An app that
+//! ends in the middle of that leaves its beginning, which can be replaced like any
+//! damaged workspace, or for an instant an empty file, which nothing here removes.
+//!
 //! The new file gets the permission bits of the old one. Its extended
 //! attributes, access lists and other hard links are not carried over.
 
 use std::{
-    collections::HashSet,
     fmt,
     fs::{self, File, OpenOptions, TryLockError},
     hash::{DefaultHasher, Hash, Hasher},
@@ -36,8 +41,9 @@ use std::{
 
 use crate::{
     discovery,
-    document::{self, Document, DocumentError, FORMAT, MAX_BYTES, VERSION},
-    identity::Revision,
+    document::{self, Document, DocumentError, MAX_BYTES, VERSION},
+    evidence::{self, Evidence, SAMPLE},
+    identity::{FileKey, Revision},
 };
 
 /// How long another app may take between checking the target and replacing it.
@@ -46,11 +52,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// How often the target may turn out to be another file just before the rename.
 /// Each time, someone else has finished a save.
 const ROUNDS: usize = 100;
-/// Files copied through FAT or an archive have times in steps of two seconds.
-const SAME_TIME_NS: u64 = 2_000_000_000;
-/// Paths that are tried to find out where the media is now.
-const SAMPLE: usize = 32;
-/// Where the format and version of a file have to appear.
+/// What a file that is filled under its own name gets first. Holds the format and
+/// version, which tell a beginning from someone else's file.
 const HEAD: u64 = 4096;
 /// Temporary files with fixed names for each target, so that ones left behind
 /// by a crash are found and used again instead of piling up.
@@ -132,72 +135,31 @@ pub fn open(contents: &Contents) -> Result<Document, LoadError> {
         return Ok(stored.resolve(None));
     }
     let sample: Vec<_> = stored.sample(SAMPLE).collect();
+    let contents: Vec<_> = stored.contents(SAMPLE).collect();
     // The saved folder needs no proof. Another one does: without it, the files
     // count as missing, and the user can point to them.
-    let last = roots.last().map(|root| Evidence::gather(root, &sample));
-    let last = last.filter(Evidence::is_proof).unwrap_or_default();
+    let prove = |root: &PathBuf| {
+        let found = Evidence::gather(root, &sample);
+        let is_proof = found.is_proof() && !evidence::is_another_disk(root, &contents);
+        is_proof.then_some(found)
+    };
+    let last = roots.last().and_then(|root| Some((root, prove(root)?)));
     let others = &roots[..roots.len() - 1];
     let moved = others.iter().find(|root| {
-        let found = Evidence::gather(root, &sample);
-        found.is_proof() && found.rank() >= last.rank()
+        // If both would do, only equal contents make it the same which one is used.
+        prove(root).is_some_and(|found| {
+            (last.as_ref()).is_none_or(|(saved, last)| {
+                found.rank() >= last.rank() && evidence::have_same_contents(root, saved, &sample)
+            })
+        })
     });
     let moved = moved.cloned();
-    drop(sample);
+    drop((sample, contents));
     // The path that was saved may lead to the same folder through a link. It is
     // the one that the user knows.
     let saved = roots.last().and_then(|root| root.canonicalize().ok());
     let root = moved.filter(|root| root.canonicalize().ok() != saved);
     Ok(stored.resolve(root))
-}
-
-/// How well the files in a folder fit those that a workspace knows. Names prove
-/// nothing, because cameras use them again: another folder may well hold other
-/// photos called `DSCF0001.JPG`. Nor does the size of uncompressed files, which is
-/// the same for all of them.
-#[derive(Default)]
-struct Evidence {
-    /// Files whose size is known, which all of the others are compared to.
-    known: usize,
-    /// Have the same size and time.
-    exact: usize,
-    /// Have the same size.
-    fits: usize,
-    /// Different sizes among those.
-    sizes: HashSet<u64>,
-}
-
-impl Evidence {
-    fn gather(root: &Path, sample: &[(&Path, Option<Revision>)]) -> Self {
-        let mut evidence = Self::default();
-        for (path, revision) in sample {
-            let Some(revision) = revision else { continue };
-            evidence.known += 1;
-            let Ok(metadata) = fs::symlink_metadata(root.join(path)) else {
-                continue;
-            };
-            let found = discovery::observation(PathBuf::new(), Some(&metadata)).revision;
-            let Some(found) = found.filter(|_| metadata.is_file()) else {
-                continue;
-            };
-            if found.size == revision.size {
-                let apart = found.modified_ns.abs_diff(revision.modified_ns);
-                evidence.exact += usize::from(apart < SAME_TIME_NS);
-                evidence.fits += 1;
-                evidence.sizes.insert(found.size);
-            }
-        }
-        evidence
-    }
-
-    /// Whether these can only be the same files, or copies of them.
-    fn is_proof(&self) -> bool {
-        let most = |count: usize| 2 * count > self.known;
-        most(self.exact) || self.sizes.len() > 1 && most(self.sizes.len())
-    }
-
-    fn rank(&self) -> (usize, usize) {
-        (self.exact, self.fits)
-    }
 }
 
 fn revision(file: &File) -> io::Result<Option<Revision>> {
@@ -224,6 +186,8 @@ pub enum SaveError {
     Changed,
     /// The target exists and is something other than a workspace.
     NotAWorkspace,
+    /// The target exists and is empty.
+    Empty,
     /// The target was written by a later version of the app.
     TooNew(u64),
     /// It could not be opened again.
@@ -239,6 +203,10 @@ impl fmt::Display for SaveError {
             Self::NotAWorkspace => {
                 f.write_str("the existing file is not a Visual Manager workspace")
             }
+            Self::Empty => f.write_str(
+                "an empty file has this name. A save that was interrupted can leave one, \
+                 but it may also be someone else’s. Delete it or choose another name",
+            ),
             Self::TooNew(version) => write!(
                 f,
                 "the existing file was saved by a newer version of Visual Manager \
@@ -282,9 +250,19 @@ enum Step {
     Write,
     Sync,
     Check,
+    /// Before each attempt to lock the target.
+    Lock,
+    /// The target is locked, or there is none.
+    Turn,
     Rename,
-    /// Failing here means that the volume has no hard links.
+    /// Failing here as unsupported means that the volume cannot do it.
+    Exclusive,
+    /// The same for hard links.
     Link,
+    /// The name has been taken by an empty file.
+    Claim,
+    /// That file has its beginning.
+    Fill,
     SyncFolder,
 }
 
@@ -324,13 +302,7 @@ fn save_observed(
         let bytes = output.get_ref().1;
         drop(output);
         reached(Step::Sync)?;
-        // On macOS this also asks the disk to empty its cache, which some network
-        // volumes cannot do. Refusing to save there would help nobody.
-        let doubt = match temporary.file.sync_all() {
-            Err(error) if is_unsupported(&error) => Some(error),
-            result => result.map(|()| None)?,
-        };
-        Ok((bytes, doubt))
+        Ok((bytes, sync(&temporary.file)?))
     };
     let (bytes, doubt) = write(&mut temporary).map_err(|error: io::Error| {
         let reason = error.get_ref().and_then(|reason| reason.downcast_ref());
@@ -339,7 +311,7 @@ fn save_observed(
             _ => SaveError::Io("write the file", error),
         }
     })?;
-    publish(&mut temporary, path, replace, &mut reached)?;
+    let doubt = publish(&mut temporary, path, replace, &mut reached)?.or(doubt);
 
     let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder));
     Ok(Saved {
@@ -350,7 +322,18 @@ fn save_observed(
     })
 }
 
+/// Makes a file outlast a power failure, or says why it might not.
+fn sync(file: &File) -> io::Result<Option<io::Error>> {
+    // On macOS this also asks the disk to empty its cache, which some network
+    // volumes cannot do. Refusing to save there would help nobody.
+    match file.sync_all() {
+        Err(error) if is_unsupported(&error) => Ok(Some(error)),
+        result => result.map(|()| None),
+    }
+}
+
 /// Gives the finished file its name, if whatever has that name may be replaced.
+/// Returns the doubt about a file that had to be written once more.
 ///
 /// Nothing ever replaces a file that appears where there was none, whoever makes
 /// it. An existing one is replaced under its lock, so that running apps take turns
@@ -361,89 +344,190 @@ fn publish(
     path: &Path,
     replace: Replace,
     reached: &mut impl FnMut(Step) -> io::Result<()>,
-) -> Result<(), SaveError> {
+) -> Result<Option<io::Error>, SaveError> {
     let failed = |error| SaveError::Io("replace the file", error);
     for _ in 0..ROUNDS {
         reached(Step::Check).map_err(|error| SaveError::Io("check the existing file", error))?;
-        let turn = take_turn(path).map_err(failed)?;
+        let turn = take_turn(path, reached)
+            .map_err(|error| SaveError::Io("lock the existing file", error))?;
+        reached(Step::Turn).map_err(failed)?;
         let exists = check_target(path, replace)?.is_some();
         reached(Step::Rename).map_err(failed)?;
-        if exists {
-            // Someone may have replaced it while this waited for its turn.
-            if turn.as_ref().is_some_and(|turn| !is_same(turn, path)) {
-                continue;
-            }
-            fs::rename(&temporary.path, path).map_err(failed)?;
-        } else {
-            // Unlike a rename, both of these fail if the name is taken.
-            let linked = reached(Step::Link).and_then(|()| fs::hard_link(&temporary.path, path));
-            match linked {
-                Ok(()) => drop(fs::remove_file(&temporary.path)),
-                Err(error) if is_taken(&error) => continue,
-                // FAT and some network volumes have no links.
-                Err(_) => match File::create_new(path) {
-                    Ok(_) => {
-                        if let Err(error) = fs::rename(&temporary.path, path) {
-                            let _ = fs::remove_file(path);
-                            return Err(failed(error));
-                        }
-                    }
-                    Err(error) if is_taken(&error) => continue,
-                    Err(error) => return Err(failed(error)),
-                },
-            }
+        if !temporary.is_in_place() {
+            return Err(failed(io::Error::other("its temporary file has gone")));
         }
+        let doubt = match &turn {
+            Some(turn) if exists && turn.holds(path) => {
+                fs::rename(&temporary.path, path).map_err(failed)?;
+                None
+            }
+            None if !exists => match temporary.appear(path, reached) {
+                Ok(doubt) => doubt,
+                Err(error) if is_taken(&error) => continue,
+                Err(error) => return Err(failed(error)),
+            },
+            // It has appeared, gone or been replaced since.
+            _ => continue,
+        };
         temporary.renamed = true;
         // It is the target now, and others may take their turn.
         let _ = temporary.file.unlock();
-        return Ok(());
+        return Ok(doubt);
     }
     Err(failed(io::Error::other("other programs keep replacing it")))
+}
+
+/// Renames a file. Fails with `AlreadyExists` if the name is taken, whoever has just
+/// taken it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let text = |path: &Path| CString::new(path.as_os_str().as_bytes());
+    let (from, to) = (text(from)?, text(to)?);
+    // SAFETY: Both are strings that end with a zero and outlive the call, which keeps
+    // neither of them.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: As above.
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    match result {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn is_taken(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::AlreadyExists
 }
 
-/// Locks an existing target until the result is dropped. Without support for locks
-/// there is none, and two apps that save at the same instant can overwrite each
-/// other.
-fn take_turn(path: &Path) -> io::Result<Option<File>> {
+/// The right to replace the file that has the name.
+struct Turn {
+    /// None on a volume without locks, or without permission to read the file. Two
+    /// apps that save at the same instant can overwrite each other there.
+    _lock: Option<File>,
+    key: Option<FileKey>,
+}
+
+impl Turn {
+    /// Whether the name still belongs to that file.
+    fn holds(&self, path: &Path) -> bool {
+        self.key.is_some() && self.key == key(fs::symlink_metadata(path))
+    }
+}
+
+/// Waits for the lock of an existing target, which is free again when the result is
+/// dropped. None if no file has the name.
+fn take_turn(
+    path: &Path,
+    reached: &mut impl FnMut(Step) -> io::Result<()>,
+) -> io::Result<Option<Turn>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        metadata => metadata?,
+    };
     // Opening a pipe would wait for its writer.
-    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+    if !metadata.is_file() {
         return Ok(None);
     }
-    let Ok(file) = File::open(path) else {
-        return Ok(None);
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(Some(Turn {
+                _lock: None,
+                key: key(Ok(metadata)),
+            }));
+        }
+        Err(error) => return Err(error),
     };
+    let key = key(file.metadata());
     let start = Instant::now();
     loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
-            Err(TryLockError::Error(_)) => return Ok(None),
+        let locked = reached(Step::Lock)
+            .map_err(TryLockError::Error)
+            .and_then(|()| file.try_lock());
+        let lock = match locked {
+            Ok(()) => Some(file),
+            Err(TryLockError::Error(error)) if has_no_locks(&error) => None,
+            Err(TryLockError::Error(error)) => return Err(error),
             Err(TryLockError::WouldBlock) if start.elapsed() > PATIENCE => {
                 let reason = "another program is using it";
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
             }
-            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(2)),
-        }
+            Err(TryLockError::WouldBlock) => {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+        };
+        return Ok(Some(Turn { _lock: lock, key }));
     }
+}
+
+fn key(metadata: io::Result<fs::Metadata>) -> Option<FileKey> {
+    discovery::observation(PathBuf::new(), metadata.ok().as_ref()).file_key
 }
 
 /// Whether a path still leads to a file that was opened there.
 fn is_same(file: &File, path: &Path) -> bool {
-    let key = |metadata: io::Result<fs::Metadata>| {
-        discovery::observation(PathBuf::new(), metadata.ok().as_ref()).file_key
-    };
     let opened = key(file.metadata());
     opened.is_some() && opened == key(fs::symlink_metadata(path))
 }
 
+/// The volume cannot do it at all, as opposed to a failure.
 fn is_unsupported(error: &io::Error) -> bool {
+    // Apple has two codes for this, and `std` knows only one of them.
+    #[cfg(unix)]
+    if (error.raw_os_error()).is_some_and(|code| code == libc::ENOTSUP || code == libc::EOPNOTSUPP)
+    {
+        return true;
+    }
     matches!(
         error.kind(),
         io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
     )
+}
+
+/// The same for giving a file a new name in an unusual way. FAT refuses links as if
+/// they were not allowed, and so do some sandboxes with calls that they do not know.
+fn has_no_such_way(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return true;
+    }
+    is_unsupported(error)
+}
+
+/// The same for locks. NFS wants files that are open for writing, or has no server
+/// for them.
+fn has_no_locks(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if (error.raw_os_error()).is_some_and(|code| code == libc::ENOLCK || code == libc::EBADF) {
+        return true;
+    }
+    is_unsupported(error)
+}
+
+/// Makes a file and its name outlast a power failure, as far as the volume can.
+pub(crate) fn settle(path: &Path) -> io::Result<()> {
+    sync(&File::open(path)?)?;
+    match sync_folder(path.parent().unwrap_or(Path::new("/"))) {
+        Err(error) if is_unsupported(&error) => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(unix)]
@@ -467,8 +551,7 @@ fn check_target(path: &Path, replace: Replace) -> Result<Option<fs::Permissions>
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(failed(error)),
         };
-        // On a volume without hard links, another save may have just taken the name
-        // and be about to fill it.
+        // Another save may have just taken the name and be about to fill the file.
         let is_waiting = matches!(replace, Replace::Any)
             && metadata.is_file()
             && metadata.len() == 0
@@ -487,31 +570,15 @@ fn check_target(path: &Path, replace: Replace) -> Result<Option<fs::Permissions>
         Replace::Nothing => return Err(SaveError::Exists),
         Replace::Known(revision) if current != Some(revision) => return Err(SaveError::Changed),
         Replace::Known(_) => return Ok(Some(metadata.permissions())),
+        Replace::Any if metadata.len() == 0 => return Err(SaveError::Empty),
         Replace::Any => {}
     }
-    let mut head = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(HEAD).read_to_end(&mut head))
-        .map_err(failed)?;
-    match version(&String::from_utf8_lossy(&head)) {
+    let version = File::open(path).and_then(document::stated_version);
+    match version.map_err(failed)? {
         Some(version) if version > VERSION => Err(SaveError::TooNew(version)),
         Some(_) => Ok(Some(metadata.permissions())),
         None => Err(SaveError::NotAWorkspace),
     }
-}
-
-/// The version that the beginning of a workspace states. Works for one that is
-/// damaged further on, which may be replaced.
-fn version(head: &str) -> Option<u64> {
-    let value = |name: &str| {
-        let (_, rest) = head.split_once(&format!("\"{name}\""))?;
-        Some(rest.trim_start().strip_prefix(':')?.trim_start())
-    };
-    let format = head.trim_start().starts_with('{')
-        && value("format")?.starts_with(&format!("\"{FORMAT}\""));
-    let digits = value("version").filter(|_| format)?;
-    let end = digits.find(|c: char| !c.is_ascii_digit())?;
-    digits[..end].parse().ok()
 }
 
 /// Refuses to write more than can be read again, and counts.
@@ -534,7 +601,8 @@ impl Write for Bounded<'_> {
 }
 
 /// A file beside the target that disappears unless it was renamed. It stays
-/// locked while it is written, which tells it from one left by a crash.
+/// locked while it is written, which tells it from one left by a crash. Whatever
+/// else may have got its name is left alone.
 struct Temporary {
     path: PathBuf,
     file: File,
@@ -574,11 +642,77 @@ impl Temporary {
             "too many unfinished saves",
         ))
     }
+
+    fn is_in_place(&self) -> bool {
+        is_same(&self.file, &self.path)
+    }
+
+    /// Moves the finished file to a free name. Fails with `AlreadyExists` if someone
+    /// has taken it. Returns the doubt about a file that was written once more.
+    fn appear(
+        &mut self,
+        path: &Path,
+        reached: &mut impl FnMut(Step) -> io::Result<()>,
+    ) -> io::Result<Option<io::Error>> {
+        match reached(Step::Exclusive).and_then(|()| rename_new(&self.path, path)) {
+            Err(error) if has_no_such_way(&error) => {}
+            result => return result.map(|()| None),
+        }
+        match reached(Step::Link).and_then(|()| fs::hard_link(&self.path, path)) {
+            Err(error) if has_no_such_way(&error) => {}
+            result => {
+                result?;
+                let _ = fs::remove_file(&self.path);
+                return Ok(None);
+            }
+        }
+        self.claim(path, reached)
+    }
+
+    /// The last resort: takes the name with a new file and copies the contents to it.
+    /// Never replaces anything either, but others can see it unfinished.
+    fn claim(
+        &mut self,
+        path: &Path,
+        reached: &mut impl FnMut(Step) -> io::Result<()>,
+    ) -> io::Result<Option<io::Error>> {
+        let mut source = File::open(&self.path)?;
+        let mut head = Vec::new();
+        (&mut source).take(HEAD).read_to_end(&mut head)?;
+        let mut options = OpenOptions::new();
+        let mut target = options.write(true).create_new(true).open(path)?;
+        // Without waiting, because whoever has the lock already may be waiting for
+        // the contents.
+        let _ = target.try_lock();
+        let mut fill = || {
+            reached(Step::Claim)?;
+            // At once, so that a beginning is known for what it is.
+            target.write_all(&head)?;
+            reached(Step::Fill)?;
+            io::copy(&mut source, &mut target)?;
+            sync(&target)
+        };
+        match fill() {
+            Ok(doubt) => {
+                if self.is_in_place() {
+                    let _ = fs::remove_file(&self.path);
+                }
+                self.file = target;
+                Ok(doubt)
+            }
+            Err(error) => {
+                if is_same(&target, path) {
+                    let _ = fs::remove_file(path);
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        if !self.renamed {
+        if !self.renamed && self.is_in_place() {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -611,7 +745,7 @@ fn is_new(metadata: &fs::Metadata) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        document::{Asset, Key, Object, Root},
+        document::{Asset, FORMAT, Key, Object, Root},
         geometry::{Rect, Turn},
         identity::Locator,
     };
@@ -692,6 +826,21 @@ mod tests {
         io::Error::from(io::ErrorKind::StorageFull)
     }
 
+    /// A volume with neither exclusive renames nor hard links.
+    fn only_plain_files(at: Step) -> io::Result<()> {
+        match at {
+            Step::Exclusive | Step::Link => Err(io::ErrorKind::Unsupported.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The temporary file of the save in progress.
+    fn unfinished(folder: &Folder) -> PathBuf {
+        let names = folder.names();
+        let mut ours = names.iter().filter(|name| name.starts_with(".vmanager-"));
+        folder.0.join(ours.next().expect("a temporary file"))
+    }
+
     #[test]
     fn a_failure_before_the_rename_leaves_the_old_file_and_nothing_else() {
         let folder = Folder::new();
@@ -763,11 +912,15 @@ mod tests {
         let path = folder.0.join("a.vmanager");
         let new = document(1, &folder.0);
         let refuse = |replace| save(&new, &path, replace).unwrap_err();
-        for media in [&b"\xff\xd8\xff\xe0 a photo"[..], b"", b"{\"items\": []}"] {
+        for media in [&b"\xff\xd8\xff\xe0 a photo"[..], b"{\"items\": []}"] {
             fs::write(&path, media).unwrap();
             assert!(matches!(refuse(Replace::Any), SaveError::NotAWorkspace));
             assert_eq!(fs::read(&path).unwrap(), media);
         }
+        // Whoever made an empty one, it is said to be there and stays.
+        fs::write(&path, "").unwrap();
+        assert!(matches!(refuse(Replace::Any), SaveError::Empty));
+        assert_eq!(fs::read(&path).unwrap(), b"");
         let later = format!("{{ \"format\" : \"{FORMAT}\",\n \"version\" : 12 , \"x\": 1}}");
         fs::write(&path, &later).unwrap();
         assert!(matches!(refuse(Replace::Any), SaveError::TooNew(12)));
@@ -927,16 +1080,14 @@ mod tests {
             assert_eq!(folder.names(), ["a.vmanager"]);
         }
 
-        // The same without hard links, where the name is taken first.
+        // The same without a way to give a finished file a new name.
         for others in [None, Some(&b"a photo"[..])] {
             fs::remove_file(&path).unwrap();
-            let result = save_observed(&new, &path, Replace::Nothing, |at| match (at, others) {
-                (Step::Link, None) => Err(io::ErrorKind::Unsupported.into()),
-                (Step::Link, Some(others)) => {
+            let result = save_observed(&new, &path, Replace::Nothing, |at| {
+                if let (Step::Link, Some(others)) = (at, others) {
                     fs::write(&path, others)?;
-                    Err(io::ErrorKind::Unsupported.into())
                 }
-                _ => Ok(()),
+                only_plain_files(at)
             });
             match others {
                 None => assert_eq!(load(&path), new),
@@ -964,7 +1115,7 @@ mod tests {
         assert_eq!(folder.names(), ["a.vmanager"]);
     }
 
-    /// As on exFAT, where the name is taken by an empty file first.
+    /// As on exFAT under macOS, where a new file is filled under its own name.
     #[test]
     fn simultaneous_first_saves_without_hard_links_all_succeed() {
         let folder = Folder::new();
@@ -975,10 +1126,7 @@ mod tests {
             let start = std::sync::Barrier::new(documents.len());
             let save = |document| {
                 start.wait();
-                save_observed(document, &path, Replace::Any, |at| match at {
-                    Step::Link => Err(io::ErrorKind::Unsupported.into()),
-                    _ => Ok(()),
-                })
+                save_observed(document, &path, Replace::Any, only_plain_files)
             };
             std::thread::scope(|scope| {
                 for document in &documents {
@@ -1053,6 +1201,318 @@ mod tests {
             let _ = fs::remove_dir(&project);
             fs::remove_dir_all(&moved).unwrap();
             fs::remove_dir(&elsewhere).unwrap();
+        }
+    }
+
+    /// Another running app may have just examined it, and be about to replace it.
+    #[test]
+    fn a_target_that_appears_before_its_turn_is_replaced_only_under_its_lock() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let (new, other) = (document(1, &folder.0), document(4, &folder.0));
+        let mut once = Some(&other);
+        let mut is_locked = None;
+        save_observed(&new, &path, Replace::Any, |at| {
+            match at {
+                Step::Turn => {
+                    if let Some(other) = once.take() {
+                        save(other, &path, Replace::Nothing).unwrap();
+                    }
+                }
+                Step::Rename => is_locked = Some(File::open(&path)?.try_lock().is_err()),
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(is_locked, Some(true));
+        assert_eq!(load(&path), new);
+        assert_eq!(folder.names(), ["a.vmanager"]);
+    }
+
+    #[test]
+    fn a_lock_that_fails_is_an_error_and_one_that_is_unsupported_is_not() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let (old, new) = (document(1, &folder.0), document(2, &folder.0));
+        save(&old, &path, Replace::Nothing).unwrap();
+        let save = |kind: io::ErrorKind| {
+            save_observed(&new, &path, Replace::Any, |at| match at {
+                Step::Lock => Err(kind.into()),
+                _ => Ok(()),
+            })
+        };
+        let result = save(io::ErrorKind::StorageFull);
+        assert!(matches!(result, Err(SaveError::Io(..))), "{result:?}");
+        assert_eq!(load(&path), old);
+        save(io::ErrorKind::Unsupported).unwrap();
+        assert_eq!(load(&path), new);
+        assert_eq!(folder.names(), ["a.vmanager"]);
+    }
+
+    #[test]
+    fn a_target_replaced_while_waiting_is_looked_at_again() {
+        let folder = Folder::new();
+        let (path, beside) = (folder.0.join("a.vmanager"), folder.0.join("b.vmanager"));
+        let (new, other) = (document(1, &folder.0), document(4, &folder.0));
+        for asked in [true, false] {
+            let _ = fs::remove_file(&path);
+            let known = save(&new, &path, Replace::Nothing).unwrap().revision;
+            save(&other, &beside, Replace::Any).unwrap();
+            let replace = match asked {
+                true => Replace::Any,
+                false => Replace::Known(known.unwrap()),
+            };
+            let held = File::open(&path).unwrap();
+            held.lock().unwrap();
+            let mut held = Some(held);
+            let result = save_observed(&new, &path, replace, |at| {
+                // It has opened the first file by now, and is about to try its lock.
+                if at == Step::Lock
+                    && let Some(held) = held.take()
+                {
+                    fs::rename(&beside, &path)?;
+                    drop(held);
+                }
+                Ok(())
+            });
+            match asked {
+                true => assert_eq!(load(&path), new),
+                false => {
+                    assert!(matches!(result, Err(SaveError::Changed)), "{result:?}");
+                    assert_eq!(load(&path), other);
+                }
+            }
+            assert_eq!(folder.names(), ["a.vmanager"]);
+        }
+    }
+
+    #[test]
+    fn a_temporary_file_of_someone_else_is_neither_published_nor_removed() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let (old, new) = (document(1, &folder.0), document(2, &folder.0));
+        for exists in [false, true] {
+            if exists {
+                save(&old, &path, Replace::Nothing).unwrap();
+            }
+            let before = fs::read(&path).ok();
+            let result = save_observed(&new, &path, Replace::Any, |at| {
+                if at == Step::Rename {
+                    let temporary = unfinished(&folder);
+                    fs::remove_file(&temporary)?;
+                    fs::write(&temporary, "of someone else")?;
+                }
+                Ok(())
+            });
+            assert!(matches!(result, Err(SaveError::Io(..))), "{result:?}");
+            assert_eq!(fs::read(&path).ok(), before);
+            let temporary = unfinished(&folder);
+            assert_eq!(fs::read(&temporary).unwrap(), b"of someone else");
+            fs::remove_file(temporary).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_missing_feature_leads_to_the_next_way() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let new = document(1, &folder.0);
+        let save = |failing: Step, error: fn() -> io::Error| {
+            save_observed(&new, &path, Replace::Nothing, |at| match at {
+                at if at == failing => Err(error()),
+                Step::Exclusive => Err(io::ErrorKind::Unsupported.into()),
+                _ => Ok(()),
+            })
+        };
+        for failing in [Step::Exclusive, Step::Link] {
+            let result = save(failing, fail);
+            assert!(matches!(result, Err(SaveError::Io(..))), "{failing:?}");
+            assert!(folder.names().is_empty(), "{failing:?}");
+            // FAT refuses links like this, and some sandboxes unknown calls.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let denied = save(failing, || io::Error::from_raw_os_error(libc::EACCES));
+                assert!(matches!(denied, Err(SaveError::Io(..))), "{failing:?}");
+                assert!(folder.names().is_empty(), "{failing:?}");
+                for error in [
+                    || io::Error::from_raw_os_error(libc::EPERM),
+                    || io::Error::from_raw_os_error(libc::ENOTSUP),
+                ] {
+                    save(failing, error).unwrap();
+                    assert_eq!(folder.names(), ["a.vmanager"], "{failing:?}");
+                    assert_eq!(load(&path), new);
+                    fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_save_that_fails_while_filling_leaves_nothing() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        for failing in [Step::Claim, Step::Fill] {
+            let result = save_observed(&document(50, &folder.0), &path, Replace::Any, |at| {
+                assert_eq!(path.exists(), at == Step::Claim || at == Step::Fill);
+                match at == failing {
+                    true => Err(fail()),
+                    false => only_plain_files(at),
+                }
+            });
+            assert!(matches!(result, Err(SaveError::Io(..))), "{failing:?}");
+            assert!(folder.names().is_empty(), "{failing:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_takes_the_name_during_a_claim_is_kept() {
+        let folder = Folder::new();
+        let (path, beside) = (folder.0.join("a.vmanager"), folder.0.join("photo"));
+        for step in [Step::Claim, Step::Fill] {
+            let result = save_observed(&document(50, &folder.0), &path, Replace::Any, |at| {
+                if at == step {
+                    fs::write(&beside, "a photo")?;
+                    fs::rename(&beside, &path)?;
+                    return Err(fail());
+                }
+                only_plain_files(at)
+            });
+            assert!(matches!(result, Err(SaveError::Io(..))), "{step:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"a photo", "{step:?}");
+            assert_eq!(folder.names(), ["a.vmanager"], "{step:?}");
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// Without locks either, the last one wins, as always.
+    #[test]
+    fn a_save_during_a_claim_leaves_one_whole_file() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let (first, second) = (document(50, &folder.0), document(60, &folder.0));
+        save_observed(&first, &path, Replace::Any, |at| {
+            if at == Step::Fill {
+                save_observed(&second, &path, Replace::Any, |at| match at {
+                    Step::Lock => Err(io::ErrorKind::Unsupported.into()),
+                    _ => Ok(()),
+                })
+                .unwrap();
+            }
+            only_plain_files(at)
+        })
+        .unwrap();
+        assert_eq!(load(&path), second);
+        assert_eq!(folder.names(), ["a.vmanager"]);
+    }
+
+    /// The test runs itself again as the process that is killed, which stops at the
+    /// two moments that only volumes without the better ways have.
+    #[test]
+    fn a_killed_first_save_can_be_repeated() {
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
+        const ROLE: &str = "VM_STORE_VICTIM";
+        const NAME: &str = "store::tests::a_killed_first_save_can_be_repeated";
+        const REACHED: &str = "the moment has come";
+        if let Some(role) = std::env::var_os(ROLE) {
+            let role = role.into_string().unwrap();
+            let (step, folder) = role.split_once(' ').unwrap();
+            let folder = Path::new(folder);
+            let _ = save_observed(
+                &document(50, folder),
+                &folder.join("a.vmanager"),
+                Replace::Any,
+                |at| {
+                    if format!("{at:?}") == step {
+                        writeln!(io::stdout(), "\n{REACHED}")?;
+                        thread::sleep(Duration::from_secs(60)); // It is killed before.
+                    }
+                    only_plain_files(at)
+                },
+            );
+            panic!("not killed");
+        }
+        for step in [Step::Claim, Step::Fill] {
+            let folder = Folder::new();
+            let path = folder.0.join("a.vmanager");
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .env(ROLE, format!("{step:?} {}", folder.0.display()))
+                .args(["--exact", NAME, "--nocapture"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let reached = lines.map_while(Result::ok).any(|line| line == REACHED);
+            child.kill().unwrap(); // SIGKILL
+            child.wait().unwrap();
+            assert!(reached, "{step:?}");
+
+            let left = fs::read(&path).unwrap();
+            let again = document(3, &folder.0);
+            let result = save(&again, &path, Replace::Any);
+            if step == Step::Claim {
+                // Nobody can tell whose it is.
+                assert!(left.is_empty());
+                assert!(matches!(result, Err(SaveError::Empty)), "{result:?}");
+                assert_eq!(fs::read(&path).unwrap(), b"");
+                fs::remove_file(&path).unwrap();
+                save(&again, &path, Replace::Nothing).unwrap();
+            } else {
+                assert_eq!(left.len() as u64, HEAD);
+                assert!(document::parse(&left).is_err(), "only a beginning");
+                result.unwrap();
+            }
+            assert_eq!(load(&path), again);
+            assert_eq!(folder.names(), ["a.vmanager"]);
+        }
+    }
+
+    /// Whatever the volume can do. Meant to be run with TMPDIR on others as well.
+    #[test]
+    fn first_saves_on_this_volume_never_replace_anything() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let new = document(50, &folder.0);
+        save(&new, &path, Replace::Nothing).unwrap();
+        assert_eq!(load(&path), new);
+        let result = save(&document(1, &folder.0), &path, Replace::Nothing);
+        assert!(matches!(result, Err(SaveError::Exists)), "{result:?}");
+        assert_eq!(load(&path), new);
+
+        fs::remove_file(&path).unwrap();
+        let result = save_observed(&new, &path, Replace::Any, |at| match at {
+            Step::Rename => fs::write(&path, "a photo"),
+            _ => Ok(()),
+        });
+        assert!(
+            matches!(result, Err(SaveError::NotAWorkspace)),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"a photo");
+
+        let documents: Vec<_> = (1..=6).map(|count| document(count, &folder.0)).collect();
+        for round in 0..20 {
+            fs::remove_file(&path).unwrap();
+            let start = std::sync::Barrier::new(documents.len());
+            let save = |document| {
+                start.wait();
+                save(document, &path, Replace::Nothing).is_ok()
+            };
+            let saved: Vec<_> = std::thread::scope(|scope| {
+                let save = &save;
+                let running: Vec<_> = documents
+                    .iter()
+                    .map(|document| scope.spawn(move || save(document)))
+                    .collect();
+                running.into_iter().map(|run| run.join().unwrap()).collect()
+            });
+            let first = saved.iter().position(|&saved| saved).expect("one");
+            assert_eq!(saved.iter().filter(|&&saved| saved).count(), 1);
+            assert_eq!(load(&path), documents[first], "round {round}");
+            assert_eq!(folder.names(), ["a.vmanager"]);
         }
     }
 

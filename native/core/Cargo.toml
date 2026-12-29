@@ -9,3 +9,7 @@ license = "Apache-2.0"
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, a position could change slightly each time it is read.
 serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# To give a new file its name without ever replacing another, which `std` cannot do.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

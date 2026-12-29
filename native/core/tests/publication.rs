@@ -296,3 +296,102 @@ fn a_path_that_cannot_be_read_again_is_not_written() {
         assert_eq!(folder.names(), ["a.vmanager"]);
     }
 }
+
+/// Other tools order the fields as they like, by name for example. The version comes
+/// after everything that is in the workspace then.
+#[test]
+fn a_workspace_with_reordered_fields_can_be_replaced() {
+    let folder = Folder::new();
+    let path = folder.0.join("a.vmanager");
+    let new = document::parse(text(1, "", "").as_bytes())
+        .unwrap()
+        .resolve(None);
+    let sorted = |version: u64| {
+        let value = serde_json::from_str(&text(500, "", "")).unwrap();
+        let fields: std::collections::BTreeMap<String, serde_json::Value> = value;
+        let mut fields: Vec<_> = fields
+            .into_iter()
+            .map(|(name, value)| format!("\"{name}\":{value}"))
+            .collect();
+        fields.retain(|field| !field.starts_with("\"version"));
+        format!("{{{},\"version\":{version}}}", fields.join(","))
+    };
+    fs::write(&path, sorted(1)).unwrap();
+    assert_eq!(open(&path).unwrap().objects.len(), 500);
+    store::save(&new, &path, Replace::Any).unwrap();
+    assert!(open(&path).unwrap() == new);
+
+    fs::write(&path, sorted(12)).unwrap();
+    let error = store::save(&new, &path, Replace::Any).unwrap_err();
+    assert!(matches!(error, SaveError::TooNew(12)), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), sorted(12));
+
+    // Something else that only mentions the format.
+    let foreign = format!(r#"{{"x":{{"format":"{FORMAT}"}},"version":1}}"#);
+    fs::write(&path, &foreign).unwrap();
+    let error = store::save(&new, &path, Replace::Any).unwrap_err();
+    assert!(matches!(error, SaveError::NotAWorkspace), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+}
+
+/// Takes no more than a file may have, and counts.
+struct Count(u64);
+
+impl std::io::Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Written again, a file of another program can become longer. Numbers get their
+/// decimals, for one.
+#[test]
+#[ignore = "takes most of a minute without --release"]
+fn a_file_at_the_size_limit_is_replaced_whole_or_not_at_all() {
+    let folder = Folder::new();
+    let path = folder.0.join("a.vmanager");
+    let most = document::MAX_BYTES as usize;
+    let make = |length: usize| {
+        let text = text(1, "", "").replace(r#""x":0,"y":0"#, r#""x":1e12,"y":1e12"#);
+        text.replace("0.jpg", &"x".repeat(length))
+    };
+    let full = most - make(0).len();
+    fs::write(&path, make(full)).unwrap();
+    let contents = store::read(&path).unwrap();
+    assert_eq!(contents.bytes.len(), most);
+    let known = Replace::Known(contents.revision.unwrap());
+    let document = store::open(&contents).unwrap();
+
+    let recovery = folder.0.join("r");
+    let mut session = Recovery::open(recovery.clone()).unwrap();
+    let previous = Document::new();
+    session.write(previous.clone(), None).unwrap();
+    for replace in [known, Replace::Any] {
+        let error = store::save(&document, &path, replace).unwrap_err();
+        assert!(matches!(error, SaveError::TooLarge), "{error}");
+    }
+    assert!(fs::read(&path).unwrap() == contents.bytes, "same bytes");
+    assert_eq!(folder.names(), ["a.vmanager", "r"]);
+    let mut count = Count(0);
+    document.write(&folder.0, &mut count).unwrap();
+    let error = session.write(document, None).unwrap_err();
+    assert!(matches!(error, SaveError::TooLarge), "{error}");
+    drop(session);
+    let copies = Recovery::open(recovery).unwrap().abandoned();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(recovery::read(&copies[0]).unwrap().0, previous);
+
+    // With exactly as much less, it fits to the last byte.
+    let excess = count.0 as usize - most;
+    assert!(excess > 0);
+    let fits = document::parse(make(full - excess).as_bytes()).unwrap();
+    let fits = fits.resolve(None);
+    let saved = store::save(&fits, &path, Replace::Any).unwrap();
+    assert_eq!(saved.bytes, document::MAX_BYTES);
+    assert!(open(&path).unwrap() == fits);
+}
