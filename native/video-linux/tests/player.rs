@@ -174,7 +174,6 @@ fn every_counter_is_shown_in_order() {
     }
 }
 
-/// Also between two keyframes, on them, and to and fro.
 /// Without the list that says which frames are whole, all of them pass for keyframes, and
 /// each try from a wrong one gives nothing but errors.
 #[test]
@@ -198,6 +197,7 @@ fn a_seek_finds_the_only_keyframe_if_all_frames_pass_for_one() {
     }
 }
 
+/// Also between two keyframes, on them, and to and fro.
 #[test]
 fn a_seek_leads_to_the_same_frame_as_playing() {
     for name in [
@@ -789,6 +789,27 @@ fn a_player_stays_below_its_estimate() {
         let probe = probe(&path, &AtomicBool::new(false)).unwrap();
         let estimate = player::working_bytes(&probe, 1920) >> 20;
         assert!(used <= estimate, "{name}: {used} of {estimate} MiB");
+    }
+}
+
+/// Some values let a frame refer to itself, and each thread of the decoder waits for the one
+/// that it refers to.
+#[test]
+fn no_header_of_hevc_makes_the_decoder_wait_for_itself() {
+    let mut bytes = fs::read(fixture("header-hevc.mp4")).unwrap();
+    let header = [0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22, 0x40];
+    let at = bytes.windows(7).position(|it| it == header).unwrap();
+    for value in 0..=255 {
+        bytes[at + 6] = value;
+        let copy = Copy::with("header.mp4", &bytes);
+        let mut player = start(&copy.0, Options::default());
+        let mut now = Instant::now();
+        player.play(now);
+        wait(&format!("an answer to {value:#x}"), || {
+            now += DAY;
+            player.advance(now);
+            player.has_ended()
+        });
     }
 }
 

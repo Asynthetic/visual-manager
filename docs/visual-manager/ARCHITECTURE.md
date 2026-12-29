@@ -397,6 +397,7 @@ GPUI draws surfaces only on Apple systems. So every frame is a new image, which 
 - **Memory after closing.** glibc keeps freed frames, so the thread of a closed player has them returned to the system. Opening and closing a video 24 times left the process about 50 MiB larger than before, and it stopped growing.
 - **Jumps** decode everything from the keyframe before. With a keyframe every 250 frames in 1080p60, that took up to 165 ms for H.264 and 379 ms for HEVC (p95), and a second for HEVC in 4K. In a film without an index, a jump over more than 512 MiB fails.
 - **AV1** is decoded by dav1d. Before 1.5.1, it can wait for itself without end if it works on several frames of a damaged film at once. Ubuntu 24.04 has 1.4.1. These versions get one frame at a time, which halved the speed here: 74 frames per second in 4K on 24 threads.
+- **HEVC** has a tool for recordings of a screen that lets a frame refer to itself. FFmpeg up to at least 9.1 then waits for itself without end if several threads decode. One damaged byte can turn it on, so `hevc.rs` reads the headers first: a film that has it from the start gets one frame at a time, and later packets with it count as damaged.
 - **HDR** (PQ and HLG) has no still frame, so it does not play either.
 - **Covered windows.** Under a compositing window manager they are usually not reported, so a video behind another window plays on.
 - **A disk that does not answer** keeps the thread of a closed player. After two of them, no other video plays until it answers, and the status bar says so.

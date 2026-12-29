@@ -11,7 +11,7 @@ use std::{
 use visual_manager_core::media::MediaError;
 
 use crate::{
-    MAX_FRAME_PIXELS,
+    MAX_FRAME_PIXELS, hevc,
     input::{self, Input, Meter},
 };
 
@@ -27,6 +27,45 @@ struct VmInput {
     read: unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int,
     seek: unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64,
     stop: unsafe extern "C" fn(*mut c_void) -> c_int,
+    unit_length: unsafe extern "C" fn(*const u8, c_int) -> c_int,
+    is_usual: unsafe extern "C" fn(*const u8, c_int, c_int) -> c_int,
+}
+
+/// What C says is there.
+///
+/// # Safety
+///
+/// `bytes` is null or points to at least this many bytes.
+unsafe fn slice<'a>(bytes: *const u8, size: c_int) -> &'a [u8] {
+    match usize::try_from(size) {
+        // SAFETY: the caller promises it.
+        Ok(size) if !bytes.is_null() => unsafe { std::slice::from_raw_parts(bytes, size) },
+        _ => &[],
+    }
+}
+
+/// See [`hevc::unit_length`]. Zero if there is none.
+///
+/// # Safety
+///
+/// As for [`slice`].
+unsafe extern "C" fn unit_length(bytes: *const u8, size: c_int) -> c_int {
+    // SAFETY: the caller promises it.
+    let configuration = unsafe { slice(bytes, size) };
+    hevc::unit_length(configuration).map_or(0, |length| length as c_int)
+}
+
+/// See [`hevc::is_usual_packet`].
+///
+/// # Safety
+///
+/// As for [`slice`].
+unsafe extern "C" fn is_usual(bytes: *const u8, size: c_int, unit_length: c_int) -> c_int {
+    // SAFETY: the caller promises it.
+    let packet = unsafe { slice(bytes, size) };
+    // It is what the function above has returned.
+    let length = usize::try_from(unit_length).unwrap_or(0).max(1);
+    c_int::from(hevc::is_usual_packet(packet, length))
 }
 
 /// `VmInfo`, where each field is described.
@@ -216,6 +255,8 @@ impl<C: Deref<Target = AtomicBool>> Handle<C> {
             read: input::read::<C>,
             seek: input::seek::<C>,
             stop: input::stop::<C>,
+            unit_length,
+            is_usual,
         };
         let (mut video, mut info) = (ptr::null_mut(), Info::default());
         // SAFETY: the libraries are loaded and the pointers are valid. The callbacks

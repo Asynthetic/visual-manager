@@ -17,6 +17,7 @@
 
 mod color;
 mod ffi;
+mod hevc;
 mod input;
 mod matroska;
 mod outline;

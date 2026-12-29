@@ -224,12 +224,12 @@ impl Reader {
 }
 
 /// How many frames a decoder keeps, at most: those that others refer to, and for each
-/// thread the one that it works on, those it waits for and one that is ready. That of H.264
-/// also keeps sixteen to put them in order, see shim.c.
+/// thread the one that it works on, those it waits for and one that is ready. H.264 and HEVC
+/// can refer to sixteen, or keep that many to put them in order.
 pub fn kept_frames(probe: &Probe, threads: i32) -> u64 {
     let threads = u64::from(threads.unsigned_abs());
     match probe.codec {
-        Codec::H264 if threads > 1 => 20 + 3 * threads,
+        Codec::H264 | Codec::Hevc => 20 + 3 * threads,
         _ => 8 + 4 * threads,
     }
 }
