@@ -841,6 +841,14 @@ fn a_film_in_too_many_parts_shows_its_beginning() {
     assert_eq!(cost.packets, 2, "{cost:?}");
 }
 
+/// Most parts of it do not begin with a keyframe, and its start is black.
+#[test]
+fn a_short_film_is_searched_whole_although_it_has_a_list_of_parts() {
+    let picture = poster(&fixture("two-lists-black.mp4"), 4000).unwrap();
+    let is_black = |[red, green, blue]: [u8; 3]| red.max(green).max(blue) < 30;
+    assert!(!quarters(&picture).into_iter().all(is_black));
+}
+
 #[test]
 fn only_so_many_listed_parts_are_believed() {
     // FFmpeg puts each part in front of all that come later in the file, so it would

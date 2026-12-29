@@ -219,7 +219,8 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         let is_new = lists.insert(place);
         self.lists.set(lists);
         if is_new {
-            let left = self.listed.get().checked_sub(count);
+            // Remembering an empty one costs something, too.
+            let left = self.listed.get().checked_sub(count.max(1));
             self.listed.set(left.ok_or(MediaError::TooLarge)?);
         }
         Ok(())
@@ -383,6 +384,26 @@ pub unsafe extern "C" fn stop<C: Deref<Target = AtomicBool>>(of: *mut c_void) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_changed_in_headers_and_not_in_frames() {
+        let (cancelled, file) = (AtomicBool::new(false), File::open("/dev/null").unwrap());
+        let (file, demuxer) = (Arc::new(file), Demuxer::Matroska);
+        let counts = (Arc::default(), Arc::default());
+        let input = Input::new(file, 1 << 20, demuxer, 0, &cancelled, counts.0, counts.1);
+        // Those of the chapters of a film.
+        let film = [0x10, 0x43, 0xA7, 0x70, 0x81, 0];
+        let is_changed = || {
+            let mut bytes = film;
+            input.inspect(0, &mut bytes).unwrap();
+            bytes != film
+        };
+        assert!(is_changed(), "while it is opened");
+        for is_looking in [false, true, false] {
+            input.look_for_place(is_looking);
+            assert_eq!(is_changed(), is_looking);
+        }
+    }
 
     #[test]
     fn a_part_with_too_many_frames_is_noticed_wherever_the_reads_begin() {

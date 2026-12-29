@@ -27,4 +27,10 @@ ff -i whole.webm -ss 0.25 -copyinkf -c copy between-keys.webm
 rm whole.webm
 # Black, so that all frames are looked at, and each may refer to sixteen others.
 ff -f lavfi -i "color=black:s=3840x2160:r=30:d=1" -c:v libx264 -preset veryfast -x264-params ref=16:level=60:threads=1:mixed-refs=0:scenecut=0 -pix_fmt yuv420p -flags +bitexact references.mp4
+# Black for longer than a tenth of the film, with parts of a second and a keyframe every ten,
+# and a list of parts for the picture and one for the sound.
+ff -f lavfi -i "color=black:s=64x64:r=10:d=12[a];color=0x20a040:s=64x32:r=10:d=85[t];color=0xc02020:s=64x32:r=10:d=85[u];[t][u]vstack[b];[a][b]concat" \
+  -f lavfi -i anullsrc=r=8000:cl=mono -t 97 -c:v libx264 -preset veryslow -bf 0 -g 100 -keyint_min 100 -sc_threshold 0 \
+  -pix_fmt yuv420p -c:a aac -b:a 8k -frag_duration 1000000 -movflags empty_moov+default_base_moof+global_sidx \
+  -flags +bitexact two-lists-black.mp4
 ls -l

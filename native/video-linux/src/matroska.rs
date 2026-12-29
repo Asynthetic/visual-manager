@@ -23,8 +23,9 @@ const SEEK_HEAD: u32 = 0x114D_9B74;
 /// can take thirty times as much. Usual are a few thousand, and fonts are somewhere else.
 const MAX_DESCRIBED: u64 = 4 << 20;
 /// Most bytes of its index, which can take twelve times as much. That of ten hours with a
-/// keyframe every second takes one MiB.
-const MAX_INDEX: u64 = 8 << 20;
+/// keyframe every second takes one MiB. FFmpeg moves all entries for each one that belongs in
+/// front of them, and does not ask meanwhile whether to stop.
+const MAX_INDEX: u64 = 2 << 20;
 /// What each element counts at least, since empty ones cost something as well.
 const LEAST: u64 = 64;
 

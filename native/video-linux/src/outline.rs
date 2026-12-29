@@ -228,17 +228,21 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         if let Some(atom) = spare.filter(|_| !has_header) {
             self.header(&atom, &mut hidden)?;
         }
-        // With a complete list, FFmpeg reads only the first part now.
-        let list = match parts {
-            Some(first) => self.complete(&lists, &others, first)?,
-            None => None,
-        };
-        let is_listed = list.is_some();
-        patches.extend(list.into_iter().flatten());
-        let rest = match parts.filter(|_| !is_listed) {
-            Some(at) => self.rest(at, listed)?,
-            None => None,
-        };
+        // With a complete list, FFmpeg reads only the first part now. It then takes each part
+        // for the start of a picture, so a list is made complete only if there are too many.
+        let mut rest = None;
+        if let Some(first) = parts {
+            match self.complete(&lists, &others, first)? {
+                Some(list) if list.is_empty() => {}
+                list => {
+                    rest = self.rest(first, listed)?;
+                    if let Some(list) = list.filter(|_| rest.is_some()) {
+                        patches.extend(list);
+                        rest = None;
+                    }
+                }
+            }
+        }
         // A box without a meaning.
         let hide = |at| (at, *b"skip");
         patches.extend(hidden.into_iter().map(hide));
