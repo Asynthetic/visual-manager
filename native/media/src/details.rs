@@ -133,6 +133,9 @@ fn preview_profile(
                     name.map(|name| format!("{name} (embedded profile not usable)"))
                 }
                 Some(_) => Some(name.unwrap_or_else(|| "Embedded, without a name".into())),
+                None if preview.prophoto_rgb => {
+                    name.map(|name| format!("{name} (the file says ProPhoto RGB)"))
+                }
                 None => name,
             })
         });

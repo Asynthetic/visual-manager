@@ -153,6 +153,7 @@ fn a_damaged_small_raw_preview_does_not_hide_the_large_one() {
 
 const SRGB: &str = "sRGB IEC61966-2.1";
 const ADOBE: &str = "Adobe RGB (1998)";
+const PROPHOTO: &str = "sRGB IEC61966-2.1 (the file says ProPhoto RGB)";
 const UNUSABLE: &str = "sRGB IEC61966-2.1 (embedded profile not usable)";
 
 #[test]
@@ -220,6 +221,24 @@ fn the_colors_of_a_raw_preview_are_converted_and_named_by_the_same_rule() {
             let pixels = decode(&path, 256).unwrap();
             assert_close(pixels.bgra[..4].try_into().unwrap(), [b, g, r, 255]);
         }
+    }
+}
+
+#[test]
+fn a_raw_preview_said_to_be_in_prophoto_rgb_is_not_simply_called_srgb() {
+    let directory = Directory::new();
+    let plain = jpeg_with(600, 400, &[200, 60, 40].repeat(600 * 400), false);
+    let p3 = ColorProfile::new_display_p3().encode().unwrap();
+    let tagged = with_segment(&plain, 0xe2, &[&b"ICC_PROFILE\0\x01\x01"[..], &p3].concat());
+    // The colors are not converted from it, but a profile counts more.
+    for (preview, name, [r, g, b]) in [
+        (&plain, PROPHOTO, [200, 60, 40]),
+        (&tagged, "Display P3", [217, 42, 23]),
+    ] {
+        let path = directory.file("a.dng", dng(1, &[preview], 4));
+        assert_eq!(details(&path).unwrap().profile.as_deref(), Some(name));
+        let pixels = decode(&path, 256).unwrap();
+        assert_close(pixels.bgra[..4].try_into().unwrap(), [b, g, r, 255]);
     }
 }
 

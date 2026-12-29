@@ -56,6 +56,9 @@ pub struct Preview {
     pub height: u32,
     /// Its colors are Adobe RGB unless the JPEG has a profile that says otherwise.
     pub adobe_rgb: bool,
+    /// The file says that they are ProPhoto RGB. They are shown as sRGB all the same,
+    /// so whoever names their colors has to say so.
+    pub prophoto_rgb: bool,
     /// It has to be in memory as a whole while it is decoded.
     pub progressive: bool,
 }
@@ -368,6 +371,7 @@ fn preview(
         width,
         height,
         adobe_rgb: color_space.map_or(shot_in_adobe_rgb, |space| space == 3),
+        prophoto_rgb: color_space == Some(4),
         progressive,
     }))
 }
@@ -522,7 +526,11 @@ mod tests {
         let whole = preview.len();
         let data = [&preview[..], &[0; 100]].concat();
         // The JPEG says itself where it ends, so the longest part has all of it.
-        for lengths in [[whole; 3], [whole - 9, whole, 700], [whole + 100, whole, 700]] {
+        for lengths in [
+            [whole; 3],
+            [whole - 9, whole, 700],
+            [whole + 100, whole, 700],
+        ] {
             let parts = lengths.map(|length| (0, length));
             let raw = find(&sharing(&data, &parts)).unwrap().unwrap();
             assert_eq!(raw.previews.len(), 1);

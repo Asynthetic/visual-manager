@@ -107,6 +107,7 @@ fn a_preview_that_is_not_what_was_found_is_not_decoded() {
         width: 300,
         height: 200,
         adobe_rgb: false,
+        prophoto_rgb: false,
         progressive: false,
     };
     let decode = |preview| picture(bytes.clone(), 64, Some(preview), || Ok(()));

@@ -353,6 +353,21 @@ fn the_profile_of_a_raw_preview_is_the_one_it_is_drawn_with() {
 }
 
 #[test]
+fn a_raw_preview_said_to_be_in_prophoto_rgb_is_not_simply_called_srgb() {
+    let directory = Directory::new();
+    let named = |preview: &[u8]| {
+        let path = directory.file("a.dng", raw::dng(1, &[preview], 4));
+        read(&path).profile
+    };
+    assert_eq!(
+        named(&red(600, 400, &[])).as_deref(),
+        Some("sRGB IEC61966-2.1 (the file says ProPhoto RGB)")
+    );
+    let tagged = red(600, 400, &[part(1, 1, &display_p3())]);
+    assert_eq!(named(&tagged).as_deref(), Some("Display P3"));
+}
+
+#[test]
 fn the_largest_of_several_raw_previews_is_described() {
     let directory = Directory::new();
     let p3 = red(1200, 800, &[part(1, 1, &display_p3())]);

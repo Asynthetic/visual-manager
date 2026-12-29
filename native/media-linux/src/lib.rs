@@ -253,8 +253,7 @@ fn preview_profile(
             .map_err(unavailable)?;
         let start = read(file, preview.length.min(limit), || proceed(cancelled))?;
         if let Ok(header) = jpeg::header(&start) {
-            let drawing = raw.drawing(preview, header.has_profile);
-            return Ok(Some(color::describe(&header, drawing.adobe_rgb)));
+            return Ok(Some(color::describe(&header, &preview)));
         }
         // More bytes may have the rest of the header.
         if preview.length <= limit {

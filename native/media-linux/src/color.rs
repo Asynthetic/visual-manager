@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor, TransformOptions};
-use visual_manager_core::details::profile_name;
+use visual_manager_core::{details::profile_name, raw::Preview};
 
 use crate::jpeg::Header;
 
@@ -24,14 +24,15 @@ pub fn adobe_to_srgb(rgba: &mut [u8], width: usize) {
 }
 
 /// What the colors of a preview are converted from, in the words of macOS. Without
-/// any profile, `adobe_rgb` tells what the RAW file says about them.
-pub fn describe(header: &Header, adobe_rgb: bool) -> String {
+/// any profile, it depends on what the RAW file says about them.
+pub fn describe(header: &Header, preview: &Preview) -> String {
     const SRGB: &str = "sRGB IEC61966-2.1";
     let usable = header.profile.as_deref();
     match usable.filter(|profile| transform(profile).is_some()) {
         Some(profile) => profile_name(profile).unwrap_or_else(|| "Embedded, without a name".into()),
         None if header.has_profile => format!("{SRGB} (embedded profile not usable)"),
-        None if adobe_rgb => "Adobe RGB (1998)".into(),
+        None if preview.adobe_rgb => "Adobe RGB (1998)".into(),
+        None if preview.prophoto_rgb => format!("{SRGB} (the file says ProPhoto RGB)"),
         None => SRGB.into(),
     }
 }
