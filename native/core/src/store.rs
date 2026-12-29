@@ -11,7 +11,8 @@
 //! An error from [`save`] therefore always means that the target is as it was.
 //! Once the rename has happened, the save has succeeded. If the folder cannot be
 //! synced afterwards, a power failure could still bring the old file back, which
-//! [`Saved::doubt`] reports.
+//! [`Saved::doubt`] reports. FAT under Linux writes a new name later than it says, so
+//! the file is synced once more there, and then the whole volume.
 //!
 //! Only files that say that they are workspaces are ever replaced, whatever the user
 //! has confirmed, so a mistaken choice cannot destroy a photo. That holds against
@@ -308,6 +309,10 @@ enum Step {
     Claim,
     /// That file has its beginning.
     Fill,
+    /// Failing here makes the volume count as FAT under Linux.
+    Volume,
+    /// Only there: the file has its name, and the one that had it is still open.
+    SyncAgain,
     SyncFolder,
 }
 
@@ -335,6 +340,7 @@ fn save_observed(
     let mut temporary = reached(Step::Create)
         .and_then(|()| Temporary::create(folder, path))
         .map_err(|error| SaveError::Io("create a file in this folder", error))?;
+    let is_fat = reached(Step::Volume).is_err() || is_fat(&temporary.file);
     let write = |temporary: &mut Temporary| {
         reached(Step::Write)?;
         // Before there is anything to read in it.
@@ -356,9 +362,9 @@ fn save_observed(
             _ => SaveError::Io("write the file", error),
         }
     })?;
-    let doubt = publish(&mut temporary, path, replace, &mut reached)?.or(doubt);
+    let doubt = publish(&mut temporary, path, replace, is_fat, &mut reached)?.or(doubt);
 
-    let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder));
+    let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder, is_fat));
     Ok(Saved {
         // From the open file, since the path may already lead to another.
         revision: revision(&temporary.file).ok().flatten(),
@@ -388,6 +394,7 @@ fn publish(
     temporary: &mut Temporary,
     path: &Path,
     replace: Replace,
+    is_fat: bool,
     reached: &mut impl FnMut(Step) -> io::Result<()>,
 ) -> Result<Option<io::Error>, SaveError> {
     let failed = |error| SaveError::Io("replace the file", error);
@@ -415,9 +422,15 @@ fn publish(
             _ => continue,
         };
         temporary.renamed = true;
+        // Until this is done, the name leads to the replaced file on a disk with FAT, or
+        // to an empty one. So that one stays open, and nobody else takes a turn.
+        let synced = match is_fat {
+            true => reached(Step::SyncAgain).and_then(|()| temporary.file.sync_all()),
+            false => Ok(()),
+        };
         // It is the target now, and others may take their turn.
         let _ = temporary.file.unlock();
-        return Ok(doubt);
+        return Ok(doubt.or(synced.err()));
     }
     Err(failed(io::Error::other("other programs keep replacing it")))
 }
@@ -461,9 +474,11 @@ fn is_taken(error: &io::Error) -> bool {
 
 /// The right to replace the file that has the name.
 struct Turn {
-    /// None on a volume without locks, or without permission to read the file. Two
-    /// apps that save at the same instant can overwrite each other there.
-    _lock: Option<File>,
+    /// None without permission to read it. Not locked then, nor on a volume without
+    /// locks, where two apps that save at the same instant can overwrite each other.
+    /// Open all the same, because FAT under Linux gives away the space of a replaced
+    /// file that nobody has open, which may be before the disk knows the new one.
+    _file: Option<File>,
     key: Option<FileKey>,
 }
 
@@ -493,7 +508,7 @@ fn take_turn(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             return Ok(Some(Turn {
-                _lock: None,
+                _file: None,
                 key: key(Ok(metadata)),
             }));
         }
@@ -505,9 +520,9 @@ fn take_turn(
         let locked = reached(Step::Lock)
             .map_err(TryLockError::Error)
             .and_then(|()| file.try_lock());
-        let lock = match locked {
-            Ok(()) => Some(file),
-            Err(TryLockError::Error(error)) if has_no_locks(&error) => None,
+        match locked {
+            Ok(()) => {}
+            Err(TryLockError::Error(error)) if has_no_locks(&error) => {}
             Err(TryLockError::Error(error)) => return Err(error),
             Err(TryLockError::WouldBlock) if start.elapsed() > PATIENCE => {
                 let reason = "another program is using it";
@@ -517,8 +532,11 @@ fn take_turn(
                 thread::sleep(Duration::from_millis(2));
                 continue;
             }
-        };
-        return Ok(Some(Turn { _lock: lock, key }));
+        }
+        return Ok(Some(Turn {
+            _file: Some(file),
+            key,
+        }));
     }
 }
 
@@ -568,22 +586,63 @@ fn has_no_locks(error: &io::Error) -> bool {
 
 /// Makes a file and its name outlast a power failure, as far as the volume can.
 pub(crate) fn settle(path: &Path) -> io::Result<()> {
-    sync(&File::open(path)?)?;
-    match sync_folder(path.parent().unwrap_or(Path::new("/"))) {
+    let file = File::open(path)?;
+    sync(&file)?;
+    match sync_folder(path.parent().unwrap_or(Path::new("/")), is_fat(&file)) {
         Err(error) if is_unsupported(&error) => Ok(()),
         result => result,
     }
 }
 
+/// Makes the names in a folder outlast a power failure.
 #[cfg(unix)]
-fn sync_folder(folder: &Path) -> io::Result<()> {
-    File::open(folder)?.sync_all()
+fn sync_folder(folder: &Path, is_fat: bool) -> io::Result<()> {
+    let folder = File::open(folder)?;
+    match is_fat {
+        // It says so for a folder that has grown, and forgets its new names all the same.
+        true => sync_volume(&folder),
+        false => folder.sync_all(),
+    }
 }
 
 /// Folders cannot be opened as files everywhere.
 #[cfg(not(unix))]
-fn sync_folder(_: &Path) -> io::Result<()> {
+fn sync_folder(_: &Path, _: bool) -> io::Result<()> {
     Ok(())
+}
+
+/// Whether a file is on FAT under Linux, which needs more than one sync. exFAT does not.
+#[cfg(target_os = "linux")]
+fn is_fat(file: &File) -> bool {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut volume = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: The file is open, and there is room for the answer. That is read only
+    // after a success, which has filled it.
+    unsafe {
+        libc::fstatfs(file.as_raw_fd(), volume.as_mut_ptr()) == 0
+            && volume.assume_init().f_type == libc::MSDOS_SUPER_MAGIC
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_fat(_: &File) -> bool {
+    false
+}
+
+/// Writes everything that the volume of a file still has to write, whoever it is from.
+#[cfg(target_os = "linux")]
+fn sync_volume(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: The file is open for as long as the call takes, which touches no memory.
+    match unsafe { libc::syncfs(file.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn sync_volume(file: &File) -> io::Result<()> {
+    file.sync_all()
 }
 
 /// Decides whether the target may be replaced, and returns its permissions.
@@ -1449,6 +1508,66 @@ mod tests {
         .unwrap();
         assert_eq!(load(&path), second);
         assert_eq!(folder.names(), ["a.vmanager"]);
+    }
+
+    /// Until the new file is safe under its name, FAT under Linux needs the old one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_fat_the_new_file_is_synced_again_before_the_old_one_is_let_go() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        // The old file, which has no name any more.
+        let replaced = format!("{} (deleted)", path.display());
+        let is_open = || {
+            let files = fs::read_dir("/proc/self/fd").unwrap().flatten();
+            let mut paths = files.filter_map(|file| fs::read_link(file.path()).ok());
+            paths.any(|path| path.as_os_str() == &*replaced)
+        };
+        for (exists, has_locks, fails) in [
+            (false, true, false),
+            (true, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let _ = fs::remove_file(&path);
+            if exists {
+                save(&document(1, &folder.0), &path, Replace::Nothing).unwrap();
+            }
+            let new = document(2, &folder.0);
+            let mut after = Vec::new();
+            let saved = save_observed(&new, &path, Replace::Any, |at| {
+                match at {
+                    Step::Volume => return Err(fail()),
+                    Step::Lock if !has_locks => return Err(io::ErrorKind::Unsupported.into()),
+                    Step::SyncAgain | Step::SyncFolder => {
+                        let is_next = File::open(&path)?.try_lock().is_ok();
+                        after.push((at, is_open(), is_next));
+                        assert_eq!(load(&path), new);
+                    }
+                    _ => {}
+                }
+                match fails && at == Step::SyncAgain {
+                    true => Err(fail()),
+                    false => Ok(()),
+                }
+            })
+            .unwrap();
+            // The whole volume may take long, so that others need not wait for it.
+            let expected = [
+                (Step::SyncAgain, exists, false),
+                (Step::SyncFolder, false, true),
+            ];
+            assert_eq!(after, expected, "{exists} {has_locks}");
+            assert_eq!(saved.doubt.is_some(), fails);
+            assert_eq!(folder.names(), ["a.vmanager"]);
+        }
+
+        // Others do not pay for it.
+        save_observed(&document(1, &folder.0), &path, Replace::Any, |at| {
+            assert!(at != Step::SyncAgain || is_fat(&File::open(&path)?));
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// The test runs itself again as the process that is killed, which stops at the
