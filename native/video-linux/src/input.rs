@@ -96,6 +96,9 @@ pub struct Input<C> {
     has_headers: Cell<bool>,
 }
 
+/// So much of an index is read at once, before looking whether to stop.
+const PIECE: usize = 64 << 10;
+
 /// How much of a list of parts says how many it has, at most: its length and name, and 32
 /// bytes with their number at the end. A table of frames says it within 16 bytes.
 const HEAD: usize = 40;
@@ -147,12 +150,14 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
             Demuxer::Matroska if self.has_headers.get() => {
                 let mut names = self.names.take();
                 let result = names.look(start, bytes, self.size, |at, bytes| {
-                    let mut length = 0;
-                    while length < bytes.len() {
-                        let read = self.file.read_at(&mut bytes[length..], at + length as u64);
-                        match read.map_err(|error| MediaError::Unavailable(error.kind()))? {
-                            0 => break, // What is missing are zeros.
-                            count => length += count,
+                    let mut at = at;
+                    for bytes in bytes.chunks_mut(PIECE) {
+                        let mut length = 0;
+                        while length < bytes.len() {
+                            match self.read_at(&mut bytes[length..], at)? {
+                                0 => return Ok(()), // What is missing are zeros.
+                                count => (length, at) = (length + count, at + count as u64),
+                            }
                         }
                     }
                     Ok(())
@@ -248,6 +253,17 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
     }
 
     fn read(&self, buffer: &mut [u8]) -> Result<usize, MediaError> {
+        let start = self.at.get();
+        let count = self.read_at(buffer, start)?;
+        let bytes = buffer.get_mut(..count).unwrap_or_default();
+        patch(bytes, start, &self.patches);
+        self.inspect(start, bytes)?;
+        self.at.set(start.saturating_add(count as u64));
+        Ok(count)
+    }
+
+    /// Reads once, as the file has it, unless that is too much or nobody waits for it.
+    fn read_at(&self, buffer: &mut [u8], at: u64) -> Result<usize, MediaError> {
         self.proceed()?;
         let left = self
             .limit
@@ -258,13 +274,8 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         let wanted = buffer.len().min(left.try_into().unwrap_or(usize::MAX));
         let buffer = buffer.get_mut(..wanted).unwrap_or_default();
         loop {
-            match self.file.read_at(buffer, self.at.get()) {
+            match self.file.read_at(buffer, at) {
                 Ok(count) => {
-                    let start = self.at.get();
-                    let bytes = buffer.get_mut(..count).unwrap_or_default();
-                    patch(bytes, start, &self.patches);
-                    self.inspect(start, bytes)?;
-                    self.at.set(start.saturating_add(count as u64));
                     Meter::add(&self.meter.bytes, count as u64);
                     Meter::add(&self.meter.reads, 1);
                     return Ok(count);
@@ -407,6 +418,48 @@ mod tests {
         for is_looking in [false, true, false] {
             input.look_for_place(is_looking);
             assert_eq!(is_changed(), is_looking);
+        }
+    }
+
+    #[test]
+    fn looking_through_an_index_counts_and_can_be_stopped() {
+        const POINTS: usize = 100_000;
+        let point = |time: usize| {
+            let [a, b, c, d] = (time as u32).to_be_bytes();
+            [0xBB, 0x86, 0xB3, 0x84, a, b, c, d]
+        };
+        let points: Vec<u8> = (0..POINTS).flat_map(point).collect();
+        let length = (1 << 28 | points.len() as u32).to_be_bytes();
+        let film = [&[0x1C, 0x53, 0xBB, 0x6B][..], &length, &points].concat();
+        let name = format!("vm-index-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, &film).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        for (is_cancelled, limit, expected) in [
+            (false, 1 << 30, Ok(())),
+            (true, 1 << 30, Err(MediaError::Cancelled)),
+            (false, 1 << 16, Err(MediaError::TooLarge)),
+        ] {
+            let (cancelled, meter) = (AtomicBool::new(is_cancelled), Arc::<Meter>::default());
+            let size = film.len() as u64;
+            let demuxer = Demuxer::Matroska;
+            let file = file.clone();
+            let input = Input::new(
+                file,
+                size,
+                demuxer,
+                limit,
+                &cancelled,
+                meter,
+                Arc::default(),
+            );
+            let mut bytes = film[..100].to_vec();
+            assert_eq!(input.inspect(0, &mut bytes), expected);
+            if expected.is_ok() {
+                assert_eq!(bytes, film[..100]);
+                assert!(input.meter().cost().bytes >= points.len() as u64);
+            }
         }
     }
 
