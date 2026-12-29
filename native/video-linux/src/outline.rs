@@ -232,11 +232,18 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         // for the start of a picture, so a list is made complete only if there are too many.
         let mut rest = None;
         if let Some(first) = parts {
-            match self.complete(&lists, &others, first)? {
+            // Only another list may be behind all parts, which has its length at its end.
+            let other = u64::from(self.number(self.size.saturating_sub(4))?);
+            let ends = [self.size, self.size.saturating_sub(other)];
+            match self.complete(&lists, &others, first, ends)? {
                 Some(list) if list.is_empty() => {}
                 list => {
                     rest = self.rest(first, listed)?;
-                    if let Some(list) = list.filter(|_| rest.is_some()) {
+                    if rest.is_none() {
+                        // FFmpeg 6.1 goes by these wherever their parts begin.
+                        let whole = lists.iter().filter(|list| ends.contains(&list.parts.end));
+                        hidden.extend(whole.map(|list| list.at + 4));
+                    } else if let Some(list) = list {
                         patches.extend(list);
                         rest = None;
                     }
@@ -330,7 +337,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
     }
 
     /// What makes FFmpeg find all parts of the film with one of its `lists`, if that can be.
-    /// The parts begin at `first`.
+    /// The parts begin at `first`, and the film can end at one of `ends`.
     ///
     /// FFmpeg goes by a list only if its parts begin right behind it and go on to the end of
     /// the film. But those of other tracks can be between them, and the last parts can have
@@ -340,10 +347,8 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         lists: &[List],
         others: &[List],
         first: u64,
+        ends: [u64; 2],
     ) -> Result<Option<Vec<Patch>>, MediaError> {
-        // Only another list may be behind all parts, which has its length at its end.
-        let other = u64::from(self.number(self.size.saturating_sub(4))?);
-        let ends = [self.size, self.size.saturating_sub(other)];
         let is_whole = |list: &&List| ends.contains(&list.parts.end);
         let is_used = |list: &&List| list.parts.start == list.end && is_whole(list);
         if lists.iter().any(|list| is_used(&list)) {
