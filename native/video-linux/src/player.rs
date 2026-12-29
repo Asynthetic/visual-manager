@@ -282,7 +282,7 @@ impl<S> Player<S> {
     }
 
     pub fn pause(&mut self, now: Instant) {
-        self.clock = Clock::Paused(self.position(now));
+        self.clock = Clock::Paused(self.place(now));
         self.sharpen(now);
     }
 
@@ -293,6 +293,14 @@ impl<S> Player<S> {
         if is_old && !self.is_playing() && !self.is_waiting() {
             self.seek(self.position(now));
         }
+    }
+
+    /// The time from which the frame on screen can be decoded again. It may have been
+    /// shown [`EARLY`], and the time to show still belongs to the one before it.
+    fn place(&self, now: Instant) -> Duration {
+        let shown = self.shown.as_ref().filter(|_| !self.is_waiting());
+        let position = self.position(now);
+        shown.map_or(position, |shown| position.max(shown.time))
     }
 
     pub fn is_playing(&self) -> bool {
@@ -341,7 +349,7 @@ impl<S> Player<S> {
         let size = self.shared.max_pixel.swap(max_pixel, Ordering::Relaxed) != max_pixel;
         let turned = self.shared.turn.swap(turn, Ordering::Relaxed) != turn;
         if turned || size && !self.is_playing() {
-            self.seek(self.position(now));
+            self.seek(self.place(now));
         }
     }
 
@@ -926,6 +934,28 @@ mod tests {
             assert_eq!(first(&mut player, now), number, "{target}");
             assert_eq!(player.position(now), target * MS);
         }
+        finish(player);
+    }
+
+    #[test]
+    fn a_frame_that_was_shown_early_stays_when_it_is_made_again() {
+        let mut player = Fake::sixty(30).open();
+        let start = Instant::now();
+        player.play(start);
+        first(&mut player, start);
+        settle(&player);
+        // The second one is due in 7 ms.
+        let now = start + 10 * MS;
+        assert_eq!(first(&mut player, now), 1);
+        player.reshape(1, 1, now);
+        assert_eq!(first(&mut player, now), 1, "playing");
+
+        settle(&player);
+        let now = now + 10 * MS;
+        assert_eq!(first(&mut player, now), 2);
+        player.pause(now);
+        player.reshape(2, 1, now);
+        assert_eq!(first(&mut player, now), 2, "paused");
         finish(player);
     }
 
