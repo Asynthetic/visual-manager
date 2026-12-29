@@ -22,7 +22,7 @@ use visual_manager_core::{
     evidence,
     geometry::{Point, Rect, Turn},
     identity::{AssetId, Locator},
-    previews::{Demand, Failure, JobId, Outcome, Previews, Shown},
+    previews::{Demand, Failure, JobId, Outcome, Previews, Shown, Subject},
     scene::ObjectId,
     survey::{Absence, Known},
     workspace::{Filter, Ingestion, Presence, Sheet, Workspace},
@@ -656,10 +656,12 @@ impl WorkspaceView {
         outcome: Outcome<Image>,
         cx: &mut Context<Self>,
     ) {
-        let is_same = matches!(outcome, Outcome::Unchanged);
         let probed = matches!(outcome, Outcome::Probed(_) | Outcome::Found { .. });
         let changed = self.previews.complete(id, outcome);
-        if changed && probed || is_same && self.early.contains(&shown) {
+        // What was seen of the file earlier counts for all its objects, which may have been
+        // turned since. The job may have been the check that it waits for.
+        let is_early = shown.siblings().any(|it| self.early.contains(&it));
+        if changed && probed || is_early {
             // Another disk may be in the place of the right one, also since the last
             // survey. Its pictures must not shape anything that is saved.
             match self.is_surveyed(shown) {
@@ -673,7 +675,9 @@ impl WorkspaceView {
     }
 
     fn learn_size(&mut self, shown: Shown) {
-        self.early.remove(&shown);
+        for sibling in shown.siblings() {
+            self.early.remove(&sibling);
+        }
         if let Some(source) = self.previews.source(shown) {
             let (width, height) = (source.width, source.height);
             self.workspace
@@ -2196,6 +2200,67 @@ pub mod tests {
             let shape = object.bounds.width / object.bounds.height;
             let expected = f64::from(expected.0) / f64::from(expected.1);
             assert!((shape - expected).abs() < 1e-6, "{shape}");
+        }
+    }
+
+    /// The size belongs to the file, and not to the way that an object shows it.
+    #[gpui::test]
+    fn a_picture_that_was_turned_while_its_disk_was_in_doubt_is_learned_afterwards(
+        cx: &mut TestAppContext,
+    ) {
+        for is_turned in [false, true] {
+            let place = Fixture::new(0);
+            let media = place.0.join("media");
+            fs::create_dir(&media).unwrap();
+            let last = media.join("z.png");
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+            fs::copy(source.join("../public/fixtures/mock-image.png"), &last).unwrap();
+            let others = |longer: usize| {
+                for index in 0..600 {
+                    let path = media.join(format!("{index:03}.txt"));
+                    fs::write(path, "x".repeat(index + longer)).unwrap();
+                }
+            };
+            others(1);
+            let (view, cx) = open_view(Some(media.clone()), cx);
+            settle(&view, cx);
+            others(1_001);
+            look_again(&view, cx);
+            cx.simulate_prompt_answer("Not Now");
+            cx.run_until_parked();
+            let unseen = saved_shape(&view, &last, cx);
+            assert_eq!((unseen.0.settled, unseen.1), (false, None));
+            view.update(cx, |view, cx| {
+                view.canvas.look_from(unseen.0.bounds.origin, 1.0);
+                cx.notify();
+            });
+            settle(&view, cx);
+            if is_turned {
+                view.update(cx, |view, cx| {
+                    let id = view.workspace.scene().objects().last().unwrap().id;
+                    view.canvas.select([id].into_iter().collect());
+                    view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+                });
+                settle(&view, cx);
+            }
+            assert!(view.read_with(cx, |view, _| !view.early.is_empty()));
+
+            others(1);
+            view.update(cx, |view, cx| {
+                // The picture is checked after the survey has ended.
+                view.previews.recheck();
+                view.survey(view.workspace.known(), cx);
+                while matches!(view.workspace.ingestion(), Ingestion::Running(_)) {
+                    view.ingest(cx);
+                }
+                assert_eq!(view.workspace.doubts(), None);
+            });
+            settle(&view, cx);
+            let (object, pixels) = saved_shape(&view, &last, cx);
+            let found = (object.settled, pixels);
+            assert_eq!(found, (true, Some((640, 360))), "turned: {is_turned}");
+            assert_eq!(object.bounds.width < object.bounds.height, is_turned);
+            assert!(view.read_with(cx, |view, _| view.early.is_empty()));
         }
     }
 
