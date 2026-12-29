@@ -14,7 +14,9 @@ const MOST: u32 = 8190;
 /// its track (hvcC) is as usual and no picture refers to itself.
 pub fn unit_length(configuration: &[u8]) -> Option<usize> {
     // Anything else may be units with start codes, and so are the packets then.
-    if configuration.first() != Some(&1) {
+    // FFmpeg tells them apart like this. The first byte is zero in films from before the
+    // format was final.
+    if matches!(configuration, [0, 0, 0..=1, ..]) {
         return None;
     }
     let length = usize::from(configuration.get(21)? & 3) + 1;
@@ -231,6 +233,10 @@ mod tests {
             assert_eq!(unit_length(&good[..end]), None, "{end}");
         }
         assert_eq!(unit_length(&[&[0, 0, 0, 1][..], &USUAL].concat()), None);
+        assert_eq!(unit_length(&[&[0, 0, 1][..], &USUAL].concat()), None);
+        let mut old = good;
+        (old[0], old[1]) = (0, 2);
+        assert_eq!(unit_length(&old), Some(4));
     }
 
     #[test]
