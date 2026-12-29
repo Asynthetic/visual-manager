@@ -298,6 +298,9 @@ fn failures_are_told_apart() {
     let text = b"plain text, and long enough to look at";
     let whole = fs::read(fixture("h264.mp4")).unwrap();
     let matroska = fs::read(fixture("h264.mkv")).unwrap();
+    // Its index is in front, and says where the frames would be.
+    let indexed = fs::read(fixture("count-h264-1080p30.mp4")).unwrap();
+    let (mdat, _) = find_box(&indexed, b"mdat");
     let (moov, _) = find_box(&whole, b"moov");
     let packed = [&whole[..moov], b"\0\0\0\x10moov\0\0\0\x08cmov"].concat();
     for (name, bytes, expected) in [
@@ -308,6 +311,7 @@ fn failures_are_told_apart() {
         ("without-index.mp4", &whole[..moov], corrupt),
         ("start-only.mkv", &matroska[..40], corrupt),
         ("packed-index.mov", &packed, unsupported),
+        ("index-only.mp4", &indexed[..mdat + 8], corrupt),
         (
             "spoiled.mp4",
             &fs::read(fixture("spoiled.mp4")).unwrap(),
@@ -528,15 +532,20 @@ fn only_the_given_file_is_opened() {
         let (at, length) = find_box(&bytes, kind);
         bytes[at..at + 4].copy_from_slice(&((length - old) as u32).to_be_bytes());
     }
-    fs::write(&copy.0, bytes).unwrap();
-
-    let mut watch = Watch::new(folder);
-    assert_eq!(poster(&copy.0, 64).err(), Some(MediaError::Unsupported));
-    let opened = watch.opened();
-    assert!(
-        opened.contains("h264.mov") && !opened.contains("other.mov"),
-        "{opened:?}"
-    );
+    // The other file can be longer than this one, which does not mean a cut.
+    let mut far = bytes.clone();
+    let (at, _) = find_box(&far, b"stco");
+    far[at + 16..at + 20].copy_from_slice(&(1_u32 << 30).to_be_bytes());
+    for bytes in [bytes, far] {
+        fs::write(&copy.0, bytes).unwrap();
+        let mut watch = Watch::new(folder);
+        assert_eq!(poster(&copy.0, 64).err(), Some(MediaError::Unsupported));
+        let opened = watch.opened();
+        assert!(
+            opened.contains("h264.mov") && !opened.contains("other.mov"),
+            "{opened:?}"
+        );
+    }
 }
 
 /// Not a test. Others run it in a process of its own.

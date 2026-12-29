@@ -484,12 +484,15 @@ static int start(VmVideo *v, const char *name, int64_t max_pixels, int threads,
     if (result < 0)
         return code(result);
 
+    v->io->eof_reached = 0;
     result = next(v);
-    // One without a single frame was cut off. One that has frames and cannot give
-    // any has them in another file.
+    // One without a single frame was cut off, and so was one whose first frame would
+    // be behind the end. If nobody even looked for it, it is in another file.
     if (result == VM_END)
-        return p_avformat_index_get_entries_count(v->stream) > 0 ? VM_UNSUPPORTED
-                                                                 : VM_CORRUPT;
+        return p_avformat_index_get_entries_count(v->stream) > 0 &&
+                       !v->io->eof_reached
+                   ? VM_UNSUPPORTED
+                   : VM_CORRUPT;
     if (result)
         return result;
     if (is_protected(v))
