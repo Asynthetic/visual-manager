@@ -2332,6 +2332,9 @@ mod tests {
             assert_eq!(question(cx), asked);
             answer("Not Now", cx);
             assert!(!edited(&view, cx) && !cx.has_pending_prompt());
+            let status = view.read_with(cx, |view, _| view.status());
+            let remark = "2 on a disk that is not confirmed";
+            assert!(status.contains(remark), "{status}");
         }
         let (view, cx) = open(file.clone(), cx);
         assert_eq!(question(cx), asked);

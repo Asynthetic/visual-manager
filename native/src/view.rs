@@ -790,6 +790,11 @@ impl WorkspaceView {
             0 => {}
             new => status.push_str(&format!(" · {} left out", plural(new, "new file"))),
         }
+        // Nothing is learned about them meanwhile, even after "Not Now".
+        match self.workspace.unconfirmed() {
+            0 => {}
+            count => status.push_str(&format!(" · {count} on a disk that is not confirmed")),
+        }
         if self.is_saving() {
             status.push_str(" · Saving…");
         }

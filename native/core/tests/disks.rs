@@ -572,14 +572,41 @@ fn files_that_differ_in_a_partly_equal_copy_are_held() {
         let (who, hour) = if is_equal { (1, 0) } else { (2, 5) };
         photo(&folder.card(), index, who, hour);
     }
-    photo(&folder.card(), 100, 1, 0);
     let number = |folder: &Path| survey::look(&path(folder, 0)).unwrap().file_key;
     assert_ne!(number(&away), number(&folder.card()));
-    let (workspace, applied) = reopen(&document);
-    assert_eq!(applied.added.len(), 1, "it is a copy with a new photo");
-    assert_eq!(found_and_held(&workspace), (25 + 1, 15));
-    // The files that fit are no evidence for as long as the others are in doubt.
-    assert!(workspace.unsampled().is_empty());
+    // More new ones than known ones that fit, so that they could speak for the disk.
+    for index in 100..130 {
+        photo(&folder.card(), index, 2, 9);
+    }
+    let (mut workspace, applied) = reopen(&document);
+    let is_as_before = |workspace: &Workspace| {
+        assert_eq!(found_and_held(workspace), (25, 15));
+        assert_eq!((workspace.left_out(), workspace.unconfirmed()), (30, 25));
+        // Files that fit are no evidence for as long as the others are in doubt.
+        assert!(workspace.unsampled().is_empty());
+        let saved = snapshot(workspace);
+        let mut both = saved.assets.iter().zip(&document.assets);
+        assert!(both.all(|(now, before)| now.revision == before.revision));
+        saved
+    };
+    assert_eq!(applied.added.len(), 0);
+    is_as_before(&workspace);
+    // Without an answer, neither looking again nor opening again changes anything.
+    survey(&mut workspace);
+    let saved = is_as_before(&workspace);
+    is_as_before(&reopen(&saved).0);
+
+    workspace.accept();
+    assert_eq!(found_and_held(&workspace), (40 + 30, 0));
+    assert_eq!((workspace.left_out(), workspace.unconfirmed()), (0, 0));
+
+    folder.take_out("wrong");
+    folder.put_in(&away);
+    let (workspace, _) = reopen(&saved);
+    assert_eq!(
+        (found_and_held(&workspace), workspace.doubts()),
+        ((40, 0), None)
+    );
 }
 
 #[test]
@@ -1185,9 +1212,11 @@ fn doubts_name_the_disk_that_holds_the_most_and_say_if_there_are_others() {
     assert_eq!(place(found), named("/none/one", true));
     let found = doubts_of(&[one, two, two], &[], &[]);
     assert_eq!(place(found), named("/none/two", true));
-    // New files elsewhere do not matter as long as known ones are held.
-    let found = doubts_of(&[one], &[two], &[two, two]);
+    // The answer lets the new files in, too, so their disk is another place.
+    let found = doubts_of(&[one], &[two], &[one, one]);
     assert_eq!(place(found), named("/none/one", false));
+    let found = doubts_of(&[one], &[two], &[two, two]);
+    assert_eq!(place(found), named("/none/one", true));
 }
 
 /// A disk inside the folder, for example. The rest of the folder is as it was.

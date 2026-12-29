@@ -189,7 +189,9 @@ pub(crate) struct Judgement {
     /// For each file, whether it has to wait until the user says that it is the right
     /// one.
     pub held: Vec<bool>,
-    /// It is another disk than the one that was saved.
+    /// It is another disk than the one that was saved, or a copy that is only partly the
+    /// same. New files there have to wait, too: as known files they would speak for it
+    /// at the next look.
     pub is_other: bool,
 }
 
@@ -289,11 +291,12 @@ pub(crate) fn judge(
     let numbers_last = known().any(|it| it.has_fine_time);
     let speaks = |pair: &Pair| pair.has_lasting_number() || fits(pair) && pair.has_time;
     let is_deserted = count > 0 && gone > 1 && gone > fitting && !known().any(speaks);
-    let is_other = is_another_disk || is_deserted || edited > 1 && 2 * fitting <= count;
     let is_original = edited < 2 || numbers_last && 2 * numbered > fitting;
+    let is_other =
+        is_another_disk || is_deserted || edited > 1 && 2 * fitting <= count || !is_original;
     let is_held = |pair: &Option<Pair>| {
         let Some(pair) = pair else { return false };
-        !fits(pair) && (is_other || !is_original || is_hidden(pair))
+        !fits(pair) && (is_other || is_hidden(pair))
     };
     Some(Judgement {
         held: pairs.iter().map(is_held).collect(),
@@ -627,10 +630,10 @@ mod tests {
         }
         assert_eq!(edited(5, 1, true), (0, false));
         // A copy, or another disk with some of the same files.
-        assert_eq!(edited(5, 1, false), (5, false));
+        assert_eq!(edited(5, 1, false), (5, true));
         // Two cards that were filled in the same order have the same numbers.
         for step in STEPS {
-            assert_eq!(edited(5, step, true), (5, false), "{step}");
+            assert_eq!(edited(5, step, true), (5, true), "{step}");
         }
     }
 

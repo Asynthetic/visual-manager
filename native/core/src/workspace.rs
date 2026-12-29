@@ -120,7 +120,7 @@ pub struct Doubts {
     /// A folder that shows which disk is meant: the one that holds the most of the
     /// files above, of the first kind that there is.
     pub place: PathBuf,
-    /// Other disks hold some of them, too.
+    /// Other disks hold some of them, too, or new files if there are known ones here.
     pub is_split: bool,
     /// Nothing that was saved is in the folder that was opened, which is `place` then.
     pub is_all_new: bool,
@@ -474,7 +474,8 @@ impl Workspace {
         let (files, new) = (held.clone().count(), self.strangers.len());
         let mut fitting = 0;
         let (place, is_split) = if files > 0 {
-            main_folder(held.map(seen_at))
+            let disks: HashSet<_> = self.held_back().collect();
+            main_folder(held.map(seen_at)).map(|(place, _)| (place, disks.len() > 1))
         } else if new > 0 {
             main_folder(self.strangers.iter().map(seen_at))
         } else {
@@ -498,6 +499,12 @@ impl Workspace {
     /// How many new files wait for the answer to [`Self::doubts`], at no cost.
     pub fn left_out(&self) -> usize {
         self.strangers.len()
+    }
+
+    /// How many files fit while it is not certain that their disk is the right one, at no
+    /// cost.
+    pub fn unconfirmed(&self) -> usize {
+        self.unconfirmed.len()
     }
 
     /// Whether the file of an asset fits, but it is not certain that its disk is the
