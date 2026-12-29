@@ -459,3 +459,19 @@ fn files_that_macos_makes_for_itself_are_left_out() {
     assert_eq!(names, [".DS_Store.jpg", ".hidden.jpg", "IMG_1.JPG"]);
     assert_eq!((progress.files, progress.errors), (3, 0));
 }
+
+/// Saving into the folder that is shown must not add the workspace to its own canvas.
+#[test]
+fn workspaces_and_unfinished_saves_are_no_media() {
+    let fixture = Fixture::new();
+    let photo = fixture.file("a.jpg");
+    fixture.file("a.vmanager");
+    fixture.file("deeper/b.vmanager");
+    fixture.file(".vmanager-0123456789abcdef-0.tmp");
+    let other = fixture.file("a.tmp");
+    // Whatever its name says, a folder is no workspace.
+    let inside = fixture.file("c.vmanager/c.jpg");
+    let (all, progress, _) = scan(&fixture.0, LIMITS);
+    assert_eq!(paths(&all), BTreeSet::from([&*photo, &*other, &*inside]));
+    assert_eq!(progress.files, 3);
+}

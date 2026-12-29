@@ -416,6 +416,9 @@ fn traverse(
             }
             match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
                 Ok((entry, kind)) if kind.is_file() => {
+                    if is_ours(&entry.file_name()) {
+                        continue;
+                    }
                     progress.files += 1;
                     let metadata = entry.metadata().ok();
                     batcher
@@ -445,6 +448,14 @@ fn traverse(
 /// each `IMG_1.JPG`. That is no picture, whatever its name says.
 fn is_bookkeeping(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b"._") || name == ".DS_Store"
+}
+
+/// Whether this app wrote the file: a workspace, or one that is just being saved. In a
+/// folder that is watched, each save would otherwise add the workspace to itself.
+fn is_ours(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    Path::new(name).extension() == Some(OsStr::new("vmanager"))
+        || bytes.starts_with(b".vmanager-") && bytes.ends_with(b".tmp")
 }
 
 /// Reads the folder, then reports on the known files and what is new.
