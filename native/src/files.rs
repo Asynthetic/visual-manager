@@ -1264,6 +1264,7 @@ impl WorkspaceView {
         match self.workspace.relink(asset, found) {
             Ok(()) => {
                 self.recheck([asset]);
+                self.follow_known(&[asset], cx);
                 self.sample_contents(cx);
             }
             Err(RelocateError::LocatorInUse(_)) => {
@@ -1310,6 +1311,7 @@ impl WorkspaceView {
                         relinked.push(asset);
                     }
                 }
+                view.follow_known(&relinked, cx);
                 view.recheck(relinked);
                 view.sample_contents(cx);
                 if let Some(rest) = root.as_deref().and_then(|r| r.strip_prefix(&from).ok()) {

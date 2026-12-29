@@ -14,6 +14,7 @@ pub mod history;
 pub mod identity;
 pub mod layout;
 pub mod legacy;
+pub mod live;
 pub mod media;
 pub mod playback;
 pub mod previews;

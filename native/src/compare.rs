@@ -40,7 +40,7 @@ const MAX_CANDIDATES: usize = 1_000;
 const MAX_LOOKED_AT: usize = 5_000;
 
 pub struct Comparing {
-    state: Comparison,
+    pub state: Comparison,
     /// What was selected on the canvas.
     before: Selection,
     /// Where the user looked. Flags can move the canvas behind the comparison.

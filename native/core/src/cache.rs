@@ -803,6 +803,11 @@ impl Kind {
     }
 }
 
+/// Whether a file has the name of one that this cache writes.
+pub(crate) fn is_entry(name: &OsStr) -> bool {
+    Kind::of(name).is_some()
+}
+
 /// A time in the future comes from a clock that was wrong, and says nothing.
 fn last_used(metadata: &fs::Metadata) -> SystemTime {
     let soon = SystemTime::now() + Duration::from_secs(60);

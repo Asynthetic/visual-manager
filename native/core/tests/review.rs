@@ -395,6 +395,7 @@ fn a_late_finding_for_a_relocated_asset_changes_nothing_else() {
         progress: Progress::default(),
         findings: vec![Finding::Present(id, survey::look(&path).unwrap())],
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end: Some(ScanEnd::Exhausted),
     });

@@ -14,6 +14,8 @@ mod compare;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod events;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod files;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod find;
@@ -23,6 +25,8 @@ mod inspect;
 mod journey;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod launch;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod live;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod loader;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

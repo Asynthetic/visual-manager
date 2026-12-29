@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use crate::{
@@ -42,8 +43,8 @@ pub enum Scope {
     /// Everything that the workspace knows and all that its folder contains, which is
     /// enough to tell one disk from another.
     Whole,
-    /// Some files, for example those that changed while the workspace is open. That
-    /// most of them are different says nothing about the disk.
+    /// Some files that changed while the workspace is open, or all of them if their disk
+    /// was there all the time. That most are different says nothing about the disk.
     Part,
 }
 
@@ -78,6 +79,20 @@ pub enum Finding {
     Likely(AssetId, Observation),
     /// A new file on a disk that is not the one that was saved.
     Stranger(Observation),
+}
+
+impl Finding {
+    /// The asset that it is about.
+    pub fn asset(&self) -> Option<AssetId> {
+        match self {
+            Self::Present(id, _)
+            | Self::Absent(id, ..)
+            | Self::Renamed(id, ..)
+            | Self::Doubtful(id, _)
+            | Self::Likely(id, _) => Some(*id),
+            Self::Stranger(_) => None,
+        }
+    }
 }
 
 /// Sorts what a folder contains into known, renamed and new files, and explains
@@ -298,6 +313,28 @@ pub fn look(path: &Path) -> io::Result<Observation> {
     }
 }
 
+/// Whether nobody has written to a file for this long, as far as its disk can tell. A
+/// time ahead of the clock says nothing, so it is no reason to wait.
+pub(crate) fn is_calm(path: &Path, quiet: Duration) -> bool {
+    let changed = fs::symlink_metadata(path).and_then(|metadata| changed(&metadata));
+    // The age of a time ahead of the clock is an error.
+    changed.is_ok_and(|changed| changed.elapsed().map_or(true, |age| age >= quiet))
+}
+
+/// Programs that copy a file set its time of modification, but not this one.
+#[cfg(unix)]
+fn changed(metadata: &fs::Metadata) -> io::Result<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let seconds = u64::try_from(metadata.ctime()).unwrap_or(0);
+    let nanoseconds = u32::try_from(metadata.ctime_nsec()).unwrap_or(0);
+    Ok(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanoseconds))
+}
+
+#[cfg(not(unix))]
+fn changed(metadata: &fs::Metadata) -> io::Result<SystemTime> {
+    metadata.modified()
+}
+
 fn absence(path: &Path, error: &io::Error, volumes: &[PathBuf], mounts: &mut Mounts) -> Absence {
     match error.kind() {
         io::ErrorKind::PermissionDenied => Absence::Denied,
@@ -388,6 +425,22 @@ fn is_mount_point(path: &Path) -> io::Result<bool> {
 #[cfg(not(unix))]
 fn is_mount_point(path: &Path) -> io::Result<bool> {
     Ok(path.parent().is_none())
+}
+
+/// Whether two folders, or those that they lead to as links, are on different disks. False
+/// if one of them is gone.
+#[cfg(unix)]
+pub(crate) fn is_other_disk(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path| fs::metadata(path).ok().map(|metadata| metadata.dev());
+    device(one)
+        .zip(device(other))
+        .is_some_and(|(one, other)| one != other)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_other_disk(_: &Path, _: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
