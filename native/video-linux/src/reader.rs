@@ -52,10 +52,10 @@ const NEXT_PACKETS: i32 = 20_000;
 /// Most memory for decoded frames that decides how many threads there are. 4K with eight
 /// takes 500 MiB, and 8K gets five.
 const FRAME_BYTES: u64 = 1_536 << 20;
-/// How often an earlier keyframe is tried, and how much earlier at first. It is four
-/// times as much with every try.
-const TRIES: u32 = 8;
+/// How much earlier another keyframe is looked for at first. It is four times as much with
+/// every try, and there are eight.
 const STEP_NS: i64 = 100_000_000;
+const STEP_END_NS: i64 = STEP_NS << 16;
 
 /// Packets that cannot be read in a row before the film ends there.
 const MAX_FAILURES: u32 = 30;
@@ -84,6 +84,9 @@ pub struct Reader {
     target_ns: i64,
     /// A frame at the target or after it came out.
     has_arrived: bool,
+    /// Until a frame came out: an earlier time to look for a keyframe, and the step from
+    /// there to the next one.
+    earlier: Option<(i64, i64)>,
     finisher: Option<((u32, Turn), Finisher)>,
 }
 
@@ -129,6 +132,7 @@ impl Reader {
                 knows_end: false,
                 target_ns: 0,
                 has_arrived: false,
+                earlier: None,
                 finisher: None,
             })
         })
@@ -152,16 +156,19 @@ impl Reader {
 
     /// Makes the next packet a keyframe from which the target can be decoded.
     fn find(&mut self) -> Result<(), MediaError> {
-        self.ahead = None;
-        let target = self.target_ns.max(self.first_ns);
-        let mut time = target;
+        let mut time = self.target_ns.max(self.first_ns);
         if self.cut == Cut::Show {
             // FFmpeg takes off what lies in front of the edit, although the times of the
             // packets are already without it.
             time = time.saturating_add(self.shown.start.saturating_sub(self.first_ns));
         }
-        let mut step = STEP_NS;
-        for _ in 0..TRIES {
+        self.find_from(time, STEP_NS)
+    }
+
+    fn find_from(&mut self, mut time: i64, mut step: i64) -> Result<(), MediaError> {
+        self.ahead = None;
+        let target = self.target_ns.max(self.first_ns);
+        while step < STEP_END_NS {
             let mut place = self.handle()?.go(time)?;
             if place == Place::Last && !self.knows_end {
                 self.explore()?;
@@ -177,12 +184,14 @@ impl Reader {
             // Hidden ones behind the end lead nowhere. Those in front of the start do, but
             // an earlier keyframe does as well.
             let late = first.time_ns.saturating_sub(target);
-            if late <= 0 && !first.is_hidden {
-                return Ok(());
-            }
             let before = first.order_ns.min(time);
             time = time.saturating_sub(late.max(0)).min(before) - step;
             step *= 4;
+            if late <= 0 && !first.is_hidden {
+                let is_last = first.time_ns <= self.first_ns || step == STEP_END_NS;
+                self.earlier = (!is_last).then_some((time, step));
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -239,6 +248,7 @@ impl Source for Reader {
     fn seek(&mut self, target_ns: i64) -> Result<i64, MediaError> {
         self.target_ns = target_ns.min(self.shown.end - 1).max(self.shown.start);
         self.has_arrived = false;
+        self.earlier = None;
         self.is_drained = false;
         self.failures = 0;
         self.failure = None;
@@ -259,7 +269,18 @@ impl Source for Reader {
             self.handle()?.allow(NEXT_PACKETS, NEXT_BYTES);
         }
         loop {
-            if let Some(frame) = self.handle()?.take()? {
+            let frame = self.handle()?.take()?;
+            // Some films have keyframes that are not whole pictures. The decoder gives back
+            // nothing until the frames behind them have added the rest.
+            if (frame.is_some() || self.is_drained)
+                && let Some((time, step)) = self.earlier.take()
+                && (frame.as_ref()).is_none_or(|frame| frame.time_ns > self.target_ns)
+            {
+                (self.is_drained, self.failures, self.failure) = (false, 0, None);
+                self.find_from(time, step)?;
+                continue;
+            }
+            if let Some(frame) = frame {
                 self.has_arrived |= frame.time_ns >= self.target_ns;
                 let is_shown = frame.time_ns < self.shown.end;
                 return Ok(is_shown.then_some((frame.time_ns, frame)));

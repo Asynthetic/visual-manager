@@ -33,4 +33,9 @@ ff -f lavfi -i "color=black:s=64x64:r=10:d=12[a];color=0x20a040:s=64x32:r=10:d=8
   -f lavfi -i anullsrc=r=8000:cl=mono -t 97 -c:v libx264 -preset veryslow -bf 0 -g 100 -keyint_min 100 -sc_threshold 0 \
   -pix_fmt yuv420p -c:a aac -b:a 8k -frag_duration 1000000 -movflags empty_moov+default_base_moof+global_sidx \
   -flags +bitexact two-lists-black.mp4
+# One keyframe, and then a stripe of each frame that needs no other, so that the picture is
+# whole again after a second. The last of these rounds is not finished.
+ff -f lavfi -i "testsrc2=s=160x96:r=24:d=2.75" -c:v libx264 -preset veryslow -x264-params intra-refresh=1:keyint=24 -crf 45 \
+  -pix_fmt yuv420p -flags +bitexact refreshed.mp4
+ff -i refreshed.mp4 -c copy refreshed.mkv
 ls -l

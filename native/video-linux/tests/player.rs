@@ -193,8 +193,9 @@ fn a_seek_leads_to_the_same_frame_as_playing() {
 
 #[test]
 fn a_seek_finds_its_way_in_every_kind_of_file() {
-    // Films in parts with and without a list, one without an index, and edits. Most parts
-    // of the last one do not begin with a keyframe.
+    // Films in parts with and without a list, one without an index, and edits. Then films
+    // whose keyframes are not whole pictures. Most parts of the last one do not begin with a
+    // keyframe.
     for name in [
         "h264.mp4",
         "fragmented.mp4",
@@ -207,6 +208,8 @@ fn a_seek_finds_its_way_in_every_kind_of_file() {
         "cut-bars.mp4",
         "between-keys.webm",
         "one-key.mp4",
+        "refreshed.mp4",
+        "refreshed.mkv",
         "two-lists-black.mp4",
     ] {
         let now = Instant::now();
