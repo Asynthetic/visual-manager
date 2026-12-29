@@ -478,9 +478,13 @@ impl File {
             self.failure = None;
         }
         self.learn(job, now);
-        if self.failure.is_some() {
+        if let Some(failure) = self.failure {
             // It may be about what was there for a moment.
             self.dispute(now, self.failed_tier.is_some());
+            if self.doubted.is_none() {
+                // This was the look that had been asked for, and it did not count.
+                self.rest_if_changing(now, failure);
+            }
         }
         true
     }
@@ -541,9 +545,11 @@ impl File {
         true
     }
 
-    /// Whoever writes the file will be done at some time, and nobody may tell.
-    fn rest_if_changing(&mut self, now: u64, failure: Failure) {
-        if failure == Failure::Changing {
+    /// Whoever writes the file will be done at some time, and nobody may tell. So
+    /// this has to follow whenever a doubt was settled and the file is still said to be
+    /// changing, or was `found` to be.
+    fn rest_if_changing(&mut self, now: u64, found: Failure) {
+        if [Some(found), self.failure].contains(&Some(Failure::Changing)) {
             self.rest(now);
         }
     }

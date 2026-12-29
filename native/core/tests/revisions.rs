@@ -941,6 +941,83 @@ fn a_file_that_changes_during_every_decode_is_tried_once_per_rest() {
     assert_eq!(painted(&mut p, none), Some(100));
 }
 
+/// Looks that overlap answer in any order, and an older one can use up what makes the
+/// file be looked at again. Being written is never the last word all the same.
+#[test]
+fn a_late_probe_of_another_turn_does_not_make_being_written_final() {
+    let asset = assets(1)[0];
+    let three = [0, 1, 2].map(|turn| {
+        let turn = Turn::ALL[turn];
+        d(Shown { asset, turn }, 100.)
+    });
+    let changing = || Outcome::Failed(Failure::Changing);
+    let answers = [
+        |job: &Job<Shown>| read(job, 1),
+        |_: &Job<Shown>| Outcome::Failed(Failure::Unavailable),
+        |_: &Job<Shown>| Outcome::Failed(Failure::Changing),
+    ];
+    for answer in answers {
+        let mut p = Previews::<Img, Shown>::new(LIMITS);
+        frame(&mut p, &three[..1]);
+        for _ in 0..2 {
+            let probe = p.dispatch().unwrap();
+            done(&mut p, &probe, read(&probe, 1));
+            let decode = p.dispatch().unwrap();
+            done(&mut p, &decode, changing());
+        }
+        frame(&mut p, &three);
+        let [a, b, c] = std::array::from_fn(|_| p.dispatch().unwrap());
+        done(&mut p, &a, read(&a, 1));
+        let decode = p.dispatch().unwrap();
+        assert!(matches!(decode.work, Work::Decode(_)));
+        done(&mut p, &decode, changing());
+        assert_eq!(p.failure(a.asset), Some(Failure::Changing));
+        assert!(p.wakes_at().is_some());
+        // This one contradicts it, so the file is looked at again at once.
+        done(&mut p, &b, read(&b, 1));
+        let again = p.dispatch().unwrap();
+        assert_eq!(again.work, Work::Probe);
+        done(&mut p, &c, read(&c, 1));
+        done(&mut p, &again, answer(&again));
+
+        assert_eq!(p.failure(a.asset), Some(Failure::Changing));
+        assert!(p.dispatch().is_none());
+        wake(&mut p);
+        finish(&mut p, &three, 2);
+        assert_eq!((p.failure(a.asset), p.wakes_at()), (None, None));
+        assert!(three.iter().all(|it| painted(&mut p, it.asset) == Some(2)));
+    }
+}
+
+/// Not even a probe can read it, neither before nor after a rest.
+#[test]
+fn a_file_that_changes_during_every_probe_is_probed_once_per_rest() {
+    let none = turns(assets(1)[0])[0];
+    let mut p = Previews::<Img, Shown>::new(LIMITS);
+    frame(&mut p, &[d(none, 100.)]);
+    let run = |p: &mut Previews<Img, Shown>| {
+        let mut probes = 0;
+        while let Some(job) = p.dispatch() {
+            assert_eq!(job.work, Work::Probe);
+            done(p, &job, Outcome::Failed(Failure::Changing));
+            probes += 1;
+            assert!(probes < 20, "never ends");
+        }
+        probes
+    };
+    assert_eq!(run(&mut p), 3);
+    for _ in 0..8 {
+        assert_eq!(p.failure(none), Some(Failure::Changing));
+        assert!(p.is_settled());
+        wake(&mut p);
+        assert_eq!(run(&mut p), 1);
+    }
+    wake(&mut p);
+    work(&mut p, 1);
+    assert_eq!((p.failure(none), p.wakes_at()), (None, None));
+    assert_eq!(painted(&mut p, none), Some(1));
+}
+
 /// Jobs that nobody wants any more return while the file rests. They have seen other
 /// revisions, which is no news.
 #[test]
@@ -1070,7 +1147,7 @@ fn a_file_that_stops_changing_is_shown_as_it_is_in_the_end() {
                     let index = random(running.len());
                     let (job, outcome) = running.swap_remove(index);
                     let outcome = outcome.unwrap_or_else(|| match (job.work, random(3)) {
-                        (Work::Decode(_), 0) => Outcome::Failed(Failure::Changing),
+                        (Work::Probe | Work::Decode(_), 0) => Outcome::Failed(Failure::Changing),
                         _ => read(&job, rev),
                     });
                     done(&mut p, &job, outcome);
