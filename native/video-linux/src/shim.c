@@ -46,6 +46,10 @@ typedef struct VmInput {
     int (*read)(void *of, uint8_t *bytes, int size);
     int64_t (*seek)(void *of, int64_t offset, int whence);
     int (*stop)(void *of);
+    // About HEVC, see hevc.rs. How many bytes say the length of a unit, or zero if several
+    // threads may wait for themselves.
+    int (*unit_length)(const uint8_t *configuration, int size);
+    int (*is_usual)(const uint8_t *packet, int size, int unit_length);
 } VmInput;
 
 // Mirrored in ffi.rs.
@@ -103,6 +107,8 @@ typedef struct VmVideo {
     int packets;
     // Most of a later frame, if there are several threads.
     int64_t pixels;
+    // Of HEVC, if several threads work on different frames.
+    int unit_length;
     // The packet that `vm_open` read has not been handed out yet.
     int is_first;
     int is_indexed;
@@ -317,6 +323,20 @@ static int is_known(const AVCodecContext *decoder) {
            decoder->height > 0;
 }
 
+// Gives the packet to the decoder, unless its threads could wait for themselves then.
+static int send(VmVideo *v) {
+    const AVPacket *packet = v->packet;
+    if (v->unit_length) {
+        const AVPacketSideData *other = p_av_packet_side_data_get(
+            packet->side_data, packet->side_data_elems, AV_PKT_DATA_NEW_EXTRADATA);
+        if (other && v->in.unit_length(other->data, other->size) != v->unit_length)
+            return AVERROR_INVALIDDATA;
+        if (!v->in.is_usual(packet->data, packet->size, v->unit_length))
+            return AVERROR_INVALIDDATA;
+    }
+    return p_avcodec_send_packet(v->decoder, packet);
+}
+
 // Makes the decoder read the headers in the first packet.
 static int look(VmVideo *v, int can_skip) {
     AVCodecContext *decoder = v->decoder;
@@ -324,13 +344,13 @@ static int look(VmVideo *v, int can_skip) {
     v->packet->flags &= ~AV_PKT_FLAG_DISCARD;
     if (can_skip) {
         decoder->skip_frame = AVDISCARD_ALL;
-        if (p_avcodec_send_packet(decoder, v->packet) >= 0)
+        if (send(v) >= 0)
             p_avcodec_receive_frame(decoder, v->frame);
         decoder->skip_frame = AVDISCARD_DEFAULT;
         p_avcodec_flush_buffers(decoder);
     }
     if (!can_skip || !is_known(decoder)) {
-        result = p_avcodec_send_packet(decoder, v->packet);
+        result = send(v);
         if (result >= 0)
             result = p_avcodec_send_packet(decoder, NULL);
         if (result >= 0)
@@ -538,6 +558,12 @@ static int start(VmVideo *v, const char *name, int64_t max_pixels, int threads,
     // Its threads share one frame then, which takes up to twice as long.
     if (is->codec_id == AV_CODEC_ID_AV1 && can_dav1d_hang)
         v->decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    // Only threads that work on one frame together do not wait for themselves.
+    if (threads > 1 && is->codec_id == AV_CODEC_ID_HEVC) {
+        v->unit_length = v->in.unit_length(is->extradata, is->extradata_size);
+        if (!v->unit_length)
+            v->decoder->thread_type = FF_THREAD_SLICE;
+    }
     // An encrypted film has nothing that a decoder could open.
     if (is_protected(v))
         return VM_UNSUPPORTED;
@@ -711,7 +737,7 @@ int vm_packet(VmVideo *v, int only_keys, VmPacket *out) {
 int vm_send(VmVideo *v, int alone) {
     if (alone)
         p_avcodec_flush_buffers(v->decoder);
-    int sent = p_avcodec_send_packet(v->decoder, v->packet);
+    int sent = send(v);
     if (sent >= 0 && alone)
         sent = p_avcodec_send_packet(v->decoder, NULL);
     return sent == AVERROR_EOF ? VM_CORRUPT : code(sent);

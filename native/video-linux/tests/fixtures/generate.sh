@@ -41,4 +41,8 @@ ff -i refreshed.mp4 -c copy refreshed.mkv
 # Only the first frame of the film is whole.
 ff -f lavfi -i "testsrc2=s=128x64:r=30:d=4" -c:v libsvtav1 -preset 12 -crf 60 -g 1000 -svtav1-params "lp=1:scd=0" \
   -pix_fmt yuv420p -flags +bitexact one-key-av1.mp4
+# What x265 says about itself has to stay behind the headers: FFmpeg reads on into it if one of
+# them is damaged.
+ff -f lavfi -i "testsrc2=s=128x64:r=25:d=1" -c:v libx265 -x265-params "keyint=30:wpp=1:log-level=none" -crf 45 \
+  -pix_fmt yuv420p -tag:v hvc1 -flags +bitexact header-hevc.mp4
 ls -l
