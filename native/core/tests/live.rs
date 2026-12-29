@@ -655,6 +655,21 @@ fn reported_files_are_edits_even_if_everything_is_looked_at() {
     }
 }
 
+/// A folder that was reported as a whole may contain many files that are as before. They
+/// speak for the disk against a few others that nothing was reported about.
+#[test]
+fn reported_files_that_did_not_change_speak_for_their_disk() {
+    let folder = Folder::new(&["big/a", "big/bb", "big/ccc", "big/dddd", "e", "f"]);
+    let mut workspace = open(&folder.root());
+    for name in ["big/a", "e", "f"] {
+        folder.write(name, "longer than before");
+    }
+    let mut pass = folders(&folder, &["big"]);
+    pass.everything = true;
+    assert_eq!(follow(&mut workspace, pass).changed.len(), 3);
+    assert_eq!(workspace.doubts(), None);
+}
+
 /// A report about one file says nothing about the others, and does not bind it either.
 #[test]
 fn a_reported_file_on_another_disk_waits_with_the_others() {

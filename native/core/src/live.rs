@@ -498,15 +498,16 @@ pub fn look(
     let entries: HashSet<&Path> = pass.entries.iter().map(|it| it.path.as_path()).collect();
     let is_inside = |path: &Path| path.ancestors().skip(1).any(|it| hinted.contains(it));
     if scope == Scope::Whole {
-        // What was reported about a file that was the right one until now is an edit. It
-        // says nothing about the disk, however many there are, so the others decide.
+        // What was reported about a file that was the right one until now is an edit, if it
+        // differs. It says nothing about the disk, however many there are, so the others
+        // decide, and so do those that are as before.
         let is_edited = |known: &Known| {
             let path = known.locator.as_path();
             (entries.contains(path) || is_inside(path))
                 && !away.contains_key(&known.id)
                 && !unconfirmed.contains(&known.id)
                 // One that is gone may have been renamed, which its revision tells.
-                && survey::look(path).is_ok()
+                && survey::look(path).is_ok_and(|now| now.revision != known.revision)
         };
         for known in &mut known {
             if is_cancelled() {
