@@ -10,7 +10,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io,
+    io, iter,
     path::{Path, PathBuf},
     sync::mpsc::channel,
     thread,
@@ -247,23 +247,31 @@ fn sift(
     if thread.spawn(compare).is_err() {
         return copies;
     }
-    let mut unsaved = 0;
-    let is_needed = |copy: &Abandoned| {
+    let in_time = || {
         let left = deadline.saturating_duration_since(Instant::now());
-        match answers.recv_timeout(left) {
-            Ok(false) if unsaved < MOST_ABANDONED => {
-                unsaved += 1;
-                true
-            }
-            Ok(_) => {
-                forget(copy);
-                false
-            }
-            Err(_) => true,
-        }
+        answers.recv_timeout(left).ok()
     };
-    let mut copies = copies;
-    copies.retain(is_needed);
+    keep_needed(copies, iter::from_fn(in_time))
+}
+
+/// The answers say of one copy after the other whether it is saved, until the time is
+/// over.
+fn keep_needed(mut copies: Vec<Abandoned>, answers: impl Iterator<Item = bool>) -> Vec<Abandoned> {
+    // Nothing after the first one that is missing: it may still come, and would then be
+    // taken for the answer about the next copy.
+    let mut answers = answers.fuse();
+    let mut unsaved = 0;
+    copies.retain(|copy| match answers.next() {
+        Some(false) if unsaved < MOST_ABANDONED => {
+            unsaved += 1;
+            true
+        }
+        Some(_) => {
+            forget(copy);
+            false
+        }
+        None => true,
+    });
     copies
 }
 
@@ -698,6 +706,20 @@ mod tests {
         assert_eq!(folder.open().abandoned(), copies, "none is removed");
         drop(answer); // The disk answers after all.
         assert_eq!(count.iter().count(), 1, "nothing else is compared then");
+    }
+
+    /// It is the answer for the copy whose time was over, and not for the next one.
+    #[test]
+    fn an_answer_that_comes_too_late_does_not_count_for_another_copy() {
+        let folder = Folder::new();
+        for index in 0..4 {
+            folder.abandon(Document::new(), None, Duration::from_secs(index));
+        }
+        let copies = folder.open().abandoned();
+        let mut answers = [Some(true), None, Some(true), Some(true)].into_iter();
+        let left = keep_needed(copies.clone(), iter::from_fn(|| answers.next()?));
+        assert_eq!(left, copies[1..]);
+        assert_eq!(folder.open().abandoned(), left, "only the first is removed");
     }
 
     #[test]
