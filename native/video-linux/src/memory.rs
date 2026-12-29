@@ -61,7 +61,8 @@ fn keep(frames: bool) {
     let _ = frames;
 }
 
-/// Returns the gaps between used blocks to the system when it is dropped. Threads that
+/// Returns the gaps between used blocks to the system when it is dropped. Later blocks use
+/// them again, and then they keep their memory until the next film is closed. Threads that
 /// allocate wait meanwhile. That is longer the more free blocks there are: up to 2.3 ms in
 /// the app with 2,000 photos and 2,300 blocks, but 17 ms with 20,000.
 pub(crate) struct Trim;
