@@ -286,6 +286,11 @@ mod tests {
             self.watched.lock().unwrap().extend(paths);
         }
 
+        /// It cannot tell, so whatever is found has to speak for itself.
+        fn is_watching(&self, _: &Path) -> bool {
+            false
+        }
+
         fn collect(&self, hints: &mut Hints, now: Instant) {
             for file in self.files.lock().unwrap().drain(..) {
                 hints.file(file, now);
@@ -822,8 +827,9 @@ mod tests {
         use super::*;
         use crate::events::STARTING;
         use std::{
+            io::Write,
             process::{Command, Stdio},
-            sync::PoisonError,
+            sync::{PoisonError, RwLockReadGuard},
         };
 
         fn wait(
@@ -891,6 +897,122 @@ mod tests {
             assert!(!view.read_with(cx, |view, _| view.is_edited()));
             view.update(cx, |view, cx| view.empty(cx));
             assert!(status(&view, cx).is_empty());
+        }
+
+        /// A folder with these photos, whose changes the system reports.
+        fn photos<'a>(
+            names: &[&str],
+            cx: &'a mut TestAppContext,
+        ) -> (Fixture, View, &'a mut VisualTestContext) {
+            let folder = Fixture::new(0);
+            for name in names {
+                folder.image(name);
+            }
+            let (view, cx) = window(crate::events::start, cx);
+            show(&view, &folder.0, cx);
+            (folder, view, cx)
+        }
+
+        /// What is closed while another process starts is reported late.
+        fn nothing_starts() -> RwLockReadGuard<'static, ()> {
+            STARTING.read().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn delete(folder: &Fixture, names: &[&str], view: &View, cx: &mut VisualTestContext) {
+            for name in names {
+                fs::remove_file(folder.0.join(name)).unwrap();
+            }
+            pass(5, cx);
+            for name in names {
+                assert_eq!(presence(view, &folder.0.join(name), cx), MISSING);
+            }
+        }
+
+        fn leave_and_return(view: &View, cx: &mut VisualTestContext) {
+            cx.deactivate_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            assert!(view.read_with(cx, |view, _| view.live.look_again));
+        }
+
+        /// Nothing is reported about a file before its writer closes it.
+        #[gpui::test]
+        fn photos_that_are_being_written_when_the_window_returns_are_edits(
+            cx: &mut TestAppContext,
+        ) {
+            let _quiet = nothing_starts();
+            let written = ["a.png", "b.png", "c.png"];
+            let names = ["a.png", "b.png", "c.png", "d.png", "old.png"];
+            let (folder, view, cx) = photos(&names, cx);
+            delete(&folder, &["old.png"], &view, cx);
+            let half_written = written.map(|name| {
+                let path = folder.0.join(name);
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.extend([0; 16]);
+                let rest = bytes.split_off(20);
+                let mut file = fs::File::create(path).unwrap();
+                file.write_all(&bytes).unwrap();
+                (file, rest)
+            });
+            leave_and_return(&view, cx);
+            pass(5, cx);
+            let is_right = |cx: &mut VisualTestContext| {
+                let status = status(&view, cx);
+                assert!(
+                    status.ends_with("4 files in 1 folder · 1 missing"),
+                    "{status}"
+                );
+            };
+            is_right(cx);
+            for (mut file, rest) in half_written {
+                file.write_all(&rest).unwrap();
+            }
+            pass(LONG, cx);
+            settle(&view, cx);
+            is_right(cx);
+            let shown = view.update(cx, |view, _| {
+                let objects = view.workspace.scene().objects().iter();
+                let ids: Vec<_> = objects.map(|object| object.id).collect();
+                let has_picture = |&id: &_| view.picture(id, 100.0).is_some();
+                ids.into_iter().filter(has_picture).count()
+            });
+            assert_eq!(shown, 4);
+        }
+
+        #[gpui::test]
+        fn photos_that_were_deleted_and_written_anew_are_the_same(cx: &mut TestAppContext) {
+            let _quiet = nothing_starts();
+            let names = ["a.png", "b.png", "c.png", "d.png"];
+            let (folder, view, cx) = photos(&names, cx);
+            let bytes = fs::read(folder.0.join("a.png")).unwrap();
+            delete(&folder, &names, &view, cx);
+            for name in names {
+                fs::write(folder.0.join(name), [&bytes[..], &[0; 16]].concat()).unwrap();
+            }
+            leave_and_return(&view, cx);
+            pass(LONG, cx);
+            let status = status(&view, cx);
+            assert!(status.ends_with("4 files in 1 folder"), "{status}");
+        }
+
+        #[gpui::test]
+        fn new_photos_arrive_in_a_folder_that_was_emptied(cx: &mut TestAppContext) {
+            let _quiet = nothing_starts();
+            let names = ["a.png", "b.png", "c.png"];
+            let (folder, view, cx) = photos(&names, cx);
+            delete(&folder, &names, &view, cx);
+            folder.image("new.png");
+            leave_and_return(&view, cx);
+            pass(LONG, cx);
+            assert_eq!(tiles(&view, cx), 4);
+            folder.image("next.png");
+            pass(LONG, cx);
+            assert_eq!(tiles(&view, cx), 5);
+            let status = status(&view, cx);
+            assert!(
+                status.ends_with("2 files in 1 folder · 3 missing"),
+                "{status}"
+            );
         }
 
         /// Runs another test in a process of its own, and returns what it has printed.

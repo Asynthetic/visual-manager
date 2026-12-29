@@ -173,6 +173,24 @@ mod linux {
             self.add(folder, mask, |it| it.files.extend(names));
         }
 
+        /// The kernel gives a folder one number for as long as it is watched, wherever it is,
+        /// and forgets it when the disk goes.
+        fn is_watching(&self, folder: &Path) -> bool {
+            let Some(queue) = &self.queue else {
+                return false;
+            };
+            let known = self.known();
+            // This is watched for in each of them, so nothing changes.
+            let Ok(number) = watch(queue, folder, libc::IN_DELETE | libc::IN_MASK_ADD) else {
+                return false;
+            };
+            let is_known = known.places.contains_key(&number);
+            if !is_known {
+                unwatch(queue, number);
+            }
+            is_known
+        }
+
         /// Returns at once if a folder is just being added, which can take long on a disk
         /// that does not answer. The kernel keeps the reports until the next time.
         fn collect(&self, hints: &mut Hints, now: Instant) {
@@ -577,6 +595,35 @@ mod linux {
             watcher.watch(&root);
             fs::write(root.join("new"), "").unwrap();
             assert_eq!(names(&watcher, &folder), files(&["around/root/new"]));
+        }
+
+        #[test]
+        fn a_folder_that_took_the_place_of_another_is_not_the_one_that_is_watched() {
+            let _quiet = nothing_starts();
+            let folder = Fixture::new(0);
+            let (place, away) = (folder.0.join("place"), folder.0.join("away"));
+            fs::create_dir(&place).unwrap();
+            let watcher = Inotify::new();
+            assert!(!watcher.is_watching(&place));
+            watcher.watch(&place);
+            assert!(watcher.is_watching(&place));
+            fs::rename(&place, &away).unwrap();
+            assert!(!watcher.is_watching(&place), "it is gone");
+            fs::create_dir(&place).unwrap();
+            assert!(!watcher.is_watching(&place));
+            // Asking changes nothing about what is reported.
+            fs::write(place.join("a"), "").unwrap();
+            assert_eq!(names(&watcher, &folder), files(&[]));
+            fs::remove_dir_all(&place).unwrap();
+            fs::rename(&away, &place).unwrap();
+            assert!(watcher.is_watching(&place));
+            fs::write(place.join("a"), "").unwrap();
+            assert_eq!(names(&watcher, &folder), files(&["place/a"]));
+            // One that is watched for single files is known as well.
+            watcher.watch_files(&folder.0, &[OsStr::new("b")]);
+            assert!(watcher.is_watching(&folder.0));
+            fs::write(folder.0.join("b"), "").unwrap();
+            assert_eq!(names(&watcher, &folder), files(&["b"]));
         }
 
         #[test]

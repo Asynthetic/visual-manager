@@ -28,6 +28,10 @@ pub trait Watcher: Send + Sync {
     fn watch_root(&self, root: &Path);
     /// Reports what happens to these files of a folder, and nothing else there.
     fn watch_files(&self, folder: &Path, names: &[&OsStr]);
+    /// Whether the folder that has this path now is one that is watched already. Then it
+    /// was there all the time, and so was its disk: whatever takes the place of either is
+    /// another folder. False if that is not certain.
+    fn is_watching(&self, folder: &Path) -> bool;
     /// Hands over what was reported since the last call.
     fn collect(&self, hints: &mut Hints, now: Instant);
     fn coverage(&self) -> Coverage;
@@ -332,6 +336,8 @@ pub struct Question {
     pub(crate) away: HashMap<AssetId, Presence>,
     /// Those that were found, but on a disk that may be another one.
     pub(crate) unconfirmed: HashSet<AssetId>,
+    /// See [`crate::workspace::Workspace::is_in_doubt`].
+    pub(crate) is_in_doubt: bool,
     pub(crate) volumes: Vec<PathBuf>,
     pub(crate) limits: Limits,
     /// How many more files the workspace takes.
@@ -411,6 +417,36 @@ pub(crate) fn watch_known(watcher: &dyn Watcher, root: Option<&Path>, known: &[K
     }
 }
 
+/// Whether no other disk can have come where files are known or looked for since these
+/// folders were read. Has to be asked before they are watched anew.
+fn is_same_place(watcher: &dyn Watcher, root: Option<&Path>, known: &[Known]) -> bool {
+    if root.is_some_and(|root| !watcher.is_watching(root)) {
+        return false;
+    }
+    let folders: HashSet<_> = known
+        .iter()
+        .filter_map(|known| known.locator.as_path().parent())
+        .collect();
+    folders.into_iter().all(|folder| {
+        let Some(root) = root.filter(|root| folder.starts_with(root)) else {
+            // Nothing tells what is around it. If it is gone, no file is found there.
+            return watcher.is_watching(folder) || !folder.exists();
+        };
+        // One that was made since, or is gone, is on the disk of the one around it, unless
+        // another disk is mounted there.
+        let inside = folder.ancestors().take_while(|&folder| folder != root);
+        for folder in inside {
+            if watcher.is_watching(folder) {
+                return true;
+            }
+            if survey::is_mount_point(folder).unwrap_or(false) {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 /// How many folders lead from the root to a path below it, itself included. None if it
 /// is elsewhere, or hidden as something that an operating system keeps for itself.
 fn depth(root: &Path, path: &Path) -> Option<usize> {
@@ -433,6 +469,7 @@ pub fn look(
         mut known,
         away,
         unconfirmed,
+        is_in_doubt,
         mut volumes,
         limits,
         room,
@@ -457,6 +494,14 @@ pub fn look(
         };
         folders.sort_unstable();
     }
+    // Only another disk is a reason to judge what is found. While it is the same one, files
+    // that differ were edited, also those whose writers have not closed them, and so
+    // nothing was reported about them yet.
+    let is_same = |watcher| is_same_place(watcher, root, &known);
+    let scope = match pass.everything && (is_in_doubt || !watcher.is_some_and(is_same)) {
+        true => Scope::Whole,
+        false => Scope::Part,
+    };
     if let Some(watcher) = watcher.filter(|_| pass.everything) {
         if let Some(root) = root {
             watcher.watch_root(root);
@@ -491,10 +536,6 @@ pub fn look(
         }
     }
 
-    let scope = match pass.everything {
-        true => Scope::Whole,
-        false => Scope::Part,
-    };
     let entries: HashSet<&Path> = pass.entries.iter().map(|it| it.path.as_path()).collect();
     let is_inside = |path: &Path| path.ancestors().skip(1).any(|it| hinted.contains(it));
     if scope == Scope::Whole {
@@ -518,7 +559,7 @@ pub fn look(
             }
         }
     }
-    if scope == Scope::Part {
+    if !pass.everything {
         known.retain(|known| {
             let path = known.locator.as_path();
             // Something that went missing earlier may turn out to have been renamed.
@@ -546,9 +587,9 @@ pub fn look(
     let is_named = |known: &&Known| entries.contains(known.locator.as_path());
     let mut named: Vec<_> = known.iter().filter(is_named).map(|it| it.id).collect();
     let revisions: HashMap<_, _> = known.iter().map(|it| (it.id, it.revision)).collect();
-    looks += match scope {
-        Scope::Part => known.len(),
-        Scope::Whole => 0,
+    looks += match pass.everything {
+        true => 0,
+        false => known.len(),
     };
 
     let compared = survey::compare(known, observed, &mut volumes, &is_cancelled, scope);

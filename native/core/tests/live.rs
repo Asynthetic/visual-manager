@@ -834,6 +834,8 @@ struct Fake {
     folders: Mutex<BTreeSet<PathBuf>>,
     root: Mutex<Option<PathBuf>>,
     files: Mutex<BTreeSet<PathBuf>>,
+    /// Folders that were there all the time.
+    lasting: BTreeSet<PathBuf>,
 }
 
 impl Watcher for Fake {
@@ -851,6 +853,10 @@ impl Watcher for Fake {
         self.files.lock().unwrap().extend(paths);
     }
 
+    fn is_watching(&self, folder: &Path) -> bool {
+        self.lasting.contains(folder)
+    }
+
     fn collect(&self, _: &mut Hints, _: Instant) {}
 
     fn coverage(&self) -> Coverage {
@@ -860,6 +866,93 @@ impl Watcher for Fake {
     fn folders(&self) -> Option<usize> {
         Some(self.folders.lock().unwrap().len())
     }
+}
+
+/// Files that are being written, or were deleted and written anew, are not reported yet
+/// when something else asks for a look at everything.
+#[test]
+fn files_that_differ_are_edits_while_their_folders_were_there_all_the_time() {
+    let names = ["a", "b", "c", "sub/d", "sub/deep/e", "gone/f", "gone/g"];
+    let folder = Folder::new(&names);
+    let elsewhere = folder.0.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("h"), "").unwrap();
+    // Whether it is taken for the same disk if only these folders were there before.
+    let root = folder.root();
+    let cases = [
+        (vec![root.clone(), elsewhere.clone()], true),
+        (
+            vec![root.clone(), folder.at("sub"), elsewhere.clone()],
+            true,
+        ),
+        (vec![root.clone()], false),
+        (vec![elsewhere.clone(), folder.at("sub")], false),
+        (vec![], false),
+        // The one outside is gone, so nothing can be found there.
+        (vec![root], true),
+    ];
+    let last = cases.len() - 1;
+    for (index, (lasting, is_same)) in cases.into_iter().enumerate() {
+        let _ = fs::remove_dir_all(folder.root());
+        for name in names {
+            folder.write(name, name);
+        }
+        let mut workspace = open(&folder.root());
+        let a = asset(&workspace, &folder.at("a"));
+        let found = survey::look(&elsewhere.join("h")).unwrap();
+        workspace.relink(a, found).unwrap();
+        fs::remove_dir_all(folder.at("gone")).unwrap();
+        if index == last {
+            fs::remove_dir_all(&elsewhere).unwrap();
+        }
+        for name in ["b", "c", "sub/d", "sub/deep/e", "new"] {
+            folder.write(name, "another one than before");
+        }
+        let watcher = Fake {
+            lasting: lasting.into_iter().collect(),
+            ..Fake::default()
+        };
+        let question = ask(&workspace, everything()).unwrap();
+        let mut seen = live::look(question, Some(&watcher), || false).unwrap();
+        let applied = reconcile(&mut workspace, &mut seen);
+        assert_eq!(workspace.is_in_doubt(), !is_same, "{index}");
+        if is_same {
+            let mut changed =
+                ["b", "c", "sub/d", "sub/deep/e"].map(|name| asset(&workspace, &folder.at(name)));
+            changed.sort_unstable();
+            let mut told = applied.changed;
+            told.sort_unstable();
+            assert_eq!(told, changed);
+            let missing = 2 + usize::from(index == last);
+            assert_eq!(workspace.absences()[&Absence::Missing], missing);
+            // With the three that the watcher has written.
+            assert_eq!((applied.added.len(), counts(&workspace)), (5, (9, 3)));
+        }
+    }
+}
+
+/// What is held can only become the right one again by a look that judges all of it.
+#[test]
+fn a_disk_in_doubt_is_judged_even_if_it_was_there_all_the_time() {
+    let folder = Folder::new(&["a", "b", "c"]);
+    let mut workspace = open(&folder.root());
+    fs::rename(folder.root(), folder.0.join("away")).unwrap();
+    for name in ["a", "b", "c"] {
+        folder.write(name, "another card in the same reader");
+    }
+    follow(&mut workspace, everything());
+    assert_eq!(workspace.doubts().map(|it| it.files), Some(3));
+    fs::remove_dir_all(folder.root()).unwrap();
+    fs::rename(folder.0.join("away"), folder.root()).unwrap();
+    let watcher = Fake {
+        lasting: BTreeSet::from([folder.root()]),
+        ..Fake::default()
+    };
+    let question = ask(&workspace, everything()).unwrap();
+    let mut seen = live::look(question, Some(&watcher), || false).unwrap();
+    reconcile(&mut workspace, &mut seen);
+    assert_eq!(workspace.doubts(), None);
+    assert!(workspace.absences().is_empty());
 }
 
 #[test]

@@ -631,6 +631,7 @@ impl Workspace {
             known,
             away: away.filter(|it| it.1 != Presence::Found).collect(),
             unconfirmed: self.unconfirmed.keys().copied().collect(),
+            is_in_doubt: self.is_in_doubt(),
             volumes: self.volumes.clone(),
             limits,
             room: limits.max_entries.saturating_sub(self.catalog.len()),
@@ -674,7 +675,7 @@ impl Workspace {
         let new: Vec<_> = seen.new.drain(last..).rev().collect();
         is_news |= !findings.is_empty() || !new.is_empty();
 
-        // Counting what was replaced since the workspace was saved is up to a look at all.
+        // Counting what was replaced since the workspace was saved is up to a look that judges.
         let exchanged = self.exchanged;
         let is_part = seen.scope == Scope::Part;
         let mut counted = 0;

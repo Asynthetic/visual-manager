@@ -43,8 +43,8 @@ pub enum Scope {
     /// Everything that the workspace knows and all that its folder contains, which is
     /// enough to tell one disk from another.
     Whole,
-    /// Some files, for example those that changed while the workspace is open. That
-    /// most of them are different says nothing about the disk.
+    /// Some files that changed while the workspace is open, or all of them if their disk
+    /// was there all the time. That most are different says nothing about the disk.
     Part,
 }
 
@@ -413,7 +413,7 @@ impl Mounts {
 
 /// Whether a folder is on another disk than the one that contains it.
 #[cfg(unix)]
-fn is_mount_point(path: &Path) -> io::Result<bool> {
+pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let device = |path| fs::symlink_metadata(path).map(|metadata| metadata.dev());
     match path.parent() {
@@ -423,7 +423,7 @@ fn is_mount_point(path: &Path) -> io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-fn is_mount_point(path: &Path) -> io::Result<bool> {
+pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
     Ok(path.parent().is_none())
 }
 
