@@ -72,14 +72,14 @@ mod linux {
         places: HashMap<c_int, Place>,
         /// Folders that could not be watched.
         left_out: HashSet<PathBuf>,
+        /// The folder that is read as a whole.
+        root: Option<PathBuf>,
     }
 
     struct Place {
         path: PathBuf,
         /// Everything in it matters.
         is_whole: bool,
-        /// The folder in it that is read as a whole.
-        root: Option<OsString>,
         /// Files in it that matter.
         files: HashSet<OsString>,
     }
@@ -129,7 +129,6 @@ mod linux {
                         let place = known.places.entry(number).or_insert_with(|| Place {
                             path: PathBuf::new(),
                             is_whole: false,
-                            root: None,
                             files: HashSet::new(),
                         });
                         // It keeps its number when it moves.
@@ -159,9 +158,10 @@ mod linux {
         }
 
         fn watch_root(&self, root: &Path) {
-            if let Some((parent, name)) = root.parent().zip(root.file_name()) {
+            self.known().root = Some(root.into());
+            if let Some(parent) = root.parent() {
                 // Much else can happen there, for example in a home folder.
-                self.add(parent, COMING, |it| it.root = Some(name.into()));
+                self.add(parent, COMING, |_| {});
             }
         }
 
@@ -263,7 +263,9 @@ mod linux {
             }
             let path = place.path.join(name);
             let is_folder = is(libc::IN_ISDIR);
-            if place.root.as_deref() == Some(name) {
+            // A folder around the root is one with known files, or this would not be reported.
+            // Everything below it is watched again only once it is read.
+            if self.root.as_ref().is_some_and(|it| it.starts_with(&path)) {
                 hints.everything(now);
             } else if place.is_whole && is_folder {
                 hints.folder(path.clone(), now);
@@ -548,6 +550,33 @@ mod linux {
             assert!(is_everything(&watcher));
             fs::create_dir(&root).unwrap();
             assert!(is_everything(&watcher));
+        }
+
+        /// The folder of a known file can be the only one that reports it.
+        #[test]
+        fn a_folder_around_the_root_that_moves_asks_for_everything() {
+            let _quiet = nothing_starts();
+            let folder = Fixture::new(0);
+            let (around, away) = (folder.0.join("around"), folder.0.join("away"));
+            let root = around.join("root");
+            fs::create_dir_all(&root).unwrap();
+            let watcher = Inotify::new();
+            watcher.watch_root(&root);
+            watcher.watch(&root);
+            watcher.watch_files(&folder.0, &[OsStr::new("a")]);
+            fs::create_dir(folder.0.join("other")).unwrap();
+            assert_eq!(reported(&watcher), None);
+            fs::rename(&around, &away).unwrap();
+            assert!(is_everything(&watcher));
+            // Whoever looks now finds nothing that could be watched.
+            watcher.watch_root(&root);
+            watcher.watch(&root);
+            fs::rename(&away, &around).unwrap();
+            assert!(is_everything(&watcher));
+            watcher.watch_root(&root);
+            watcher.watch(&root);
+            fs::write(root.join("new"), "").unwrap();
+            assert_eq!(names(&watcher, &folder), files(&["around/root/new"]));
         }
 
         #[test]
