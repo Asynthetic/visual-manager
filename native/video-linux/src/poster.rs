@@ -22,8 +22,9 @@ const MAX_RUN: usize = 64;
 const MAX_HIDDEN: usize = 1_200;
 /// Keyframes tried after that in a file without an index, one after another.
 const MAX_WALK: usize = 16;
-/// Most frames that are decoded for a poster.
-pub const MAX_DECODED: usize = PLACES.len() + MAX_RUN + MAX_HIDDEN + MAX_WALK;
+/// Most frames that are decoded for a poster. Hidden ones count twice, because they
+/// are looked at again if nothing else is there.
+pub const MAX_DECODED: usize = PLACES.len() + MAX_RUN + 2 * MAX_HIDDEN + MAX_WALK;
 
 /// How far a size may be from that of the frame. More is a mistake in the file.
 const STRETCH: std::ops::RangeInclusive<f64> = 0.2..=5.0;

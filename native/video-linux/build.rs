@@ -26,6 +26,10 @@ fn main() {
                 if library == "libavcodec" && is_from(&found.version, (61, 10)) {
                     println!("cargo:rustc-cfg=container_crop");
                 }
+                // Another major version has other libraries, and maybe other structs.
+                if let Ok(folder) = pkg_config::get_variable(library, "includedir") {
+                    println!("cargo:rerun-if-changed={folder}/{library}/version.h");
+                }
                 build.includes(found.include_paths)
             }
             Err(error) => panic!(
