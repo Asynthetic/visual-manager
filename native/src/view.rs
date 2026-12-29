@@ -584,13 +584,17 @@ impl WorkspaceView {
         let rest = at.saturating_duration_since(Instant::now());
         let task = cx.spawn(async move |view, cx| {
             cx.background_executor().timer(rest).await;
-            let _ = view.update(cx, |view, cx| {
-                view.nap = None;
-                view.previews.wake(at);
-                view.load_previews(cx);
-            });
+            let _ = view.update(cx, |view, cx| view.wake(at, cx));
         });
         self.nap = Some((at, task));
+    }
+
+    /// Looks again at the files that were due `at` a moment that has come, and at those
+    /// that have become due since. One at a time, many files would take long.
+    fn wake(&mut self, at: Instant, cx: &mut Context<Self>) {
+        self.nap = None;
+        self.previews.wake(at.max(Instant::now()));
+        self.load_previews(cx);
     }
 
     fn finish_batch(&mut self, batch: &Batch, cx: &mut Context<Self>) {
@@ -2057,6 +2061,36 @@ pub mod tests {
         assert_eq!(remark(cx), None);
         assert!(!held(&view, 0, cx).is_empty());
         view.read_with(cx, |view, _| assert!(view.nap.is_none()));
+    }
+
+    /// Each time costs a look at everything that is wanted.
+    #[gpui::test]
+    fn all_files_that_are_due_are_looked_at_together(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            while let Some(job) = view.previews.dispatch() {
+                let failed = Outcome::Failed(Failure::Changing);
+                view.previews.complete(job.id, failed);
+            }
+            let first = view.previews.wakes_at().expect("all of them rest");
+            // Rests are measured with the real clock. The last has begun by now.
+            let last = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < last {
+                std::thread::sleep(last.saturating_duration_since(Instant::now()));
+            }
+            view.wake(first, cx);
+            assert_eq!(view.previews.wakes_at(), None);
+        });
+        settle(&view, cx);
+        for index in 0..3 {
+            assert!(!held(&view, index, cx).is_empty());
+        }
     }
 
     #[gpui::test]
