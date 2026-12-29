@@ -1079,7 +1079,8 @@ fn a_file_that_rests_holds_up_others_only_while_it_is_blank() {
     }
 }
 
-/// A download that is given up, for example.
+/// A download that is given up, for example. It says so at once, but only a few looks
+/// in a row that find nothing are the end of it.
 #[test]
 fn a_file_that_goes_away_while_it_is_written_says_so() {
     let none = turns(assets(1)[0])[0];
@@ -1092,10 +1093,96 @@ fn a_file_that_goes_away_while_it_is_written_says_so() {
     };
     fail(&mut p, Failure::Changing);
     assert_eq!(p.failure(none), Some(Failure::Changing));
-    wake(&mut p);
-    fail(&mut p, Failure::Unavailable);
-    assert_eq!(p.failure(none), Some(Failure::Unavailable));
+    let before = p.stats().probes;
+    for _ in 0..3 {
+        wake(&mut p);
+        fail(&mut p, Failure::Unavailable);
+        assert_eq!(p.failure(none), Some(Failure::Unavailable));
+        assert!(p.is_settled());
+    }
+    assert_eq!(p.stats().probes, before + 3);
     assert_eq!(p.wakes_at(), None, "only a check can tell that it is back");
+
+    // One that was not being written is simply not there.
+    p.recheck();
+    fail(&mut p, Failure::Unavailable);
+    assert_eq!(p.wakes_at(), None);
+}
+
+/// A preview that was begun before says nothing about whoever writes the file now.
+#[test]
+fn a_late_preview_does_not_make_a_missing_file_final() {
+    let both = turns(assets(1)[0]).map(|it| d(it, 100.));
+    let none = both[0].asset;
+    let mut p = Previews::<Img, Shown>::new(LIMITS);
+    frame(&mut p, &both[..1]);
+    let next = |p: &mut Previews<Img, Shown>| {
+        let probe = p.dispatch().unwrap();
+        done(p, &probe, read(&probe, 1));
+        p.dispatch().unwrap()
+    };
+    for _ in 0..2 {
+        let decode = next(&mut p);
+        done(&mut p, &decode, Outcome::Failed(Failure::Changing));
+    }
+    let decode = next(&mut p);
+    frame(&mut p, &both);
+    let late = p.dispatch().unwrap();
+    assert!(matches!(late.work, Work::Decode(_)));
+    done(&mut p, &decode, Outcome::Failed(Failure::Changing));
+    done(&mut p, &late, read(&late, 1));
+    assert_eq!(p.failure(none), Some(Failure::Changing));
+    while let Some(look) = p.dispatch() {
+        done(&mut p, &look, Outcome::Failed(Failure::Unavailable));
+    }
+    assert_eq!(p.failure(none), Some(Failure::Unavailable));
+    wake(&mut p);
+    finish(&mut p, &both, 2);
+    assert_eq!(p.failure(none), None);
+    assert!(both.iter().all(|it| painted(&mut p, it.asset) == Some(2)));
+}
+
+/// Some programs delete the file and write it anew, so that it is missing at times.
+#[test]
+fn a_file_that_is_written_anew_over_and_over_is_shown_in_the_end() {
+    let three = [0, 1, 2].map(|turn| {
+        let turn = Turn::ALL[turn];
+        let asset = assets(1)[0];
+        d(Shown { asset, turn }, 100.)
+    });
+    for count in 1..=3 {
+        let wanted = &three[..count];
+        let mut p = Previews::<Img, Shown>::new(LIMITS);
+        frame(&mut p, wanted);
+        // All turns look at the same time.
+        let fail = |p: &mut Previews<Img, Shown>, failure| loop {
+            let jobs: Vec<_> = std::iter::from_fn(|| p.dispatch()).collect();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                done(p, &job, Outcome::Failed(failure));
+            }
+        };
+        fail(&mut p, Failure::Changing);
+        for _ in 0..3 {
+            for failure in [
+                Failure::Unavailable,
+                Failure::Unavailable,
+                Failure::Changing,
+            ] {
+                wake(&mut p);
+                fail(&mut p, failure);
+                assert_eq!(p.failure(wanted[0].asset), Some(failure));
+            }
+        }
+        wake(&mut p);
+        fail(&mut p, Failure::Unavailable);
+        wake(&mut p);
+        finish(&mut p, wanted, 2);
+        assert_eq!((p.failure(wanted[0].asset), p.wakes_at()), (None, None));
+        assert!(wanted.iter().all(|it| painted(&mut p, it.asset) == Some(2)));
+    }
 }
 
 #[test]

@@ -77,6 +77,9 @@ const DOUBTS: u8 = 12;
 /// How long it rests, which doubles from the first to the longest.
 const FIRST_REST: Duration = Duration::from_millis(500);
 const LONGEST_REST: Duration = Duration::from_secs(16);
+/// Looks in a row that find nothing where a file was being written, before it is taken
+/// for gone. Some programs delete a file and write it anew.
+const MISSES: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -183,7 +186,8 @@ pub struct Source {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Cannot be read at the moment.
+    /// Cannot be read at the moment. If it was `Changing` before, it is looked at again
+    /// a few times.
     Unavailable,
     /// Changed during every attempt to read it. It is looked at again after a rest,
     /// see [`Previews::wakes_at`].
@@ -354,6 +358,8 @@ struct File {
     rest: Option<Instant>,
     /// How long it rested last.
     pause: Duration,
+    /// How many more looks may find nothing, because the file was being written.
+    misses: u8,
 }
 
 impl File {
@@ -376,6 +382,7 @@ impl File {
             doubts: 0,
             rest: None,
             pause: Duration::ZERO,
+            misses: 0,
         }
     }
 
@@ -441,6 +448,7 @@ impl File {
             self.tried = check;
             self.start_over();
             (self.doubts, self.rest, self.pause) = (0, None, Duration::ZERO);
+            self.misses = 0;
         }
     }
 
@@ -483,7 +491,7 @@ impl File {
             self.dispute(now, self.failed_tier.is_some());
             if self.doubted.is_none() {
                 // This was the look that had been asked for, and it did not count.
-                self.rest_if_changing(now, failure);
+                self.keep_looking(now, failure);
             }
         }
         true
@@ -516,7 +524,7 @@ impl File {
                 self.failure = Some(failure);
             }
             self.learn(job, now);
-            self.rest_if_changing(now, failure);
+            self.keep_looking(now, failure);
             return true;
         }
         if failure.is_temporary() {
@@ -541,16 +549,23 @@ impl File {
         self.failure = Some(failure);
         self.failed_tier = tier;
         self.learn(job, now);
-        self.rest_if_changing(now, failure);
+        self.keep_looking(now, failure);
         true
     }
 
     /// Whoever writes the file will be done at some time, and nobody may tell. So
     /// this has to follow whenever a doubt was settled and the file is still said to be
-    /// changing, or was `found` to be.
-    fn rest_if_changing(&mut self, now: u64, found: Failure) {
+    /// changing, or was `found` to be. While it is written it may be missing at times.
+    fn keep_looking(&mut self, now: u64, found: Failure) {
         if [Some(found), self.failure].contains(&Some(Failure::Changing)) {
+            self.misses = MISSES;
             self.rest(now);
+        } else if found == Failure::Unavailable && self.doubted.is_none() {
+            // Several turns may have missed it in the same look, which counts once.
+            self.misses = self.misses.saturating_sub(1);
+            if self.misses > 0 {
+                self.rest(now);
+            }
         }
     }
 
