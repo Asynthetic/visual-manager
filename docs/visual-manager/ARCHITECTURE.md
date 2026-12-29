@@ -18,7 +18,7 @@
 
 ## Native workspace
 
-`native/core` has no GPUI types and depends only on `serde` and `serde_json`. `native/src` turns its state into pixels and input into calls.
+`native/core` has no GPUI types and depends only on `serde`, `serde_json` and, for three system calls, `libc`. `native/src` turns its state into pixels and input into calls.
 
 | Module | Owns |
 | --- | --- |
@@ -31,7 +31,9 @@
 | `core/src/previews.rs` | Which previews to load, in what order and resolution, and which to keep |
 | `core/src/cache.rs` | Previews on disk: format, checks, limits and cleanup |
 | `media/src/` | Reading, checking and decoding image files with ImageIO, and the pictures embedded in HEIC and RAW files |
-| `media-linux/src/` | The same interface for JPEG and PNG on Linux |
+| `core/src/raw.rs`, `core/src/tiff.rs` | Finding the JPEG previews in RAW files and describing such files, in small bounded reads, for both media crates |
+| `media-linux/src/` | The same interface for JPEG, PNG and the previews in RAW files on Linux |
+| `video-linux/src/` | Still frames and details of videos on Linux, with the FFmpeg of the system |
 | `matroska/src/` | Reader for MKV files, without any platform |
 | `video/src/` | Reading video files, still frames, and a player that knows nothing about GPUI |
 | `video/playback/` | An experiment that plays videos in a GPUI window. It is not part of the app. |
@@ -41,6 +43,7 @@
 | `core/src/document.rs` | The file format: reading, checking and writing it |
 | `core/src/store.rs` | Reading and atomically replacing workspace files |
 | `core/src/survey.rs` | What became of the files that a saved workspace knows |
+| `core/src/evidence.rs` | What tells the files that a workspace knows from others with the same names |
 | `core/src/recovery.rs` | Copies of unsaved work for the time after a crash |
 | `core/src/legacy.rs` | Reading canvases of the Tauri app |
 | `src/desktop.rs` | Application start, actions, key bindings, menus and the window |
@@ -242,7 +245,11 @@ A preview belongs to the fingerprint of the file it was read from. The media cra
 - When the window becomes active again, or with **Look for Files Again**, files on screen are checked. A changed file keeps its old preview until the new one is ready.
 - An object whose image changed its proportions keeps its center and its longest side.
 - Each turn of a photo has previews of its own. What a read finds out about the file reaches all of them, so they never show two versions of it.
-- Jobs overlap, and fingerprints do not say which came first. A result that disagrees with what is known replaces it only if its job began after everything known had been learned. Otherwise nothing changes, and a job that begins later decides. Failures count for the file and not for each turn, so this ends.
+- Jobs overlap, and fingerprints do not say which came first. A result that disagrees with what is known replaces it only if its job began after everything known had been learned. Otherwise nothing changes, and a job that begins later decides. Failures count for the file and not for each turn.
+- **A file that keeps changing rests.** After twelve results that disagree within one check, or three attempts at a file that is being written, no job begins for it for half a second. The rest then doubles, up to 16 seconds. This goes on for as long as the file is changing, so a file that something writes to all the time costs little, and one that is finished appears by itself.
+- **A file that is missing after that** is final after three looks that miss it. If looks find it and still settle nothing, for example because its contents cannot be read, three more follow at most. A photo on a failing disk is not read again and again.
+- `recheck` has every file checked, `recheck_files` only the named ones. `Previews::wakes_at` names the end of the first rest, and the view has one timer for it.
+- What is painted comes from `WorkspaceView::picture`, which has nothing for an absent file.
 - A result for a closed folder is dropped. A cancelled job's result is kept only if it matches the current fingerprint.
 - Changes are not noticed while the window stays active. That needs filesystem watching (VM-06).
 
@@ -260,11 +267,11 @@ A panic is caught and becomes a failure of that file. A crash or endless loop in
 
 ### Formats
 
-JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images.
+On macOS: JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. On Linux: JPEG and PNG. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images.
 
 - **HEIC** previews up to 256 pixels come from the embedded thumbnail. It must belong to the main image, lie completely inside the file, and have the same proportions, rotation and color profile. Cropped and transparent images are decoded in full. Otherwise the image is decoded. An editor that changes the picture but keeps the old thumbnail would go unnoticed at these sizes.
-- **RAW** files (ARW and DNG) show the largest embedded JPEG with the proportions of the photo. They are not developed. Such a preview is its own upper limit: 1,616 pixels in the qualified ARW files and 1,024 in the DNG files. An ICC profile inside the preview says what its colors mean, even if it cannot be used, which means sRGB. Without one, the camera's **Adobe RGB** flag decides. The information panel follows the same rule. A file without one says **no preview**. Other RAW formats, such as RAF, are not read.
-- **Videos** (MP4, MOV, M4V and MKV) show a frame and a ▶ badge. See [Video](#video-vm-05).
+- **RAW** files (ARW and DNG) show the largest embedded JPEG with the proportions of the photo. They are not developed. If there are several, the information panel describes the largest and says so, because a small view can show another one. On Linux, DNG is tested with generated files only. Such a preview is its own upper limit: 1,616 pixels in the qualified ARW files and 1,024 in the DNG files. An ICC profile inside the preview says what its colors mean, even if it cannot be used, which means sRGB. Without one, the camera's **Adobe RGB** flag decides. The information panel follows the same rule. A file without one says **no preview**. Other RAW formats, such as RAF, are not read.
+- **Videos** (MP4, MOV, M4V and MKV, on Linux also WebM) show a frame and a ▶ badge. See [Video](#video-vm-05).
 
 ### Decisions
 
@@ -292,7 +299,7 @@ One file per source was faster than one per preview (298 against 1,144 ms to wri
 
 ## Video (VM-05)
 
-`native/video` reads MP4 and MOV with AVFoundation, and MKV with the small bounded reader in `native/matroska`, and decodes with VideoToolbox. The reader depends on no platform, so it is tested on Linux, too. ffmpeg is not used: it is not on every machine, and one process per seek is slow.
+`native/video` reads MP4 and MOV with AVFoundation, and MKV with the small bounded reader in `native/matroska`, and decodes with VideoToolbox. The reader depends on no platform, so it is tested on Linux, too. FFmpeg is not used on macOS: it is not on every machine, and one process per seek is slow.
 
 **In the app**, a video is a picture like any other. It goes through the same scheduler, limits and cache. It is the first keyframe from a tenth into the film on that is not black or blank.
 
@@ -329,6 +336,16 @@ Findings from reading GPUI 0.3.0 and Apple's interfaces, and from the measuremen
 - **Sound.** An `AVSampleBufferRenderSynchronizer` with an `AVSampleBufferAudioRenderer` would own the clock, and `Player::position` would read its time instead of counting from `Instant`. The rest of the player stays: frames are already picked by a position. A second reader delivers the audio of MP4 and MOV. MKV needs its audio packets from `native/matroska`, which skips them now, and a format description for AAC, Opus or FLAC. Open questions are the latency of Bluetooth devices, a device that changes while playing, and one sound at a time.
 - **HDR.** GPUI's window is one `CAMetalLayer` with 8 bits per channel in Display P3, and its surface shader accepts one 8-bit format. Values above white cannot pass through it. Correct HDR needs a layer of its own in the window, such as an `AVSampleBufferDisplayLayer`, placed by the camera in every frame. It would lie above or below everything that GPUI draws, so the bar, marks and overlapping objects need another arrangement. SDR in more colors than sRGB needs the same.
 - **Tiles.** See [the measurement](CAMPAIGN-III-MACOS.md#deep-zoom).
+
+### Still frames on Linux
+
+`native/video-linux` has the same interface as `native/video`, without a player. A small C shim is compiled against the FFmpeg headers, and opens the libraries of the system (6.1 or later) with `dlopen` at the first video. They are optional: without them, videos have no pictures, one line on stderr names the missing library, and everything else works. A build fits the major versions that it was made for. A bundle must never contain a GPL build of FFmpeg.
+
+- **What is shown:** H.264, HEVC, AV1, VP9, VP8 and ProRes, as far as that FFmpeg has the decoder. It is the first good keyframe at 10, 25, 40, 60 or 0 percent of the film, else a frame of a short run from the start. The colors follow the same curve as on macOS. HDR videos (PQ and HLG) have no picture yet.
+- **Reading:** Rust does all of it, at most 64 MiB for a probe and 128 MiB for a poster; a usual film takes 1 to 2 MiB. FFmpeg cannot open another file. Decoding uses one thread and the processor.
+- **Hostile files:** FFmpeg makes an index of every track before it says what is in a file, and searches it in quadratic time. `outline.rs` therefore walks the headers first and leaves only known boxes of the one track that is shown. A new kind of box that a poster needs has to be added there. Long searches are not begun.
+- **Location** metadata never reaches FFmpeg or the app.
+- **A crash inside a decoder ends the app,** and may do so again with the same folder. `VISUAL_MANAGER_VIDEO=off` turns videos off.
 
 ## Choosing photos (CUR-01 to CUR-06)
 
@@ -382,8 +399,8 @@ The app builds and runs on Linux with the unmodified GPUI 0.3.0. It was [qualifi
 | Part | State |
 | --- | --- |
 | Core, saving, recovery, file identity | Same code. Tests pass. |
-| Images | JPEG and PNG through `native/media-linux`, with color management. HEIC, RAW and the others say **no preview**. |
-| Videos | No frame and no playback. GPUI draws surfaces only on Apple systems. |
+| Images | JPEG and PNG through `native/media-linux`, with color management. ARW and DNG show the [JPEG embedded in them](#formats). HEIC, RAF and the others say **no preview**. |
+| Videos | A [still frame](#still-frames-on-linux) and details. No playback: GPUI draws surfaces only on Apple systems. |
 | Folders | `XDG_STATE_HOME` and `XDG_CACHE_HOME`, with the usual defaults |
 | Menus and panels | No menu bar. **Ctrl** replaces **Cmd**. Files and folders are opened with separate commands, because the panel cannot offer both. |
 | Questions | `src/prompt.rs` draws them. The view that GPUI has for this cut long text off, ignored the keyboard, and let a second **Ctrl+Q** end the app without an answer. |
@@ -404,7 +421,7 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 | `paths` | `"unix"`. Names the rules that paths follow, so that another system can add its own. |
 | `root` | The folder that is shown: absolute, and relative to the document. `scan` says whether new files in it are added. |
 | `volumes` | Mount points that held the files, as evidence that a disk is absent |
-| `assets` | `id`, `path` (below the root, else absolute), and what identified the file: number, size, modification time. Also its size in pixels once known, and `flagged` if it is. A path that is not UTF-8 is `{"bytes": "hex"}`. |
+| `assets` | `id`, `path` (below the root, else absolute), and what identified the file: number, size, modification time. Also its size in pixels once known, `flagged` if it is, and for up to 32 files per disk `content`: `size`, `modified_ns` and `sum`, a sum over the first, middle and last 64 KiB. It says which revision it is about, and counts for no other. A path that is not UTF-8 is `{"bytes": "hex"}`. |
 | `objects` | **Every** object from back to front: `id`, `asset`, `x`, `y`, `width`, `height`, `settled`, and `rotation` if it is turned: 90, 180 or 270 degrees clockwise. The bounds are those after turning. |
 | `view` | World position in the middle of the window, and zoom |
 | `links` | Files that belong together, such as HEIC with MOV or RAW with JPEG, each member with a role. Reserved: nothing creates them yet, and a name alone never will. |
@@ -412,7 +429,7 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 - **Unknown fields** of the document, assets, objects and links are kept and written back, also those inside `root` and `view`. Their order and the spelling of numbers can change.
 - **Limits:** 256 MiB, a million records, and 512 MiB of memory for unknown fields, which is estimated before anything is kept. Every number, key and reference is checked before anything is shown. A save and a recovery copy go through the same checks before they replace anything, so what was saved can be opened again.
 - **`st_dev` is not stored.** It changes when a disk is connected again.
-- **Compatibility:** a reader must refuse a higher `version`. New optional fields do not need one, because older versions keep what they do not know. `flagged` and `rotation` were added this way. [What an older version does with them](#an-older-version-of-the-app) is described below.
+- **Compatibility:** a reader must refuse a higher `version`. New optional fields do not need one, because older versions keep what they do not know. `flagged`, `rotation` and `content` were added this way. [What an older version does with them](#an-older-version-of-the-app) is described below.
 
 ### Rules
 
@@ -429,7 +446,22 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 
 If the document has moved, its media may have too. The folder relative to the document is compared with the saved one by up to 32 of the files. It is used only on proof: more than half of the files whose size is known have the same size and time there, or the same size, if these are that many different sizes. Cameras use names again, and uncompressed files all have one size, so neither proves anything. Without proof the saved folder stays, its files are missing, and the user can point to them.
 
-Files in the saved folder that share nothing with the saved ones but the name are used, and the status bar counts them as **replaced**. An editor may have written them again, or another disk may be connected in the same place. Small volumes give out the same file numbers, so files with the same number but another size and time count too, if that is so for more than half of the files. One edited file is no other disk.
+A file at a known path is not taken for the saved one just because of its name. The name says where a file is; size, time, file number and contents are evidence of which one it is, and equal contents of a sample are no proof either. All known files on one disk are therefore judged together:
+
+| What was found on a disk | Result |
+| --- | --- |
+| One file does not fit | It was edited, and is used |
+| At least two do not fit, and they are at least half; or at least two samples have other contents, and no fewer than agree | Another disk is connected there |
+| Several do not fit, but most of the others have their old file number | The original disk, on which these were edited |
+| Several do not fit, and the numbers are others | A copy, or a partly equal collection. What differs is held, and new files wait. As known files, they would speak for this disk at the next look. |
+| A file has its old size and time but other contents | It is held by itself. Tools that write ratings can cause that. |
+| Known files are gone, and only a common file fits that every card has | It may be another disk |
+
+FAT and exFAT number their files anew at every mount and round times, so numbers do not count there and a rounded time counts as the same.
+
+**A held file counts as absent** ("another file"). Its tile keeps place, flag and turn. New files on a disk in doubt are left out. Until the user agrees, nothing that was saved about any known file on that disk changes, whatever else is saved. The window asks once after each look, with **Not Now** first and **Use These Files** or **Add Them** second. Agreeing takes exactly the files that were asked about, is an edit that has to be saved, and cannot be undone. The status bar goes on saying how many files are replaced, left out or not confirmed.
+
+The sums are read in the background after a scan or survey, at most 192 KiB per file, never on a disk in doubt, and never from files that macOS would first have to fetch from iCloud. Neither opening nor saving waits for them.
 
 The folder is then read as usual. Files that did not turn up are looked at one by one. What was found arrives through the discovery queue, so the window stays usable.
 
@@ -445,21 +477,33 @@ An object whose file is absent keeps its place and says why. **Locate Missing Fi
 
 ### Saving
 
-1. Check that the target is a workspace, and the version that was opened or saved last.
-2. Write a temporary file beside it, lock it, and sync it.
-3. Lock the target, check it again, rename, and sync the folder. Where there was no file, a hard link gives the new one its name, because that fails if another program has just taken it. Volumes without links reserve the name with an empty file first, and another app that finds it empty waits up to a second for the contents.
+1. Check that the target is a workspace, and the version that was opened or saved last. A file is one if a JSON reader finds our format and a version among its top-level fields, in any order, also if it is damaged further on. An empty file is not: it may be someone else's.
+2. Write a temporary file beside it, lock it, give it a time in whole microseconds, and sync it.
+3. Give it its name, and sync the folder.
+   - **A free name** is taken by a rename that fails if the name is taken (`RENAME_NOREPLACE`, `RENAME_EXCL`), else by a hard link, which does the same. Only where neither exists is a new file created exclusively and filled under its own name. None of them replaces a file that appears meanwhile.
+   - **An existing workspace** is replaced under its lock, and only if the name still belongs to the file that was locked and checked. Volumes without locks go on without one. Any other lock error stops the save.
+
+FAT under Linux writes a new name to the disk later than a sync of the file or folder reports. Only there, the replaced file stays open until the new one has been synced once more, and then the whole volume is synced. Without that, every save was lost when the machine stopped. [How this was measured](CAMPAIGN-III-LINUX.md#persistence).
+
+**Network volumes under Linux.** NFS changes the time of a file when it is renamed, so the version that was saved counts from after that. The lock of the replaced file is let go just before the rename. Otherwise the name would be free for a moment at every save: an app that is killed then leaves nothing there, and a file that appears is overwritten.
 
 Running apps take turns through that lock: of several saves that know the same version, one succeeds and the others are told that the file has changed. Other programs do not know about the lock.
 
-An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. If only the last sync fails, or the volume does not support syncing, the app says that a power failure could undo the save.
+An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. A temporary file is published or removed only while its name still leads to what this save has written. If only the last sync fails, or the volume does not support syncing, the app says that a power failure could undo the save.
 
 Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved. Closing waits for a save in progress and then decides whether to ask. Closing a second time offers not to wait, in case the disk does not answer. Of several things that would replace the workspace or close the window, only the last one chosen happens. **Don’t Save** holds for the contents on screen and for that choice. If the choice comes to nothing, because the file cannot be opened, the work still counts as unsaved and keeps its copy. Questions appear one after the other, never over a file panel. A minimized window comes back before it asks.
 
 ### Recovery
 
-Five seconds after an edit that has no copy yet, the app writes one to `~/Library/Application Support/com.asynthetic.visual-manager.native/Recovery`, never during a gesture. It holds one copy per session, readable only by the user. Saving, undoing or discarding the work removes it. If a copy cannot be written, the status bar says so and the app tries again.
+Work is in one of these states: in memory; **copied** to the recovery folder; **published**, so that the file has it; published **with doubt**, because the disk has not confirmed it; or **durable**.
 
-Each running app keeps a lock file open. A second lock lets only one app at a time create or examine these files. A copy whose lock is free belongs to an app that crashed, and is offered at the next start without a path argument, or with **File → Recover Unsaved Work…**. A recovered workspace counts as edited, and only the user can save it over the original. The ten newest copies of the last 30 days are kept.
+Five seconds after an edit that has no copy yet, the app writes one to its `Recovery` folder, below `~/Library/Application Support/com.asynthetic.visual-manager.native` or `$XDG_STATE_HOME`, never during a gesture. It is readable only by the user. Saving, undoing or discarding the work removes it. If a copy cannot be written, the status bar says so and the app tries again.
+
+**After a save with doubt** a copy is written at once. It stays through undo, closing and quitting, and holds what was saved, never changes that the user refused to save. It goes once later work based on it is safe.
+
+Each running app keeps a lock file open. A second lock lets only one app at a time create or examine these files. A copy whose lock is free belongs to an app that has ended. The next start compares it with its file, field by field and without looking for the media. If the file has all of the work and can be synced, the copy is removed without a question. Otherwise it is offered at a start without a path argument, or with **File → Recover Unsaved Work…**. Comparing takes two seconds at most, and copies that were not compared by then are kept and offered. A recovered workspace counts as edited, and only the user can save it over the original. Copies older than 30 days are removed. Beyond ten, only copies that were compared and still have unsaved work are, oldest first.
+
+The top-level field `recovery` is reserved in copies only: `path`, `revision` and, if the workspace has a field of that name itself, `kept` with its value.
 
 macOS can end the app without asking, for example at logout. GPUI 0.3 cannot delay that, so the app writes a copy and offers it at the next start.
 
@@ -469,9 +513,11 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, turnin
 
 ### Known limits
 
-- Another disk that is mounted under the same name makes its files look missing. If its files also have the same names, numbers and sizes, nothing tells them apart.
+- Another disk with the same names, sizes and times is recognized only by its contents, and only if the workspace was saved after they had been read. Older workspaces take such a disk for the right one. A difference outside the samples is missed.
+- A single replaced file counts as an edit. On FAT and exFAT, several files that another program changed lead to a question.
 - A program other than this app that writes an existing workspace in the instant between the last check and the rename loses its version.
-- On a volume without hard links, a crash in the instant after the name was reserved leaves an empty file.
+- Without exclusive renames and hard links, an app that is killed during a first save can leave an empty file or the beginning of one. The empty one has to be deleted by hand.
+- On network volumes under Linux, two running apps that save the same workspace at the same instant can overwrite each other. NFS version 4 has no locks for this. On SMB the lock is let go just before the rename, because Linux cannot replace a file in one step there while it is open.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
 - Two windows of the app can open one workspace. The second to save is told that the file has changed.
 - The Finder opens `.vmanager` files only with the [app bundle](NATIVE-PACKAGING.md), not with a plain build.
