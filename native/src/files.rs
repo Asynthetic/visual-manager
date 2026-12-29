@@ -1327,7 +1327,8 @@ fn describe(doubts: &Doubts) -> (String, String, &'static str) {
             } else {
                 ""
             };
-            let question = format!("{new} on a disk without any of the saved ones");
+            // A few of the saved ones can be there, too.
+            let question = format!("{new} on a disk that may not be the right one");
             (question, format!("{verb} in {place}{others}."))
         };
         let detail = format!(
@@ -2251,11 +2252,11 @@ mod tests {
         says(doubts(21, 0, true, false), held, everywhere);
         let none = "None of the saved files are in /card";
         says(doubts(0, 5, false, true), none, "It has 5 other files. ");
-        let some = "5 new files are on a disk without any of the saved ones";
+        let some = "5 new files are on a disk that may not be the right one";
         says(doubts(0, 5, false, false), some, "They are in /card. ");
         let everywhere = "They are in /card and in other places. ";
         says(doubts(0, 5, true, false), some, everywhere);
-        let one = "1 new file is on a disk without any of the saved ones";
+        let one = "1 new file is on a disk that may not be the right one";
         says(doubts(0, 1, false, false), one, "It is in /card. ");
     }
 

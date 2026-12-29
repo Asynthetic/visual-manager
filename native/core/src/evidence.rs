@@ -204,13 +204,25 @@ struct Pair {
     agrees: Option<bool>,
 }
 
-/// Decides which files of one disk may be taken for those that are known. A single one
-/// that does not fit was edited, unless no other fits and several are gone from there,
-/// which is what `gone` counts: then nothing speaks for the disk. If there are more and
-/// at least half do not fit, this is another disk. In between, the numbers tell an
-/// original with several edited files from a copy or a collection that is only partly
-/// the same. Reads up to [`SAMPLE`] files, and returns `None` if it is cancelled
-/// meanwhile.
+impl Pair {
+    /// Whether it still has the number that it was saved with, on a volume whose
+    /// numbers last. A file that is written in place keeps it.
+    fn has_lasting_number(&self) -> bool {
+        self.has_number && self.has_fine_time
+    }
+}
+
+/// Decides which files of one disk may be taken for those that are known.
+///
+/// If several are gone from there, which is what `gone` counts, something has to speak
+/// for the disk: a file that fits and has its time, one with a number that lasts, or as
+/// many that fit in another way as are gone. Cameras write small files that are equal
+/// on every card. Otherwise, a single file that does not fit was edited. If there are
+/// more and at least half do not fit, this is another disk. In between, the numbers
+/// tell an original with several edited files from a copy or a collection that is only
+/// partly the same.
+///
+/// Reads up to [`SAMPLE`] files, and returns `None` if it is cancelled meanwhile.
 pub(crate) fn judge(
     files: &[(Known, Observation)],
     gone: usize,
@@ -275,7 +287,8 @@ pub(crate) fn judge(
     let edited = known().filter(|it| !fits(it) && !is_hidden(it)).count();
     let numbered = known().filter(|it| fits(it) && it.has_number).count();
     let numbers_last = known().any(|it| it.has_fine_time);
-    let is_deserted = count > 0 && fitting == 0 && gone > 1;
+    let speaks = |pair: &Pair| pair.has_lasting_number() || fits(pair) && pair.has_time;
+    let is_deserted = count > 0 && gone > 1 && gone > fitting && !known().any(speaks);
     let is_other = is_another_disk || is_deserted || edited > 1 && 2 * fitting <= count;
     let is_original = edited < 2 || numbers_last && 2 * numbered > fitting;
     let is_held = |pair: &Option<Pair>| {
@@ -529,8 +542,18 @@ mod tests {
             assert_eq!(asked.get(), limit + 1);
         }
     }
+
     /// Forty files as they were saved and as they are found. Nothing is read.
     fn disk(change: impl Fn(usize, &mut Revision, &mut Revision)) -> (usize, bool) {
+        rest_of_disk(40, 0, change)
+    }
+
+    /// The same for some of the files, if `gone` others are not there any more.
+    fn rest_of_disk(
+        count: usize,
+        gone: usize,
+        change: impl Fn(usize, &mut Revision, &mut Revision),
+    ) -> (usize, bool) {
         let mut catalog = Catalog::default();
         let pair = |index: usize| {
             let locator = Locator::new(format!("/card/{index}").into());
@@ -557,8 +580,8 @@ mod tests {
             };
             (known, seen(Some(found)))
         };
-        let files: Vec<_> = (0..40).map(pair).collect();
-        let judgement = judge(&files, 0, || false).unwrap();
+        let files: Vec<_> = (0..count).map(pair).collect();
+        let judgement = judge(&files, gone, || false).unwrap();
         let held = judgement.held.iter().filter(|&&held| held).count();
         (held, judgement.is_other)
     }
@@ -608,6 +631,41 @@ mod tests {
         // Two cards that were filled in the same order have the same numbers.
         for step in STEPS {
             assert_eq!(edited(5, step, true), (5, false), "{step}");
+        }
+    }
+
+    #[test]
+    fn something_has_to_speak_for_a_disk_from_which_several_files_are_gone() {
+        const LATER: i64 = 3_600_000_000_001;
+        // Whether they keep their size, time and number.
+        let rest = |count, gone, step: i64, (size, time, number): (bool, bool, bool)| {
+            rest_of_disk(count, gone, |index, saved, found| {
+                if !size {
+                    found.size += 1;
+                }
+                if !time {
+                    found.modified_ns += LATER;
+                }
+                if !number {
+                    found.file = Some(1_000 + index as u64);
+                }
+                for revision in [saved, found] {
+                    revision.modified_ns -= revision.modified_ns % step;
+                }
+            })
+        };
+        let (nothing, only_size) = ((false, false, false), (true, false, false));
+        assert_eq!(rest(1, 1, 1, nothing), (0, false));
+        assert_eq!(rest(1, 2, 1, nothing), (1, true));
+        // Two that fit without their times are weighed against those that are gone.
+        assert_eq!(rest(2, 2, 1, only_size), (0, false));
+        assert_eq!(rest(2, 3, 1, only_size), (0, true));
+        // The time is enough, and so is the number where it lasts.
+        assert_eq!(rest(1, 39, 1, (true, true, false)), (0, false));
+        assert_eq!(rest(1, 39, STEPS[0], (true, true, false)), (0, false));
+        assert_eq!(rest(1, 39, 1, (false, false, true)), (0, false));
+        for step in STEPS {
+            assert_eq!(rest(1, 39, step, (false, false, true)), (1, true), "{step}");
         }
     }
 

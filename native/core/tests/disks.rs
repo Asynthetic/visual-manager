@@ -76,6 +76,13 @@ fn write(folder: &Path, index: usize, size: usize, who: u8) {
     fs::write(path(folder, index), bytes).unwrap();
 }
 
+/// Puts a new file in the place of a photo, as many editors do when they save.
+fn replace(folder: &Path, index: usize, size: usize, who: u8) {
+    const ASIDE: usize = 9_999;
+    write(folder, ASIDE, size, who);
+    fs::rename(path(folder, ASIDE), path(folder, index)).unwrap();
+}
+
 fn path(folder: &Path, index: usize) -> PathBuf {
     folder.join(format!("DSCF{index:04}.RAF"))
 }
@@ -687,12 +694,146 @@ fn one_colliding_name_does_not_let_another_card_in() {
     }
 }
 
+/// A small file that a camera writes on every card, at another time on each.
+fn index_file(card: &Path, index: usize, hour: u64) {
+    let path = card.join(format!("INDEX{index}.CTG"));
+    fs::write(&path, [index as u8; 1024]).unwrap();
+    set_time(&path, taken(index, hour));
+}
+
+#[test]
+fn a_file_that_every_card_has_does_not_let_another_one_in() {
+    for (common, colliding) in [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (3, 1)] {
+        let folder = Folder::new();
+        fs::create_dir(folder.card()).unwrap();
+        for index in 0..common {
+            index_file(&folder.card(), index, 0);
+        }
+        for index in 0..29 {
+            photo(&folder.card(), index, 1, 0);
+        }
+        let document = saved(&folder.card(), true);
+        let original = folder.take_out("original");
+        fs::create_dir(folder.card()).unwrap();
+        for index in 0..common {
+            index_file(&folder.card(), index, 500);
+        }
+        for index in 29 - colliding..90 {
+            photo(&folder.card(), index, 2, 500);
+        }
+        let (workspace, applied) = reopen(&document);
+        assert_eq!(applied, Applied::default(), "{common} {colliding}");
+        assert_eq!(found_and_held(&workspace), (common, colliding));
+        let doubts = workspace.doubts().unwrap();
+        assert_eq!((doubts.files, doubts.new), (colliding, 61));
+        assert!(!doubts.is_all_new, "some are there");
+        // Saving does not make the common file one of this card.
+        let after = snapshot(&workspace);
+        assert_eq!(after.assets, document.assets);
+        assert_eq!(after.contents, document.contents);
+
+        folder.take_out("wrong");
+        folder.put_in(&original);
+        let (workspace, _) = reopen(&after);
+        assert_eq!(
+            (found_and_held(&workspace), workspace.doubts()),
+            ((29 + common, 0), None)
+        );
+    }
+}
+
+/// There is nothing to ask about yet, and nothing to learn either.
+#[test]
+fn a_card_with_nothing_but_a_common_file_is_not_taken_for_the_right_one() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    // The first of all, so its contents are known.
+    fs::create_dir(folder.card().join("A")).unwrap();
+    index_file(&folder.card().join("A"), 0, 0);
+    let document = saved(&folder.card(), true);
+    folder.take_out("original");
+    fs::create_dir(folder.card()).unwrap();
+    fs::create_dir(folder.card().join("A")).unwrap();
+    index_file(&folder.card().join("A"), 0, 500);
+    let (workspace, _) = reopen(&document);
+    assert_eq!(
+        (found_and_held(&workspace), workspace.doubts()),
+        ((1, 0), None)
+    );
+    let after = snapshot(&workspace);
+    assert_eq!(after.assets, document.assets);
+    // Then photos are taken with it.
+    for index in COUNT..COUNT + 5 {
+        photo(&folder.card(), index, 2, 501);
+    }
+    let (workspace, applied) = reopen(&after);
+    assert_eq!(applied, Applied::default());
+    assert_eq!(workspace.doubts().unwrap().new, 5);
+}
+
+/// Most photos were deleted from the card, which has numbered the others anew, and new
+/// ones were taken.
+#[test]
+fn one_photo_with_its_size_and_time_speaks_for_a_card_that_was_emptied() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let document = mounted_again(&saved(&folder.card(), true), 2_000_000_000);
+    for index in 1..COUNT {
+        fs::remove_file(path(&folder.card(), index)).unwrap();
+    }
+    photo(&folder.card(), 100, 1, 5);
+    let (workspace, applied) = reopen(&document);
+    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+}
+
+/// Agreeing once is enough for a copy of some of the files that has other times.
+#[test]
+fn a_small_part_of_a_copy_without_its_times_is_asked_about_once() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let document = saved(&folder.card(), true);
+    folder.take_out("away");
+    fs::create_dir(folder.card()).unwrap();
+    for index in 0..4 {
+        photo(&folder.card(), index, 1, 9);
+    }
+    photo(&folder.card(), 100, 1, 9);
+    let (mut workspace, _) = reopen(&document);
+    assert_eq!(workspace.doubts().unwrap().new, 1);
+    workspace.accept();
+    photo(&folder.card(), 101, 1, 9);
+    let (workspace, applied) = reopen(&snapshot(&workspace));
+    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+}
+
+#[test]
+fn the_last_photo_of_a_folder_can_be_edited_in_place_again_and_again() {
+    let folder = Folder::new();
+    if !is_exact(&folder.0) {
+        return; // Numbers do not last there, so the user is asked.
+    }
+    let mut document = few(&folder, 3);
+    for index in 1..3 {
+        fs::remove_file(path(&folder.card(), index)).unwrap();
+    }
+    for day in 1..4 {
+        write(&folder.card(), 0, 200_000 + 2 * day, 9);
+        photo(&folder.card(), 100 + day, 1, 5);
+        let (mut workspace, applied) = reopen(&document);
+        assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+        assert_eq!(found_and_held(&workspace).1, 0);
+        sample(&mut workspace);
+        document = snapshot(&workspace);
+        fs::remove_file(path(&folder.card(), 100 + day)).unwrap();
+    }
+}
+
 #[test]
 fn the_only_edited_photo_is_an_edit_if_anything_speaks_for_its_disk() {
     let folder = Folder::new();
     card(&folder.card(), 1, 0);
     let document = saved(&folder.card(), true);
-    write(&folder.card(), 0, 200_000, 9);
+    replace(&folder.card(), 0, 200_000, 9);
     // One other is as it was, and the rest is gone.
     for index in 2..COUNT {
         fs::remove_file(path(&folder.card(), index)).unwrap();
@@ -725,7 +866,7 @@ fn photos_that_went_from_another_disk_do_not_make_an_edit_doubtful() {
         // Always a volume of its own.
         asset.locator = Locator::new(path(Path::new("/dev"), index));
     }
-    write(&folder.card(), 0, 200_000, 9);
+    replace(&folder.card(), 0, 200_000, 9);
     let (workspace, _) = reopen(&document);
     assert_eq!(workspace.absences(), [(Absence::Missing, COUNT - 1)].into());
     assert_eq!(
@@ -765,7 +906,7 @@ fn new_files_need_no_question_because_one_or_two_photos_changed_or_went() {
     let folder = Folder::new();
     let document = few(&folder, 2);
     // One was edited and one deleted.
-    write(&folder.card(), 0, 200_000, 9);
+    replace(&folder.card(), 0, 200_000, 9);
     fs::remove_file(path(&folder.card(), 1)).unwrap();
     photo(&folder.card(), 100, 1, 0);
     let (workspace, applied) = reopen(&document);

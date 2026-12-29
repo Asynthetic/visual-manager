@@ -73,7 +73,7 @@ pub enum Finding {
     /// A file is at this place, but probably not the one that was saved. Observed
     /// under the path of the asset, however its name is spelled now.
     Doubtful(AssetId, Observation),
-    /// The file fits, but others on its disk do not. It can be used, and what was saved
+    /// The file fits, but its disk may be another one. It can be used, and what was saved
     /// about it has to stay as it is. Observed as [`Self::Doubtful`] is.
     Likely(AssetId, Observation),
     /// A new file on a disk that is not the one that was saved.
@@ -169,11 +169,12 @@ pub fn compare(
             Scope::Whole => Some(evidence::judge(&files, gone, &is_cancelled)?),
             Scope::Part => None,
         };
-        if judgement.as_ref().is_some_and(|it| it.is_other) {
+        let is_other = judgement.as_ref().is_some_and(|it| it.is_other);
+        if is_other {
             other.insert(volume);
         }
         let is_held = |index: usize| judgement.as_ref().is_some_and(|it| it.held[index]);
-        let in_doubt = (0..files.len()).any(is_held);
+        let in_doubt = is_other || (0..files.len()).any(is_held);
         for (index, (asset, found)) in files.into_iter().enumerate() {
             findings.push(if in_doubt {
                 let finding = match is_held(index) {
