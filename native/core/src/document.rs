@@ -14,7 +14,8 @@
 //! [`parse`] treats its input as untrusted. Whatever it accepts can be written
 //! again, including unknown fields wherever a map has fields. Values come back
 //! equal, not letter by letter: the order of unknown fields and the spelling of
-//! numbers can change, and integers beyond 64 bits become floating point.
+//! numbers can change, and integers beyond 64 bits become floating point. Only what
+//! is known about contents is taken again and not kept, see [`WireContent`].
 
 use std::{
     borrow::Cow,
@@ -33,6 +34,7 @@ use serde::{
 use serde_json::{Map, Value};
 
 use crate::{
+    evidence::{self, Content},
     geometry::{Point, Rect, Turn},
     identity::{Locator, Revision},
     weigh::{self, Shape},
@@ -95,6 +97,14 @@ const SHAPE: Shape = Shape::Record(&[
                 ("modified_ns", Shape::Plain),
                 ("pixels", Shape::Plain),
                 ("flagged", Shape::Plain),
+                (
+                    "content",
+                    Shape::Record(&[
+                        ("size", Shape::Plain),
+                        ("modified_ns", Shape::Plain),
+                        ("sum", Shape::Plain),
+                    ]),
+                ),
             ]),
         ),
     ),
@@ -245,6 +255,8 @@ pub struct Document {
     pub root_extra: Extra,
     /// Unknown fields of single assets and objects.
     pub record_extra: HashMap<Key, Extra>,
+    /// What some of the assets contain, always as of their revision.
+    pub contents: HashMap<Key, Content>,
 }
 
 #[derive(Debug)]
@@ -405,8 +417,44 @@ struct WireAsset<'a> {
     /// Written only when true, so a workspace without flags stays as it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     flagged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<WireContent>,
     #[serde(flatten)]
     extra: Extra,
+}
+
+/// A sum over samples of a file, see [`Content`]. Says which revision it is about,
+/// because an earlier version of the app keeps it when it saves the asset with
+/// another file. Nothing can be added to it: another way of taking samples needs a
+/// field of its own beside this one.
+#[derive(Serialize, Deserialize)]
+struct WireContent {
+    size: u64,
+    modified_ns: i64,
+    /// As text, because JSON readers often cannot represent such integers.
+    sum: String,
+}
+
+impl WireContent {
+    fn new(content: &Content) -> Self {
+        Self {
+            size: content.size,
+            modified_ns: content.modified_ns,
+            sum: format!("{:016x}", content.sum),
+        }
+    }
+
+    fn decode(&self) -> Result<Content, DocumentError> {
+        let valid = self.sum.len() == 16 && self.sum.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let sum = valid.then(|| u64::from_str_radix(&self.sum, 16).ok());
+        Ok(Content {
+            size: self.size,
+            modified_ns: self.modified_ns,
+            sum: sum
+                .flatten()
+                .ok_or_else(|| invalid("a file has no valid sum of its contents"))?,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -568,20 +616,26 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         }
     };
     let (mut assets, mut paths) = (Vec::new(), Vec::new());
+    let mut contents = HashMap::new();
     let placeholder = Locator::new(PathBuf::new());
     for asset in file.assets {
         paths.push(asset.path.decode()?);
+        let revision = asset.size.zip(asset.modified_ns);
+        let revision = revision.map(|(size, modified_ns)| Revision {
+            file: asset.file,
+            size,
+            modified_ns,
+        });
+        let content = asset.content.map(|content| content.decode()).transpose()?;
+        // An earlier version has pointed the asset to another file since.
+        let is_current = |content: &Content| revision.is_some_and(|it| content.is_of(&it));
+        if let Some(content) = content.filter(is_current) {
+            contents.insert(asset.id, content);
+        }
         assets.push(Asset {
             key: asset.id,
             locator: placeholder.clone(),
-            revision: asset
-                .size
-                .zip(asset.modified_ns)
-                .map(|(size, modified_ns)| Revision {
-                    file: asset.file,
-                    size,
-                    modified_ns,
-                }),
+            revision,
             pixels: asset.pixels,
             flagged: asset.flagged,
         });
@@ -634,6 +688,7 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         view_extra,
         root_extra,
         record_extra,
+        contents,
     };
     if document
         .root
@@ -684,6 +739,19 @@ impl Stored {
             .map(|(path, asset)| (path.as_path(), asset.revision))
     }
 
+    /// Some of the files below the root whose contents are known, spread over all of
+    /// them.
+    pub fn contents(&self, count: usize) -> impl Iterator<Item = (&Path, Content)> {
+        let files = self.paths.iter().zip(&self.document.assets);
+        let known = files.filter(|(path, _)| path.is_relative());
+        let known = known.filter_map(|(path, asset)| {
+            let content = self.document.contents.get(&asset.key)?;
+            Some((path.as_path(), *content))
+        });
+        let known: Vec<_> = known.collect();
+        evidence::spread(known.len(), count).map(move |index| known[index])
+    }
+
     /// Completes the paths with the folder that they start from. `None` keeps
     /// the one that was saved. Assets that turn out to be one file become one,
     /// which can happen when the folder is now where a single file used to be.
@@ -709,6 +777,7 @@ impl Stored {
             let first = *known.entry(asset.locator.clone()).or_insert(asset.key);
             if first != asset.key {
                 merged.insert(asset.key, first);
+                document.contents.remove(&asset.key);
                 if asset.flagged {
                     flagged.insert(first);
                 }
@@ -760,6 +829,7 @@ impl Document {
             view_extra: Extra::new(),
             root_extra: Extra::new(),
             record_extra: HashMap::new(),
+            contents: HashMap::new(),
         }
     }
 
@@ -782,6 +852,8 @@ impl Document {
             view_extra,
             root_extra,
             record_extra,
+            // Taken by itself, and never without the revision.
+            contents: _,
         } = self;
         let same = |(asset, other): (&Asset, &Asset)| {
             let Asset {
@@ -959,6 +1031,7 @@ impl Document {
                     modified_ns: asset.revision.map(|revision| revision.modified_ns),
                     pixels: asset.pixels,
                     flagged: asset.flagged,
+                    content: self.contents.get(&asset.key).map(WireContent::new),
                     extra: extra(asset.key),
                 })
             })),
@@ -1188,6 +1261,14 @@ mod tests {
             |d| d.next_key += 1,
             |d| d.next_slot += 1,
             |d| d.assets[1].pixels = Some((1, 2)),
+            |d| {
+                let content = Content {
+                    size: 2,
+                    modified_ns: 3,
+                    sum: 4,
+                };
+                d.contents.insert(Key(2), content);
+            },
         ];
         for (changes, same) in [(work, false), (rest, true)] {
             for (index, change) in changes.iter().enumerate() {

@@ -31,7 +31,6 @@
 //! attributes, access lists and other hard links are not carried over.
 
 use std::{
-    collections::HashSet,
     fmt,
     fs::{self, File, OpenOptions, TryLockError},
     hash::{DefaultHasher, Hash, Hasher},
@@ -44,6 +43,7 @@ use std::{
 use crate::{
     discovery,
     document::{self, Document, DocumentError, MAX_BYTES, VERSION},
+    evidence::{self, Evidence, SAMPLE},
     identity::{FileKey, Revision},
 };
 
@@ -53,10 +53,6 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// How often the target may turn out to be another file just before the rename.
 /// Each time, someone else has finished a save.
 const ROUNDS: usize = 100;
-/// Files copied through FAT or an archive have times in steps of two seconds.
-const SAME_TIME_NS: u64 = 2_000_000_000;
-/// Paths that are tried to find out where the media is now.
-const SAMPLE: usize = 32;
 /// What a file that is filled under its own name gets first. Holds the format and
 /// version, which tell a beginning from someone else's file.
 const HEAD: u64 = 4096;
@@ -140,72 +136,31 @@ pub fn open(contents: &Contents) -> Result<Document, LoadError> {
         return Ok(stored.resolve(None));
     }
     let sample: Vec<_> = stored.sample(SAMPLE).collect();
+    let contents: Vec<_> = stored.contents(SAMPLE).collect();
     // The saved folder needs no proof. Another one does: without it, the files
     // count as missing, and the user can point to them.
-    let last = roots.last().map(|root| Evidence::gather(root, &sample));
-    let last = last.filter(Evidence::is_proof).unwrap_or_default();
+    let prove = |root: &PathBuf| {
+        let found = Evidence::gather(root, &sample);
+        let is_proof = found.is_proof() && !evidence::is_another_disk(root, &contents);
+        is_proof.then_some(found)
+    };
+    let last = roots.last().and_then(|root| Some((root, prove(root)?)));
     let others = &roots[..roots.len() - 1];
     let moved = others.iter().find(|root| {
-        let found = Evidence::gather(root, &sample);
-        found.is_proof() && found.rank() >= last.rank()
+        // If both would do, only equal contents make it the same which one is used.
+        prove(root).is_some_and(|found| {
+            (last.as_ref()).is_none_or(|(saved, last)| {
+                found.rank() >= last.rank() && evidence::have_same_contents(root, saved, &sample)
+            })
+        })
     });
     let moved = moved.cloned();
-    drop(sample);
+    drop((sample, contents));
     // The path that was saved may lead to the same folder through a link. It is
     // the one that the user knows.
     let saved = roots.last().and_then(|root| root.canonicalize().ok());
     let root = moved.filter(|root| root.canonicalize().ok() != saved);
     Ok(stored.resolve(root))
-}
-
-/// How well the files in a folder fit those that a workspace knows. Names prove
-/// nothing, because cameras use them again: another folder may well hold other
-/// photos called `DSCF0001.JPG`. Nor does the size of uncompressed files, which is
-/// the same for all of them.
-#[derive(Default)]
-struct Evidence {
-    /// Files whose size is known, which all of the others are compared to.
-    known: usize,
-    /// Have the same size and time.
-    exact: usize,
-    /// Have the same size.
-    fits: usize,
-    /// Different sizes among those.
-    sizes: HashSet<u64>,
-}
-
-impl Evidence {
-    fn gather(root: &Path, sample: &[(&Path, Option<Revision>)]) -> Self {
-        let mut evidence = Self::default();
-        for (path, revision) in sample {
-            let Some(revision) = revision else { continue };
-            evidence.known += 1;
-            let Ok(metadata) = fs::symlink_metadata(root.join(path)) else {
-                continue;
-            };
-            let found = discovery::observation(PathBuf::new(), Some(&metadata)).revision;
-            let Some(found) = found.filter(|_| metadata.is_file()) else {
-                continue;
-            };
-            if found.size == revision.size {
-                let apart = found.modified_ns.abs_diff(revision.modified_ns);
-                evidence.exact += usize::from(apart < SAME_TIME_NS);
-                evidence.fits += 1;
-                evidence.sizes.insert(found.size);
-            }
-        }
-        evidence
-    }
-
-    /// Whether these can only be the same files, or copies of them.
-    fn is_proof(&self) -> bool {
-        let most = |count: usize| 2 * count > self.known;
-        most(self.exact) || self.sizes.len() > 1 && most(self.sizes.len())
-    }
-
-    fn rank(&self) -> (usize, usize) {
-        (self.exact, self.fits)
-    }
 }
 
 fn revision(file: &File) -> io::Result<Option<Revision>> {

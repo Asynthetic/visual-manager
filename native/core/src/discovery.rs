@@ -26,7 +26,7 @@ use std::{
 
 use crate::{
     identity::{FileKey, Locator, Observation, Revision},
-    survey::{self, Finding, Known},
+    survey::{self, Finding, Known, Scope},
 };
 
 /// Most observations in one batch.
@@ -477,7 +477,8 @@ fn answer(
         Some(batch) => (batch.progress, batch.end),
         None => (Progress::default(), Some(ScanEnd::Exhausted)),
     };
-    let Some((findings, new)) = survey::compare(known, observed, &mut volumes, is_cancelled) else {
+    let compared = survey::compare(known, observed, &mut volumes, is_cancelled, Scope::Whole);
+    let Some((findings, new)) = compared else {
         return;
     };
     let mut batch = |findings, observations, volumes, end| {
