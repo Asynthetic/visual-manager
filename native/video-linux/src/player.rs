@@ -722,6 +722,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn large_films_are_decoded_by_several_threads() {
+        // Ten bits each.
+        for (width, height, least) in [(3840, 2160, 8), (6144, 3456, 4), (7680, 4320, 2)] {
+            for codec in [Codec::Hevc, Codec::Av1] {
+                let probe = Probe {
+                    coded_width: width,
+                    coded_height: height,
+                    frame_bytes: u64::from(width) * u64::from(height) * 3,
+                    codec,
+                    ..probe()
+                };
+                assert!(threads_for(&probe, 16) >= least, "{codec:?} {width}");
+            }
+        }
+    }
+
     /// A film whose keyframe is the first frame. Its frames are their own numbers.
     struct Fake {
         times: Vec<i64>,

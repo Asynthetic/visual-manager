@@ -52,6 +52,8 @@ const NEXT_PACKETS: i32 = 20_000;
 /// Most memory for decoded frames that decides how many threads there are. 4K with eight
 /// takes 500 MiB, and 8K gets three to five.
 const FRAME_BYTES: u64 = 1_536 << 20;
+/// Pixels of the largest frame at level 6.2.
+const LARGEST_HEVC: u64 = 35_651_584;
 /// How much earlier another keyframe is looked for at first. It is four times as much with
 /// every try, and there are eight.
 const STEP_NS: i64 = 100_000_000;
@@ -224,12 +226,23 @@ impl Reader {
 }
 
 /// How many frames a decoder keeps, at most: those that others refer to, and for each
-/// thread the one that it works on, those it waits for and one that is ready. H.264 and HEVC
-/// can refer to sixteen, or keep that many to put them in order.
+/// thread the one that it works on, those it waits for and one that is ready. H.264 can refer
+/// to sixteen, or keep that many to put them in order.
 pub fn kept_frames(probe: &Probe, threads: i32) -> u64 {
     let threads = u64::from(threads.unsigned_abs());
     match probe.codec {
-        Codec::H264 | Codec::Hevc => 20 + 3 * threads,
+        Codec::H264 => 20 + 3 * threads,
+        Codec::Hevc => {
+            // Fewer the closer it is to the largest frame of the standard (H.265, A.4.2).
+            let quarters = 4 * u64::from(probe.coded_width) * u64::from(probe.coded_height);
+            let kept = match quarters.div_ceil(LARGEST_HEVC) {
+                0..=1 => 16,
+                2 => 12,
+                3 => 8,
+                _ => 6,
+            };
+            4 + kept + 3 * threads
+        }
         _ => 8 + 4 * threads,
     }
 }
