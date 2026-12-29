@@ -523,12 +523,12 @@ fn take_turn(
         match locked {
             Ok(()) => {}
             Err(TryLockError::Error(error)) if has_no_locks(&error) => {}
-            Err(TryLockError::Error(error)) => return Err(error),
-            Err(TryLockError::WouldBlock) if start.elapsed() > PATIENCE => {
+            Err(TryLockError::Error(error)) if !is_in_use(&error) => return Err(error),
+            Err(_) if start.elapsed() > PATIENCE => {
                 let reason = "another program is using it";
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
             }
-            Err(TryLockError::WouldBlock) => {
+            Err(_) => {
                 thread::sleep(Duration::from_millis(2));
                 continue;
             }
@@ -582,6 +582,16 @@ fn has_no_locks(error: &io::Error) -> bool {
         return true;
     }
     is_unsupported(error)
+}
+
+/// SMB under Linux says that a lock is not allowed while someone else has it. The file
+/// itself has been opened by then, so it cannot mean that.
+fn is_in_use(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EACCES) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::WouldBlock
 }
 
 /// Makes a file and its name outlast a power failure, as far as the volume can.
@@ -1352,6 +1362,26 @@ mod tests {
         save(io::ErrorKind::Unsupported).unwrap();
         assert_eq!(load(&path), new);
         assert_eq!(folder.names(), ["a.vmanager"]);
+    }
+
+    /// SMB under Linux says that it is not allowed while someone else has the lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_is_denied_belongs_to_someone_else_and_is_waited_for() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let new = document(2, &folder.0);
+        save(&document(1, &folder.0), &path, Replace::Nothing).unwrap();
+        let mut left = 5;
+        save_observed(&new, &path, Replace::Any, |at| match at {
+            Step::Lock if left > 0 => {
+                left -= 1;
+                Err(io::Error::from_raw_os_error(libc::EACCES))
+            }
+            _ => Ok(()),
+        })
+        .unwrap();
+        assert_eq!((left, load(&path)), (0, new));
     }
 
     #[test]
