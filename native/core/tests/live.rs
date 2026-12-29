@@ -1551,8 +1551,13 @@ fn a_file_that_goes_meanwhile_does_not_hide_the_others() {
 fn another_card_that_comes_and_goes_during_a_look_is_not_taken_for_the_right_one() {
     use std::os::unix::fs::symlink;
     let disk = PathBuf::from(format!("/dev/shm/vm-live-visit-{}", std::process::id()));
-    let moments = (1..12).flat_map(|comes| (comes + 1..12).map(move |goes| (comes, goes)));
-    for (comes, goes) in moments {
+    // It can be there twice, or stay the second time.
+    let moments = (1..16).flat_map(|comes| (comes + 1..16).map(move |goes| (comes, goes)));
+    let moments = moments.flat_map(|(comes, goes)| {
+        let returns = (goes + 1..=16).flat_map(|it| [(it, it + 1), (it, usize::MAX)]);
+        returns.map(move |(returns, leaves)| [comes, goes, returns, leaves])
+    });
+    for moments in moments {
         let folder = Folder::new(&["local", "card/1", "card/2", "card/3", "card/4"]);
         let (root, card) = (folder.root(), folder.at("card"));
         let watcher = Arc::new(Fake::default());
@@ -1566,10 +1571,10 @@ fn another_card_that_comes_and_goes_during_a_look_is_not_taken_for_the_right_one
         let calls = Cell::new(0);
         let visit = || {
             calls.set(calls.get() + 1);
-            if calls.get() == comes {
-                symlink(&disk, &card).unwrap();
-            } else if calls.get() == goes {
-                fs::remove_file(&card).unwrap();
+            match moments.iter().position(|&it| it == calls.get()) {
+                Some(0 | 2) => symlink(&disk, &card).unwrap(),
+                Some(_) => fs::remove_file(&card).unwrap(),
+                None => {}
             }
             false
         };
@@ -1580,7 +1585,7 @@ fn another_card_that_comes_and_goes_during_a_look_is_not_taken_for_the_right_one
         follow_with(&watcher, &mut workspace, everything());
         fs::remove_dir_all(&disk).unwrap();
         let sizes = (live, sizes(&workspace, &card));
-        assert_eq!(sizes, (saved.clone(), saved), "{comes} {goes}");
+        assert_eq!(sizes, (saved.clone(), saved), "{moments:?}");
     }
 }
 

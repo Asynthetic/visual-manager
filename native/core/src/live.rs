@@ -456,10 +456,11 @@ impl Places<'_> {
         if let Some(&known) = self.known.borrow().get(folder) {
             return known;
         }
-        // A disk can go again right after its files were read.
+        // A disk can go again right after its files were read, or another one can have come.
         let is_judged = match self.before.get(folder) {
-            Some(&before) if before != Some(true) => before,
-            _ => self.find_out(folder),
+            Some(Some(false)) => Some(false),
+            Some(None) => self.find_out(folder).filter(|is_judged| !is_judged),
+            Some(Some(true)) | None => self.find_out(folder),
         };
         self.known.borrow_mut().insert(folder.into(), is_judged);
         is_judged
@@ -633,6 +634,8 @@ pub fn look(
         let is_judged = path.parent().and_then(|folder| places.is_judged(folder));
         is_judged.unwrap_or_else(|| watcher.is_none() || entries.contains(path))
     };
+    // Those that were taken for edited, whatever is in them.
+    let mut edited = HashSet::new();
     if scope == Scope::Whole {
         // What was reported about a file that was the right one until now is an edit, if it
         // differs. It says nothing about the disk, however many there are, so the others
@@ -656,6 +659,7 @@ pub fn look(
                 return None;
             }
             if is_edited(known) {
+                edited.insert(known.locator.clone());
                 (known.revision, known.content) = (None, None);
             }
         }
@@ -693,6 +697,12 @@ pub fn look(
         false => known.len(),
     };
 
+    // Those that are not counted yet, and were seen in their folder now.
+    let listed: HashSet<_> = observed
+        .iter()
+        .filter(|_| !away.is_empty() && read.is_some())
+        .map(|observation| observation.locator.clone())
+        .collect();
     let compared = survey::compare(known, observed, &mut volumes, &is_cancelled, scope);
     let (mut findings, mut new) = compared?;
     // Files that no folder has listed were read just now.
@@ -704,35 +714,69 @@ pub fn look(
         }
         _ => None,
     };
-    if scope == Scope::Part {
-        let is_unjudged = |finding: &Finding| {
-            let path = match finding {
-                Finding::Renamed(_, before, _) => before.as_path(),
-                Finding::Present(_, now) => now.locator.as_path(),
-                _ => return false,
-            };
-            changed(finding).is_some() && !is_same_disk(&places, path)
+    let is_unjudged = |places: &Places, finding: &Finding| {
+        let path = match finding {
+            Finding::Renamed(_, before, _) => before.as_path(),
+            Finding::Present(_, now) => now.locator.as_path(),
+            _ => return false,
         };
-        // Several are gone from a disk that nobody has judged, and others are there.
-        let is_gone = |finding: &&Finding| matches!(finding, Finding::Absent(_, path, _) if !is_same_disk(&places, path.as_path()));
-        let is_strange = !new.is_empty() && !pass.everything;
-        if findings.iter().any(is_unjudged)
-            || is_strange && findings.iter().filter(is_gone).nth(1).is_some()
-        {
-            (stamp, findings, new) = (None, Vec::new(), Vec::new());
-        }
-    }
-    // One that came and went meanwhile has left nothing but this, so it says nothing about
-    // its disk. That it went is reported. Without a revision it replaces nothing.
-    let is_gone = |finding: &mut Finding| {
-        let volume = |it: &Observation| it.file_key.map(|key| key.volume);
-        changed(finding).is_some_and(|now| {
-            now.revision.is_some()
-                && !survey::look(now.locator.as_path()).is_ok_and(|it| volume(&it) == volume(&now))
-        })
+        changed(finding).is_some() && !is_same_disk(places, path)
     };
-    if findings.extract_if(.., is_gone).count() > 0 {
-        looked_in.clear();
+    // Whether another disk can be what was seen, although nobody has judged it.
+    let is_strange = |places: &Places, findings: &[Finding]| match scope {
+        Scope::Part => findings.iter().any(|it| is_unjudged(places, it)),
+        // The others were judged by what is in them.
+        Scope::Whole => (edited.iter()).any(|it| !is_same_disk(places, it.as_path())),
+    };
+    // Several are gone from a disk that nobody has judged, and others are there.
+    let is_gone = |finding: &&Finding| matches!(finding, Finding::Absent(_, path, _) if !is_same_disk(&places, path.as_path()));
+    let mut is_void = is_strange(&places, &findings)
+        || scope == Scope::Part
+            && !new.is_empty()
+            && !pass.everything
+            && findings.iter().filter(is_gone).nth(1).is_some();
+    if !is_void {
+        // One that came and went meanwhile has left nothing but this, so it says nothing
+        // about its disk. That it went is reported. Without a revision it replaces nothing.
+        let mut was_cancelled = false;
+        let is_gone = |finding: &mut Finding| {
+            let volume = |it: &Observation| it.file_key.map(|key| key.volume);
+            let Some(now) = changed(finding).filter(|now| now.revision.is_some()) else {
+                return false;
+            };
+            was_cancelled |= is_cancelled();
+            if was_cancelled {
+                return false;
+            }
+            let path = now.locator.as_path();
+            if survey::look(path).is_ok_and(|it| volume(&it) == volume(&now)) {
+                return false;
+            }
+            // If its disk went with it, that can be there again for the next file.
+            is_void |= survey::volume_around(path) != volume(&now);
+            true
+        };
+        let gone: Vec<_> = findings.extract_if(.., is_gone).collect();
+        if was_cancelled {
+            return None;
+        }
+        if !gone.is_empty() {
+            looked_in.clear();
+        }
+        if let Some((progress, _)) = &mut read {
+            // It was seen in its folder, but stays as absent as it was.
+            let is_counted = |finding: &&Finding| {
+                let now = changed(finding);
+                finding.asset().is_some_and(|id| away.contains_key(&id))
+                    && now.is_some_and(|now| listed.contains(&now.locator))
+            };
+            progress.files -= gone.iter().filter(is_counted).count();
+        }
+        places.ask_again();
+        is_void |= is_strange(&places, &findings);
+    }
+    if is_void {
+        (stamp, findings, new) = (None, Vec::new(), Vec::new());
     }
     if scope == Scope::Part {
         findings.retain(|finding| match finding {
