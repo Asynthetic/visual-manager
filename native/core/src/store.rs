@@ -516,6 +516,7 @@ struct Turn {
     /// nobody has open, which may be before the disk knows the new one. NFS on the other
     /// hand moves a file away that this computer has open and only then renames the new
     /// one, so the name is free for a moment, and nobody has it if the app ends there.
+    /// NFS that has locks, as version 3 does, still has that moment: the lock needs the file.
     _file: Option<File>,
     /// None if it is no turn after all, and the name has to be looked at again.
     key: Option<FileKey>,
