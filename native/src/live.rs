@@ -740,7 +740,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod with_the_system {
         use super::*;
-        use std::process::Command;
+        use crate::events::STARTING;
+        use std::{
+            process::{Command, Stdio},
+            sync::PoisonError,
+        };
 
         fn wait(
             what: &str,
@@ -814,7 +818,12 @@ mod tests {
             let test = format!("live::tests::with_the_system::{name}");
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.args([&*test, "--exact", "--test-threads=1", "--nocapture"]);
-            let output = command.env(variable, "1").output().unwrap();
+            command.env(variable, "1");
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let starting = STARTING.write().unwrap_or_else(PoisonError::into_inner);
+            let child = command.spawn().unwrap();
+            drop(starting);
+            let output = child.wait_with_output().unwrap();
             let [out, err] = [output.stdout, output.stderr]
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
             assert!(output.status.success(), "{out}{err}");

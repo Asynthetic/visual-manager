@@ -13,6 +13,9 @@ pub fn start() -> Option<Arc<dyn Watcher>> {
     None
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub use linux::tests::STARTING;
+
 #[cfg(target_os = "linux")]
 mod linux {
     //! One queue of the kernel for each workspace, without a thread. The kernel limits its
@@ -352,11 +355,24 @@ mod linux {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub mod tests {
         use super::*;
         use crate::view::tests::Fixture;
-        use std::{fs, io::Write, time::Duration};
+        use std::{
+            fs,
+            io::Write,
+            sync::{RwLock, RwLockReadGuard},
+            time::Duration,
+        };
         use visual_manager_core::live::Pass;
+
+        /// A process that is just being started has all open files too, for a moment. What
+        /// is closed meanwhile is reported late. Whoever starts one in a test locks this.
+        pub static STARTING: RwLock<()> = RwLock::new(());
+
+        fn nothing_starts() -> RwLockReadGuard<'static, ()> {
+            STARTING.read().unwrap_or_else(PoisonError::into_inner)
+        }
 
         /// Everything that has been reported so far. A report is in the queue before the
         /// call that causes it returns, so there is nothing to wait for.
@@ -392,6 +408,7 @@ mod linux {
 
         #[test]
         fn creating_writing_renaming_replacing_and_deleting_is_reported() {
+            let _quiet = nothing_starts();
             let folder = Fixture::new(0);
             let at = |name: &str| folder.0.join(name);
             fs::write(at("a"), "").unwrap();
@@ -414,6 +431,7 @@ mod linux {
 
         #[test]
         fn a_name_that_is_not_text_is_reported_as_it_is() {
+            let _quiet = nothing_starts();
             let folder = Fixture::new(0);
             let watcher = Inotify::new();
             watcher.watch(&folder.0);
@@ -424,6 +442,7 @@ mod linux {
 
         #[test]
         fn writing_without_closing_is_silent() {
+            let _quiet = nothing_starts();
             let folder = Fixture::new(0);
             let watcher = Inotify::new();
             watcher.watch(&folder.0);
@@ -439,6 +458,7 @@ mod linux {
 
         #[test]
         fn a_folder_is_watched_where_it_is_and_not_where_it_was() {
+            let _quiet = nothing_starts();
             let folder = Fixture::new(0);
             let at = |name: &str| folder.0.join(name);
             fs::create_dir_all(at("one/deep")).unwrap();
@@ -477,6 +497,7 @@ mod linux {
 
         #[test]
         fn a_root_that_goes_and_comes_asks_for_everything_and_its_neighbours_do_not() {
+            let _quiet = nothing_starts();
             let folder = Fixture::new(0);
             let (root, away) = (folder.0.join("root"), folder.0.join("away"));
             fs::create_dir(&root).unwrap();
@@ -502,6 +523,7 @@ mod linux {
 
         #[test]
         fn only_known_files_elsewhere_are_reported() {
+            let _quiet = nothing_starts();
             let folder = Fixture::new(0);
             let watcher = Inotify::new();
             watcher.watch_files(&folder.0, &[OsStr::new("a"), OsStr::new("b")]);
@@ -516,6 +538,7 @@ mod linux {
         /// As bytes, because a queue that all of the machine shares is not to be flooded.
         #[test]
         fn what_was_left_out_or_unmounted_asks_for_everything() {
+            let _quiet = nothing_starts();
             let folder = Fixture::new(0);
             let watcher = Inotify::new();
             watcher.watch(&folder.0);
@@ -554,6 +577,7 @@ mod linux {
 
         #[test]
         fn folders_that_cannot_be_watched_are_counted_once() {
+            let _quiet = nothing_starts();
             let folder = Fixture::new(0);
             let at = |name: &str| folder.0.join(name);
             for name in ["a", "b", "c", "d"] {
@@ -579,6 +603,7 @@ mod linux {
         fn a_system_without_a_queue_left_says_that_changes_may_go_unnoticed() {
             let mut watcher = Inotify::new();
             watcher.queue = None;
+            let _quiet = nothing_starts();
             let folder = Fixture::new(1);
             watcher.watch(&folder.0);
             assert_eq!(reported(&watcher), None);
