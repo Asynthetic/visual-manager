@@ -21,7 +21,11 @@ mod files;
 mod find;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod inspect;
-#[cfg(all(test, target_os = "macos", feature = "workloads"))]
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux"),
+    feature = "workloads"
+))]
 mod journey;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod launch;
@@ -43,7 +47,10 @@ mod prompt;
 mod reopen;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod surface;
-#[cfg(all(target_os = "macos", any(test, feature = "workloads")))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(test, feature = "workloads")
+))]
 #[cfg_attr(not(feature = "workloads"), allow(dead_code))]
 mod tally;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -52,7 +59,7 @@ mod theme;
 mod trace;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod view;
-#[cfg(all(target_os = "macos", feature = "workloads"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod watch;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod workload;
