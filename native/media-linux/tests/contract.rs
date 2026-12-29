@@ -22,7 +22,7 @@ use support::{
     probe, with_segment,
 };
 use turbojpeg::{PixelFormat, Subsamp};
-use visual_manager_media_linux::{self as media, Format, MediaError};
+use visual_manager_media_linux::{self as media, Format, MediaError, working_bytes};
 
 fn png_with(
     (width, height): (u32, u32),
@@ -192,23 +192,45 @@ fn an_interlaced_png_is_decoded_as_a_whole() {
     assert_corners(&decode(&path, probe.width / 2).unwrap(), CORNERS);
 }
 
+/// Inverted: no cyan, half magenta, full yellow, no black.
+fn inks(width: usize, height: usize, progressive: bool) -> Vec<u8> {
+    let mut encoder = turbojpeg::Compressor::new().unwrap();
+    encoder.set_quality(95).unwrap();
+    encoder.set_subsamp(Subsamp::None).unwrap();
+    encoder.set_progressive(progressive).unwrap();
+    let image = turbojpeg::Image {
+        pixels: &*[255, 128, 0, 255].repeat(width * height),
+        width,
+        pitch: 4 * width,
+        height,
+        format: PixelFormat::CMYK,
+    };
+    encoder.compress_to_vec(image).unwrap()
+}
+
 #[test]
 fn inks_are_converted() {
     let directory = Directory::new();
-    let mut encoder = turbojpeg::Compressor::new().unwrap();
-    encoder.set_quality(95).unwrap();
-    // Inverted: no cyan, half magenta, full yellow, no black.
-    let image = turbojpeg::Image {
-        pixels: &*[255, 128, 0, 255].repeat(64 * 64),
-        width: 64,
-        pitch: 256,
-        height: 64,
-        format: PixelFormat::CMYK,
+    for progressive in [false, true] {
+        let path = directory.file("cmyk.jpg", inks(64, 64, progressive));
+        let pixels = decode(&path, 64).unwrap();
+        assert_close(pixels.bgra[..4].try_into().unwrap(), [0, 128, 255, 255]);
+    }
+}
+
+#[test]
+fn a_jpeg_that_is_kept_whole_counts_the_coefficients_of_every_component() {
+    let directory = Directory::new();
+    let work = |bytes: Vec<u8>| {
+        let probed = probe(&directory.file("a.jpg", bytes)).unwrap();
+        working_bytes(&probed, 64) - probed.fingerprint.size
     };
-    encoder.set_subsamp(Subsamp::None).unwrap();
-    let path = directory.file("cmyk.jpg", encoder.compress_to_vec(image).unwrap());
-    let pixels = decode(&path, 64).unwrap();
-    assert_close(pixels.bgra[..4].try_into().unwrap(), [0, 128, 255, 255]);
+    let colors = |progressive| jpeg_with(320, 240, &corners(320, 240), progressive);
+    assert_eq!(work(colors(true)) - work(colors(false)), 3 * 2 * 320 * 240);
+    let inks = |progressive| inks(320, 240, progressive);
+    assert_eq!(work(inks(true)) - work(inks(false)), 4 * 2 * 320 * 240);
+    // The rest does not depend on the number of components.
+    assert_eq!(work(inks(false)), work(colors(false)));
 }
 
 #[test]

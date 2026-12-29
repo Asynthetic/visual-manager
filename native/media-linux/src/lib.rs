@@ -74,6 +74,8 @@ pub struct Probe {
     /// their own. Either has to be in memory as a whole while it is decoded. For a RAW
     /// file, any of its previews.
     pub interlaced: bool,
+    /// A JPEG with four components, as for CMYK, which take more memory than three.
+    pub has_inks: bool,
     /// The largest preview in a RAW file.
     pub embedded: Option<Embedded>,
     pub fingerprint: Fingerprint,
@@ -155,6 +157,8 @@ fn probe_open(
             format: Format::Raw,
             has_alpha: false,
             interlaced: raw.previews.iter().any(|preview| preview.kept_whole),
+            // Core finds no previews with four components.
+            has_inks: false,
             embedded: Some(Embedded {
                 side: largest.side(),
                 bytes: raw.encoded_bytes(),
@@ -174,6 +178,7 @@ fn probe_open(
             Header::Jpeg(jpeg) => jpeg.kept_whole,
             Header::Png(png) => png.interlaced,
         },
+        has_inks: matches!(&header, Header::Jpeg(jpeg) if jpeg.has_inks),
         embedded: None,
         fingerprint,
     })
@@ -297,8 +302,13 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let work = match probe.format {
         Format::Jpeg | Format::Raw => {
             let by = jpeg::reduction(longest, side);
-            // Two bytes for each of them, and up to three for each pixel.
-            let coefficients = if probe.interlaced { 6 * pixels } else { 0 };
+            // Two bytes for each of them, and up to one of every component for each pixel.
+            let components = if probe.has_inks { 4 } else { 3 };
+            let coefficients = if probe.interlaced {
+                2 * components * pixels
+            } else {
+                0
+            };
             let mut decoded = pixels / square(by);
             if probe.embedded.is_some_and(|embedded| embedded.previews > 1) {
                 // A smaller one may be just too small to be shrunk by two. Its sides

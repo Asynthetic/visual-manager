@@ -16,6 +16,8 @@ pub struct Header {
     /// The decoder keeps the coefficients of all pixels: the file is progressive, or
     /// its first scan has only some of the components.
     pub kept_whole: bool,
+    /// Four components, as for CMYK, instead of at most three.
+    pub has_inks: bool,
     pub orientation: Orientation,
     /// The ICC profile, unless parts of it are missing.
     pub profile: Option<Vec<u8>>,
@@ -79,6 +81,7 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
         width,
         height,
         kept_whole: progressive || first_scan.is_some_and(|count| *count < components),
+        has_inks: components == 4,
         orientation,
         profile: whole.then(|| parts.iter().flat_map(|(.., part)| *part).copied().collect()),
         has_profile,
