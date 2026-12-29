@@ -137,6 +137,9 @@ pub struct Workspace {
     /// See [`Self::doubts`].
     doubtful: Vec<(AssetId, Observation)>,
     strangers: Vec<Observation>,
+    /// What was found of files that fit, but are on a disk in doubt. It takes the place
+    /// of what was saved once the user agrees.
+    unconfirmed: HashMap<AssetId, Revision>,
     id: DocumentId,
     next_key: u64,
     next_slot: usize,
@@ -167,6 +170,7 @@ impl Default for Workspace {
             exchanged: 0,
             doubtful: Vec::new(),
             strangers: Vec::new(),
+            unconfirmed: HashMap::new(),
             id: DocumentId::random(),
             next_key: 1,
             next_slot: 0,
@@ -202,6 +206,7 @@ impl Workspace {
         self.exchanged = 0;
         self.doubtful.clear();
         self.strangers.clear();
+        self.unconfirmed.clear();
     }
 
     /// Empties the workspace. IDs stay invalid, and every batch is ignored.
@@ -435,8 +440,8 @@ impl Workspace {
         (doubts.files + doubts.new > 0).then_some(doubts)
     }
 
-    /// Takes the files of [`Self::doubts`] for the right ones from now on, because the
-    /// user says so. Takes exactly what the survey has seen, in case the disk is
+    /// Takes the files of [`Self::doubts`] for the right ones from now on, and their
+    /// disks with all that fits there, because the user says so. Takes exactly what the survey has seen, in case the disk is
     /// changed again meanwhile.
     pub fn accept(&mut self) -> Applied {
         let mut applied = Applied::default();
@@ -449,6 +454,9 @@ impl Workspace {
             self.contents.remove(&asset);
             self.note(Finding::Present(asset, found), &mut Applied::default());
             applied.changed.push(asset);
+        }
+        for (asset, revision) in std::mem::take(&mut self.unconfirmed) {
+            self.see(asset, Some(revision));
         }
         let strangers = std::mem::take(&mut self.strangers);
         self.admit(strangers, &mut applied);
@@ -531,6 +539,7 @@ impl Workspace {
     /// The file of an asset is there, as this revision if that is known. Returns the
     /// one that was known before.
     fn see(&mut self, asset: AssetId, revision: Option<Revision>) -> Option<Revision> {
+        self.unconfirmed.remove(&asset);
         let record = self.record_mut(asset);
         record.presence = Presence::Found;
         let before = record.revision;
@@ -549,6 +558,7 @@ impl Workspace {
         // began. What became of the previous one does not matter then.
         let (Finding::Present(id, Observation { locator, .. })
         | Finding::Doubtful(id, Observation { locator, .. })
+        | Finding::Likely(id, Observation { locator, .. })
         | Finding::Absent(id, locator, _)
         | Finding::Renamed(id, locator, _)) = &finding
         else {
@@ -568,13 +578,19 @@ impl Workspace {
                     applied.changed.push(id);
                 }
                 let before = self.see(id, revision);
-                if let Some((old, new)) = before.zip(revision)
-                    && old.size != new.size
-                    && old.modified_ns != new.modified_ns
-                    && old.file != new.file
-                {
-                    self.exchanged += 1;
+                self.count_exchange(before, revision);
+            }
+            // The original may come back, and only what was saved recognizes it then.
+            Finding::Likely(id, observation) => {
+                let revision = observation.revision;
+                if let Reconciled::Replaced(id) = self.catalog.observe(observation) {
+                    applied.changed.push(id);
                 }
+                let record = self.record_mut(id);
+                record.presence = Presence::Found;
+                let before = record.revision;
+                self.count_exchange(before, revision);
+                self.unconfirmed.extend(revision.map(|it| (id, it)));
             }
             // Nothing that was saved about the file may change.
             Finding::Doubtful(id, observation) => {
@@ -593,6 +609,17 @@ impl Workspace {
                     applied.changed.push(id);
                 }
             }
+        }
+    }
+
+    /// Counts a file that has nothing in common with the one before it.
+    fn count_exchange(&mut self, before: Option<Revision>, now: Option<Revision>) {
+        if let Some((old, new)) = before.zip(now)
+            && old.size != new.size
+            && old.modified_ns != new.modified_ns
+            && old.file != new.file
+        {
+            self.exchanged += 1;
         }
     }
 
@@ -695,9 +722,11 @@ impl Workspace {
         Some(self.record(asset)?.presence)
     }
 
-    /// What was last known about the file of an asset.
+    /// What was last known about the file of an asset. For as long as its disk is in
+    /// doubt, this is not what is saved.
     pub fn revision(&self, asset: AssetId) -> Option<Revision> {
-        self.record(asset)?.revision
+        let unconfirmed = self.unconfirmed.get(&asset).copied();
+        unconfirmed.or(self.record(asset)?.revision)
     }
 
     /// Size of the media of an asset as displayed, once known.

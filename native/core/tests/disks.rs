@@ -570,6 +570,88 @@ fn a_card_that_comes_back_is_found_with_its_old_evidence() {
     assert_eq!(again.contents, document.contents);
 }
 
+/// A plain copy: other times, and two photos in it were edited. The rest fits by its
+/// contents, which must not cost the original what is known about it.
+#[test]
+fn saving_in_doubt_keeps_the_evidence_of_files_that_fit_as_well() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    for index in COUNT..64 {
+        photo(&folder.card(), index, 1, 0);
+    }
+    let document = saved(&folder.card(), true);
+    let is_unread = |index: &usize| {
+        let key = document.assets[*index].key;
+        !document.contents.contains_key(&key)
+    };
+    let edited: Vec<_> = (0..64).filter(is_unread).take(2).collect();
+    let original = folder.take_out("original");
+    fs::create_dir(folder.card()).unwrap();
+    for index in 0..64 {
+        photo(&folder.card(), index, 1, 30);
+    }
+    for &index in &edited {
+        write(&folder.card(), index, 400_000, 9);
+    }
+    let (mut workspace, _) = reopen(&document);
+    assert_eq!(found_and_held(&workspace), (62, 2));
+    let in_doubt = snapshot(&workspace);
+    assert_eq!(in_doubt.assets, document.assets);
+    assert_eq!(in_doubt.contents, document.contents);
+    // Who asks about a file hears what is there now.
+    let seen = |index| survey::look(&path(&folder.card(), index)).unwrap().revision;
+    let ids: Vec<_> = workspace.catalog().iter().map(|(id, _)| id).collect();
+    let is_fitting = |index: &usize| !edited.contains(index);
+    for index in (0..64).filter(is_fitting) {
+        assert_eq!(workspace.revision(ids[index]), seen(index));
+    }
+
+    // The answer is about the whole disk.
+    workspace.accept();
+    let accepted = snapshot(&workspace);
+    let revisions: Vec<_> = accepted.assets.iter().map(|asset| asset.revision).collect();
+    assert_eq!(revisions, (0..64).map(seen).collect::<Vec<_>>());
+    sample(&mut workspace);
+    assert_eq!(snapshot(&workspace).contents.len(), 32);
+    let (workspace, _) = reopen(&accepted);
+    assert_eq!(
+        (found_and_held(&workspace), workspace.doubts()),
+        ((64, 0), None)
+    );
+
+    folder.take_out("copy");
+    folder.put_in(&original);
+    let (workspace, _) = reopen(&in_doubt);
+    assert_eq!(
+        (found_and_held(&workspace), workspace.doubts()),
+        ((64, 0), None)
+    );
+}
+
+#[test]
+fn a_file_that_fits_on_a_disk_in_doubt_teaches_nothing_about_its_contents() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let document = saved(&folder.card(), true);
+    for index in 25..COUNT {
+        photo(&folder.card(), index, 2, 5);
+    }
+    let away = folder.take_out("away");
+    fs::create_dir(folder.card()).unwrap();
+    for index in 0..COUNT {
+        fs::copy(path(&away, index), path(&folder.card(), index)).unwrap();
+        let hour = if index < 25 { 0 } else { 5 };
+        set_time(&path(&folder.card(), index), taken(index, hour));
+    }
+    let (mut workspace, _) = reopen(&document);
+    assert_eq!(found_and_held(&workspace), (25, 15));
+    let fitting = workspace.known().into_iter().take(25);
+    let read = evidence::read_all(fitting.collect(), || false);
+    assert_eq!(read.len(), 25);
+    workspace.learn_contents(read);
+    assert_eq!(snapshot(&workspace).contents, document.contents);
+}
+
 /// Only the right ones are offered once one of them was located.
 #[test]
 fn moved_files_with_other_contents_are_not_offered() {
