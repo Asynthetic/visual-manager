@@ -1490,6 +1490,61 @@ fn files_that_go_while_they_are_listed_do_not_vouch_for_their_disk() {
     }
 }
 
+/// Their folder still says their names. Nothing else is known about them.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_only_says_names_hides_nothing_else() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = Folder::new(&["a", "b", "sub/c"]);
+    let watcher = Arc::new(Fake::default());
+    let mut workspace = open_with(&watcher, &folder.root());
+    let allow = |mode| {
+        fs::set_permissions(folder.at("sub"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o644);
+    let is_refused = fs::metadata(folder.at("sub/c")).is_err();
+    fs::remove_file(folder.at("b")).unwrap();
+    folder.write("new", "new");
+    let question = ask(&workspace, everything()).unwrap();
+    let mut seen = live::look(question, Some(&*watcher), || false).unwrap();
+    let applied = workspace.reconcile(&mut seen, 100);
+    allow(0o755);
+    // Root may look at everything.
+    if is_refused {
+        assert_eq!(applied.map(|it| it.added.len()), Some(1));
+        assert_eq!(workspace.absences().values().sum::<usize>(), 1);
+    }
+}
+
+/// Some programs delete a file and write it again all the time.
+#[test]
+fn a_file_that_goes_meanwhile_does_not_hide_the_others() {
+    for moment in 1..20 {
+        let folder = Folder::new(&["a", "sub/b", "sub/c"]);
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &folder.root());
+        folder.write("a", "edited, and gone soon");
+        folder.write("sub/b", "edited as well");
+        folder.write("sub/new", "new");
+        let calls = Cell::new(0);
+        let delete = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == moment {
+                fs::remove_file(folder.at("a")).unwrap();
+            }
+            false
+        };
+        let question = ask(&workspace, everything()).unwrap();
+        let mut seen = live::look(question, Some(&*watcher), delete).unwrap();
+        let applied = workspace
+            .reconcile(&mut seen, 100)
+            .expect("it is taken over");
+        assert_eq!(applied.added.len(), 1, "{moment}");
+        let b = asset(&workspace, &folder.at("sub/b"));
+        assert!(applied.changed.contains(&b), "{moment}");
+    }
+}
+
 /// Its place is empty before and after, as if nothing had been there.
 #[cfg(target_os = "linux")]
 #[test]
