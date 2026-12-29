@@ -37,7 +37,9 @@ jobs:
       - name: Test saving on FAT32 and exFAT
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends dosfstools exfatprogs "linux-modules-extra-$(uname -r)"
+          sudo apt-get install --yes --no-install-recommends dosfstools exfatprogs
+          # Some kernels have their less common drivers in another package.
+          modinfo vfat exfat > /dev/null || sudo apt-get install --yes "linux-modules-extra-$(uname -r)"
           test() { cargo +1.96.1 test --locked --manifest-path native/core/Cargo.toml "$@"; }
           for system in vfat exfat; do
             truncate -s 2G "$RUNNER_TEMP/$system.img"
