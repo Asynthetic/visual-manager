@@ -17,7 +17,9 @@ use crate::{
     evidence::{self, Content, SAMPLE},
     geometry::{Point, Rect, Turn},
     history::{Change, History, State},
-    identity::{AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision},
+    identity::{
+        AssetId, Catalog, FileKey, Locator, Observation, Reconciled, RelocateError, Revision,
+    },
     layout,
     previews::Shown,
     scene::{Object, ObjectId, Scene, Selection},
@@ -112,8 +114,11 @@ pub struct Doubts {
     pub files: usize,
     /// New files on such a disk.
     pub new: usize,
+    /// If there are neither, known files that fit, on a disk where so many others are
+    /// gone that these few do not speak for it.
+    pub fitting: usize,
     /// A folder that shows which disk is meant: the one that holds the most of the
-    /// known files, or of the new ones if there are no others.
+    /// files above, of the first kind that there is.
     pub place: PathBuf,
     /// Other disks hold some of them, too.
     pub is_split: bool,
@@ -121,16 +126,22 @@ pub struct Doubts {
     pub is_all_new: bool,
 }
 
+fn seen_at(found: &Observation) -> (&Locator, Option<FileKey>) {
+    (&found.locator, found.file_key)
+}
+
 /// A folder on the disk that holds the most of these files, and whether there are others.
-fn main_folder<'a>(files: impl Iterator<Item = &'a Observation>) -> Option<(&'a Path, bool)> {
-    let mut disks: BTreeMap<_, (usize, &Observation)> = BTreeMap::new();
-    for file in files {
-        let volume = file.file_key.map(|key| key.volume);
-        disks.entry(volume).or_insert((0, file)).0 += 1;
+fn main_folder<'a>(
+    files: impl Iterator<Item = (&'a Locator, Option<FileKey>)>,
+) -> Option<(&'a Path, bool)> {
+    let mut disks: BTreeMap<_, (usize, &Locator)> = BTreeMap::new();
+    for (locator, file_key) in files {
+        let volume = file_key.map(|key| key.volume);
+        disks.entry(volume).or_insert((0, locator)).0 += 1;
     }
     let is_split = disks.len() > 1;
     let (_, first) = disks.into_values().max_by_key(|(count, _)| *count)?;
-    Some((first.locator.as_path().parent()?, is_split))
+    Some((first.as_path().parent()?, is_split))
 }
 
 /// The scene, the assets placed in it and the discovery that feeds them.
@@ -418,8 +429,7 @@ impl Workspace {
     pub fn learn_contents(&mut self, contents: Vec<(AssetId, Content)>) {
         let in_doubt = self.in_doubt();
         for (asset, content) in contents {
-            let volume = self.catalog.get(asset).map(|asset| asset.file_key);
-            let volume = volume.flatten().map(|key| key.volume);
+            let volume = self.volume(asset);
             let is_current = |record: &Record| {
                 record.presence == Presence::Found
                     && record.revision.is_some_and(|it| content.is_of(&it))
@@ -430,12 +440,23 @@ impl Workspace {
         }
     }
 
-    /// The disks that hold anything of [`Self::doubts`].
+    /// The disks that hold anything in doubt, whether [`Self::doubts`] names them yet or
+    /// not.
     fn in_doubt(&self) -> HashSet<Option<u64>> {
+        let fitting = self.unconfirmed.keys().map(|&asset| self.volume(asset));
+        self.held_back().chain(fitting).collect()
+    }
+
+    /// The disks with files that were held back.
+    fn held_back(&self) -> impl Iterator<Item = Option<u64>> {
         let doubtful = self.doubtful().map(|(_, observation)| observation);
         let all = doubtful.chain(&self.strangers);
         all.map(|observation| observation.file_key.map(|key| key.volume))
-            .collect()
+    }
+
+    /// The disk that the file of an asset was last found on.
+    fn volume(&self, asset: AssetId) -> Option<u64> {
+        Some(self.catalog.get(asset)?.file_key?.volume)
     }
 
     /// Files that were held back and that the user has not pointed elsewhere since.
@@ -451,15 +472,23 @@ impl Workspace {
     pub fn doubts(&self) -> Option<Doubts> {
         let held = self.doubtful().map(|(_, found)| found);
         let (files, new) = (held.clone().count(), self.strangers.len());
-        let (place, is_split) = match files {
-            0 => main_folder(self.strangers.iter()),
-            _ => main_folder(held),
+        let mut fitting = 0;
+        let (place, is_split) = if files > 0 {
+            main_folder(held.map(seen_at))
+        } else if new > 0 {
+            main_folder(self.strangers.iter().map(seen_at))
+        } else {
+            fitting = self.unconfirmed.len();
+            let assets = self.catalog.iter();
+            let assets = assets.filter(|(id, _)| self.unconfirmed.contains_key(id));
+            main_folder(assets.map(|(_, asset)| (&asset.locator, asset.file_key)))
         }?;
         let root = self.root.as_ref().map(|root| root.path.as_path());
-        let root = root.filter(|root| files == 0 && !self.has_files_in(root));
+        let root = root.filter(|root| files == 0 && new > 0 && !self.has_files_in(root));
         Some(Doubts {
             files,
             new,
+            fitting,
             place: root.unwrap_or(place).into(),
             is_split: is_split && root.is_none(),
             is_all_new: root.is_some(),
@@ -472,12 +501,9 @@ impl Workspace {
     }
 
     /// Whether the file of an asset fits, but it is not certain that its disk is the
-    /// right one: others there are in doubt, or may be until the survey ends.
+    /// right one.
     pub fn is_unconfirmed(&self, asset: AssetId) -> bool {
-        let is_open = matches!(self.ingestion, Ingestion::Running(_))
-            || !self.doubtful.is_empty()
-            || !self.strangers.is_empty();
-        is_open && self.unconfirmed.contains_key(&asset)
+        self.unconfirmed.contains_key(&asset)
     }
 
     /// Whether a known file was found in a folder.
@@ -490,12 +516,17 @@ impl Workspace {
 
     /// Takes the files of [`Self::doubts`] for the right ones from now on, and their
     /// disks with all that fits there, because the user says so. Takes exactly what the
-    /// survey has seen, in case the disk is changed again meanwhile.
+    /// survey has seen, in case the disk is changed again meanwhile. Disks that were not
+    /// asked about stay in doubt, and [`Self::doubts`] names them then.
     pub fn accept(&mut self) -> Applied {
         let mut applied = Applied::default();
-        if self.doubts().is_none() {
+        let Some(doubts) = self.doubts() else {
             return applied;
-        }
+        };
+        let asked: HashSet<_> = match doubts.fitting {
+            0 => self.held_back().collect(),
+            _ => self.in_doubt(),
+        };
         let doubtful: Vec<_> = self.doubtful().cloned().collect();
         self.doubtful.clear();
         for (asset, found) in doubtful {
@@ -503,7 +534,11 @@ impl Workspace {
             self.note(Finding::Present(asset, found), &mut Applied::default());
             applied.changed.push(asset);
         }
-        for (asset, revision) in std::mem::take(&mut self.unconfirmed) {
+        let fitting = std::mem::take(&mut self.unconfirmed).into_iter();
+        let (agreed, others): (HashMap<_, _>, _) =
+            fitting.partition(|&(asset, _)| asked.contains(&self.volume(asset)));
+        self.unconfirmed = others;
+        for (asset, revision) in agreed {
             self.see(asset, Some(revision));
         }
         let strangers = std::mem::take(&mut self.strangers);

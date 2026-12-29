@@ -422,6 +422,8 @@ impl WorkspaceView {
         self.learn_early();
         self.recheck(applied.changed);
         self.sample_contents(cx);
+        // Files on other disks may be a question of their own.
+        self.unsure = self.workspace.doubts().is_some();
         cx.notify();
     }
 
@@ -1513,6 +1515,7 @@ pub mod tests {
         document, layout,
         previews::{Job, Limits, TIERS},
         store::{self, Replace},
+        survey::{self, Finding},
     };
 
     /// Enough files to need several ingestion ticks.
@@ -2262,6 +2265,53 @@ pub mod tests {
             assert_eq!(object.bounds.width < object.bounds.height, is_turned);
             assert!(view.read_with(cx, |view, _| view.early.is_empty()));
         }
+    }
+
+    /// One question names one disk with what is held there. The other gets its own.
+    #[gpui::test]
+    fn a_disk_that_the_question_did_not_name_is_asked_about_afterwards(cx: &mut TestAppContext) {
+        let place = Fixture::new(3);
+        let (view, cx) = open_view(Some(place.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            let mut findings = Vec::new();
+            for (index, known) in view.workspace.known().into_iter().enumerate() {
+                let mut found = survey::look(known.locator.as_path()).unwrap();
+                found.file_key.as_mut().unwrap().volume = index as u64;
+                found.revision.as_mut().unwrap().modified_ns += 1;
+                findings.push(match index {
+                    0 => Finding::Doubtful(known.id, found),
+                    _ => Finding::Likely(known.id, found),
+                });
+            }
+            let mut discovery = Discovery::default();
+            let generation = discovery.start(place.0.clone(), DISCOVERY_LIMITS).unwrap();
+            discovery.stop();
+            view.workspace.resume(generation);
+            let batch = discovery::Batch {
+                generation,
+                observations: Vec::new(),
+                progress: Progress::default(),
+                findings,
+                volumes: Vec::new(),
+                flushed_at: Instant::now(),
+                end: Some(ScanEnd::Exhausted),
+            };
+            view.workspace.apply(batch).unwrap();
+            view.surveyed(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let agree = |question: &str, cx: &mut VisualTestContext| {
+            assert_eq!(cx.pending_prompt().expect("a question").0, question);
+            cx.simulate_prompt_answer("Use These Files");
+            cx.run_until_parked();
+        };
+        agree("1 file is not the one that was saved", cx);
+        let both = "2 saved files are on a disk that may not be the right one";
+        agree(both, cx);
+        assert!(!cx.has_pending_prompt());
+        assert!(view.read_with(cx, |view, _| view.workspace.doubts().is_none()));
     }
 
     #[gpui::test]

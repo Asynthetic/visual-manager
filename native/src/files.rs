@@ -1312,6 +1312,28 @@ impl WorkspaceView {
 /// them.
 fn describe(doubts: &Doubts) -> (String, String, &'static str) {
     let place = doubts.place.display();
+    if doubts.fitting > 0 {
+        let others = if doubts.is_split {
+            " and in other places"
+        } else {
+            ""
+        };
+        let (question, fact) = match doubts.fitting {
+            1 => (
+                "1 saved file is on a disk that may not be the right one".into(),
+                format!("It is in {place}, with another time than before"),
+            ),
+            count => (
+                format!("{count} saved files are on a disk that may not be the right one"),
+                format!("They are in {place}{others}, with other times than before"),
+            ),
+        };
+        let detail = format!(
+            "{fact}, and more files are missing there than are left. Another disk may be \
+             connected there. Until you agree, what is saved about the files stays as it was."
+        );
+        return (question, detail, "Use These Files");
+    }
     if doubts.files == 0 {
         let (question, fact) = if doubts.is_all_new {
             let question = format!("None of the saved files are in {place}");
@@ -2237,6 +2259,7 @@ mod tests {
         let doubts = |files, new, is_split, is_all_new| Doubts {
             files,
             new,
+            fitting: 0,
             place: "/card".into(),
             is_split,
             is_all_new,
@@ -2258,6 +2281,69 @@ mod tests {
         says(doubts(0, 5, true, false), some, everywhere);
         let one = "1 new file is on a disk that may not be the right one";
         says(doubts(0, 1, false, false), one, "It is in /card. ");
+        let fitting = |fitting, is_split| Doubts {
+            fitting,
+            ..doubts(0, 0, is_split, false)
+        };
+        let some = "4 saved files are on a disk that may not be the right one";
+        says(
+            fitting(4, false),
+            some,
+            "They are in /card, with other times",
+        );
+        let everywhere = "They are in /card and in other places, with other times";
+        says(fitting(4, true), some, everywhere);
+        let one = "1 saved file is on a disk that may not be the right one";
+        says(fitting(1, false), one, "It is in /card, with another time");
+    }
+
+    /// A copy of a few of the files that has lost their times. Nothing is held or new.
+    #[gpui::test]
+    fn files_that_fit_on_a_disk_in_doubt_are_asked_about_until_the_user_agrees(
+        cx: &mut TestAppContext,
+    ) {
+        let place = Fixture::new(0);
+        let (media, file) = (place.0.join("media"), place.0.join("a.vmanager"));
+        fs::create_dir(&media).unwrap();
+        let write = |index: usize| {
+            let path = media.join(format!("{index}.txt"));
+            fs::write(&path, "x".repeat(index + 1)).unwrap();
+            path
+        };
+        for index in 0..5 {
+            write(index);
+        }
+        {
+            let (_view, cx) = open(media.clone(), cx);
+            save_to(&file, cx);
+        }
+        let before = assets(&file);
+        fs::rename(&media, place.0.join("away")).unwrap();
+        fs::create_dir(&media).unwrap();
+        for index in 0..2 {
+            let copy = fs::File::options().write(true).open(write(index)).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+            copy.set_modified(time).unwrap();
+        }
+
+        let asked = "2 saved files are on a disk that may not be the right one";
+        {
+            let (view, cx) = open(file.clone(), cx);
+            assert_eq!(question(cx), asked);
+            answer("Not Now", cx);
+            assert!(!edited(&view, cx) && !cx.has_pending_prompt());
+        }
+        let (view, cx) = open(file.clone(), cx);
+        assert_eq!(question(cx), asked);
+        answer("Use These Files", cx);
+        assert!(edited(&view, cx) && !cx.has_pending_prompt());
+        cx.simulate_keystrokes("secondary-s");
+        cx.run_until_parked();
+        let after = assets(&file);
+        assert_ne!(after[0], before[0]);
+        assert_eq!(after[4], before[4]);
+        let (_view, cx) = open(file, cx);
+        assert!(!cx.has_pending_prompt());
     }
 
     #[gpui::test]
