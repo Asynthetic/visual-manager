@@ -235,6 +235,9 @@ mod linux {
             let Report { place, mask, name } = report;
             let is = |event| mask & event != 0;
             if is(libc::IN_Q_OVERFLOW | libc::IN_UNMOUNT) {
+                // Another disk can come in its place. That it is ignored from now on, which
+                // is reported next, must not look like a change of the folder.
+                self.places.remove(&place);
                 return hints.everything(now);
             }
             if is(libc::IN_IGNORED) {
@@ -621,11 +624,11 @@ mod linux {
             let both = [created.clone(), overflow.clone(), created.clone()].concat();
             let pass = hints(&both).unwrap();
             assert_eq!((pass.entries.len(), pass.everything), (1, true));
-            assert!(
-                hints(&report(number, libc::IN_UNMOUNT, b""))
-                    .unwrap()
-                    .everything
-            );
+            // The kernel then gives up each folder, which does not make its files edits.
+            let unmounted = report(number, libc::IN_UNMOUNT, b"");
+            let ignored = report(number, libc::IN_IGNORED, b"");
+            let pass = hints(&[unmounted, ignored].concat()).unwrap();
+            assert_eq!((pass.folders, pass.everything), (vec![], true));
             // Never from the kernel, but nothing may come of it.
             for length in 0..created.len() {
                 assert_eq!(hints(&created[..length]), None, "{length}");

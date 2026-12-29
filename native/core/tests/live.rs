@@ -619,6 +619,69 @@ fn room_for_new_files_is_limited() {
     assert_eq!(known(&workspace, &folder), is_found(&["a", "b", "c", "d"]));
 }
 
+/// Several files are edited, and then something else asks for a look at everything. A
+/// disk is judged by its other files, whatever share of them that is.
+#[test]
+fn reported_files_are_edits_even_if_everything_is_looked_at() {
+    let names = ["a", "b", "c", "sub/d", "sub/e", "gone"];
+    for by_folder in [false, true] {
+        let folder = Folder::new(&names);
+        let mut workspace = open(&folder.root());
+        fs::remove_file(folder.at("gone")).unwrap();
+        follow(&mut workspace, files(&folder, &["gone"]));
+        let edited: &[_] = match by_folder {
+            true => &["sub/d", "sub/e"],
+            false => &["a", "b", "c", "sub/d"],
+        };
+        for name in edited {
+            folder.write(name, "longer than before");
+        }
+        let mut pass = match by_folder {
+            true => folders(&folder, &["sub"]),
+            false => files(&folder, edited),
+        };
+        pass.everything = true;
+        let mut changed = follow(&mut workspace, pass).changed;
+        changed.sort_unstable();
+        let edited = edited.iter().map(|name| folder.at(name));
+        let mut edited: Vec<_> = edited.map(|path| asset(&workspace, &path)).collect();
+        edited.sort_unstable();
+        assert_eq!(changed, edited);
+        assert_eq!(workspace.doubts(), None);
+        assert_eq!(counts(&workspace), (5, 2));
+        for &asset in &edited {
+            assert_eq!(workspace.revision(asset).unwrap().size, 18);
+        }
+    }
+}
+
+/// A report about one file says nothing about the others, and does not bind it either.
+#[test]
+fn a_reported_file_on_another_disk_waits_with_the_others() {
+    let folder = Folder::new(&["a", "b", "c", "d"]);
+    let mut workspace = open(&folder.root());
+    let a = asset(&workspace, &folder.at("a"));
+    let saved = |workspace: &Workspace| {
+        let known = workspace.known().into_iter().find(|known| known.id == a);
+        known.unwrap().revision
+    };
+    let before = saved(&workspace);
+    for name in ["a", "b", "c", "d"] {
+        folder.write(name, "another card in the same reader");
+    }
+    let mut pass = files(&folder, &["a"]);
+    pass.everything = true;
+    follow(&mut workspace, pass);
+    assert_eq!(workspace.doubts().map(|it| it.files), Some(3));
+    assert!(workspace.is_unconfirmed(a));
+    assert_eq!(saved(&workspace), before);
+    // Nor does another one, now that the disk is in doubt.
+    let applied = follow(&mut workspace, files(&folder, &["a", "b"]));
+    assert_eq!(applied.added, []);
+    assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+    assert_eq!(saved(&workspace), before);
+}
+
 /// More names than can be remembered become their folder, and that of a known file can be
 /// around the one that is shown.
 #[test]

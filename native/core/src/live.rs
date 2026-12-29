@@ -330,6 +330,8 @@ pub struct Question {
     pub(crate) known: Vec<Known>,
     /// Those that were not found the last time.
     pub(crate) away: HashMap<AssetId, Presence>,
+    /// Those that were found, but on a disk that may be another one.
+    pub(crate) unconfirmed: HashSet<AssetId>,
     pub(crate) volumes: Vec<PathBuf>,
     pub(crate) limits: Limits,
     /// How many more files the workspace takes.
@@ -430,6 +432,7 @@ pub fn look(
         root,
         mut known,
         away,
+        unconfirmed,
         mut volumes,
         limits,
         room,
@@ -494,6 +497,26 @@ pub fn look(
     };
     let entries: HashSet<&Path> = pass.entries.iter().map(|it| it.path.as_path()).collect();
     let is_inside = |path: &Path| path.ancestors().skip(1).any(|it| hinted.contains(it));
+    if scope == Scope::Whole {
+        // What was reported about a file that was the right one until now is an edit. It
+        // says nothing about the disk, however many there are, so the others decide.
+        let is_edited = |known: &Known| {
+            let path = known.locator.as_path();
+            (entries.contains(path) || is_inside(path))
+                && !away.contains_key(&known.id)
+                && !unconfirmed.contains(&known.id)
+                // One that is gone may have been renamed, which its revision tells.
+                && survey::look(path).is_ok()
+        };
+        for known in &mut known {
+            if is_cancelled() {
+                return None;
+            }
+            if is_edited(known) {
+                (known.revision, known.content) = (None, None);
+            }
+        }
+    }
     if scope == Scope::Part {
         known.retain(|known| {
             let path = known.locator.as_path();

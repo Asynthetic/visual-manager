@@ -630,6 +630,7 @@ impl Workspace {
             root,
             known,
             away: away.filter(|it| it.1 != Presence::Found).collect(),
+            unconfirmed: self.unconfirmed.keys().copied().collect(),
             volumes: self.volumes.clone(),
             limits,
             room: limits.max_entries.saturating_sub(self.catalog.len()),

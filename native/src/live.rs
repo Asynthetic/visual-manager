@@ -579,6 +579,43 @@ mod tests {
         assert_eq!(presence(&view, &path, cx), Some(Presence::Found));
     }
 
+    /// The usual order of events: the user edits in another program and comes back.
+    #[gpui::test]
+    fn edited_photos_stay_edits_when_lost_files_are_looked_for(cx: &mut TestAppContext) {
+        let folder = Fixture::new(0);
+        let edited = ["a.png", "b.png", "c.png"];
+        for name in edited.into_iter().chain(["d.png", "old.png"]) {
+            folder.image(name);
+        }
+        let at = |name: &str| folder.0.join(name);
+        let (view, cx) = opened(&folder, cx);
+        fs::remove_file(at("old.png")).unwrap();
+        report(&at("old.png"));
+        pass(3, cx);
+        assert_eq!(presence(&view, &at("old.png"), cx), MISSING);
+        cx.deactivate_window();
+        for name in edited {
+            let mut bytes = fs::read(at(name)).unwrap();
+            bytes.extend([0; 16]);
+            fs::write(at(name), bytes).unwrap();
+            report(&at(name));
+        }
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.live.look_again));
+        pass(LONG, cx);
+        settle(&view, cx);
+        assert!(status(&view, cx).ends_with("4 files in 1 folder · 1 missing"));
+        let pictures = view.update(cx, |view, _| {
+            let objects = view.workspace.scene().objects().iter();
+            let ids: Vec<_> = objects.map(|object| object.id).collect();
+            let mut ids = ids.into_iter();
+            [(); 5].map(|()| view.picture(ids.next().unwrap(), 100.0).is_some())
+        });
+        assert_eq!(pictures.iter().filter(|&&is_shown| is_shown).count(), 4);
+        assert!(!cx.has_pending_prompt());
+    }
+
     #[gpui::test]
     fn reports_that_were_lost_lead_to_a_look_at_everything(cx: &mut TestAppContext) {
         let folder = Fixture::new(3);
