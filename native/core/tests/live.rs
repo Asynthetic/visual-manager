@@ -849,8 +849,17 @@ impl Fake {
         watcher
     }
 
-    /// Another folder takes this place.
+    /// Another folder takes this place, on another disk. One that is mounted around the
+    /// root takes the folder that holds it along.
     fn exchange(&self, folder: &Path) {
+        self.make_anew(folder);
+        if self.root.lock().unwrap().as_deref() == Some(folder) {
+            self.make_anew(folder.parent().unwrap());
+        }
+    }
+
+    /// Another folder takes this place, on the same disk.
+    fn make_anew(&self, folder: &Path) {
         self.numbers.lock().unwrap().remove(folder);
     }
 
@@ -876,8 +885,9 @@ impl Watcher for Fake {
         self.note(folder)
     }
 
-    fn watch_root(&self, root: &Path) {
+    fn watch_root(&self, root: &Path) -> Option<FolderNumber> {
         *self.root.lock().unwrap() = Some(root.into());
+        self.note(root.parent().unwrap())
     }
 
     fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {
@@ -1203,7 +1213,8 @@ fn files_that_differ_are_edits_while_their_folders_were_there_all_the_time() {
             vec![root.clone(), folder.at("sub"), elsewhere.clone()],
             true,
         ),
-        (vec![root.clone()], false),
+        // The one outside may be on another disk, which says nothing about these.
+        (vec![root.clone()], true),
         (vec![elsewhere.clone(), folder.at("sub")], false),
         (vec![], false),
         // The one outside is gone, so nothing can be found there.
@@ -1251,6 +1262,98 @@ fn files_that_differ_are_edits_while_their_folders_were_there_all_the_time() {
             // With the three that the watcher has written.
             assert_eq!((applied.added.len(), counts(&workspace)), (5, (9, 3)));
         }
+    }
+}
+
+/// As programs do that export photos or build something.
+#[test]
+fn a_root_that_is_deleted_and_made_anew_is_on_the_same_disk() {
+    let folder = Folder::new(&CARD);
+    let watcher = Arc::new(Fake::default());
+    let mut workspace = open_with(&watcher, &folder.root());
+    for contents in ["made anew", "and once more"] {
+        fs::remove_dir_all(folder.root()).unwrap();
+        for name in CARD {
+            folder.write(name, contents);
+        }
+        watcher.make_anew(&folder.root());
+        follow_with(&watcher, &mut workspace, everything());
+        assert!(!workspace.is_in_doubt() && workspace.absences().is_empty());
+        let size = contents.len() as u64;
+        assert_eq!(sizes(&workspace, &folder.root()), [size; 4]);
+        // The disk was away in between, and is the right one.
+        watcher.exchange(&folder.root());
+        follow_with(&watcher, &mut workspace, everything());
+    }
+}
+
+/// One of them was exchanged. The other was there all the time, so what is being written
+/// there says nothing about it, and is no reason to hold anything.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_disk_that_may_be_another_one_is_judged() {
+    use std::os::unix::fs::MetadataExt;
+    let names = ["1", "2", "3", "4", "a", "b", "c", "d"];
+    let folder = Folder::new(&names);
+    let card = PathBuf::from(format!("/dev/shm/vm-live-card-{}", std::process::id()));
+    let device = |path: &Path| fs::metadata(path).unwrap().dev();
+    assert_ne!(device(Path::new("/dev/shm")), device(&folder.0));
+    let watcher = Arc::new(Fake::default());
+    let mut workspace = open_with(&watcher, &folder.root());
+    fs::create_dir_all(&card).unwrap();
+    for name in CARD {
+        let id = asset(&workspace, &folder.at(name));
+        fs::write(card.join(name), "x").unwrap();
+        fs::remove_file(folder.at(name)).unwrap();
+        workspace
+            .relink(id, survey::look(&card.join(name)).unwrap())
+            .unwrap();
+    }
+    follow_with(&watcher, &mut workspace, everything());
+    let before = workspace.is_in_doubt();
+    exchange_card(&watcher, &card);
+    for name in &names[4..] {
+        folder.write(name, "being written");
+    }
+    follow_with(&watcher, &mut workspace, everything());
+    let doubts = workspace.doubts().map(|it| it.files);
+    let all = [&card, &folder.root()].map(|place| sizes(&workspace, place));
+    fs::remove_dir_all(&card).unwrap();
+    assert_eq!((before, doubts), (false, Some(4)));
+    assert_eq!(all, [[1; 4], [13; 4]]);
+}
+
+/// A card is pulled out while it is read, and the empty folder below it was there before.
+#[test]
+fn another_card_that_goes_while_it_is_read_is_not_taken_for_the_right_one() {
+    for is_everything in [true, false] {
+        let folder = Folder::new(&CARD);
+        let root = folder.root();
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &root);
+        let saved = sizes(&workspace, &root);
+        let around = watcher.number(&folder.0).unwrap();
+        let number = watcher.number(&root).unwrap();
+        exchange_card(&watcher, &root);
+        let mut pass = folders(&folder, &[""]);
+        pass.everything = is_everything;
+        let question = ask(&workspace, pass).unwrap();
+        let calls = Cell::new(0);
+        let pull = || {
+            calls.set(calls.get() + 1);
+            // It is asked once for the folder and for each file, so it is watched by now.
+            if calls.get() == 1 + CARD.len() {
+                let mut numbers = watcher.numbers.lock().unwrap();
+                numbers.insert(root.clone(), number);
+                numbers.insert(folder.0.clone(), around);
+            }
+            false
+        };
+        let mut seen = live::look(question, Some(&*watcher), pull).unwrap();
+        // If this is not enough, it is not taken over.
+        let _ = workspace.reconcile(&mut seen, 100);
+        assert!(calls.get() > CARD.len());
+        assert_eq!(sizes(&workspace, &root), saved, "{is_everything}");
     }
 }
 

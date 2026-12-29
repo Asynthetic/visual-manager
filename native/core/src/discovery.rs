@@ -139,12 +139,14 @@ struct Request {
 impl Request {
     fn run(self) {
         let is_cancelled = || self.cancelled.load(Ordering::Relaxed);
-        // Fails once the owner has dropped its receiver.
-        let send = |batch| self.batches.send(batch).is_ok();
         let watcher = self.watcher.as_deref();
-        if let Some((watcher, root)) = watcher.zip(self.root.as_deref()) {
-            watcher.watch_root(root);
-        }
+        let root = watcher.zip(self.root.as_deref());
+        let mut around = root.and_then(|(watcher, root)| watcher.watch_root(root));
+        // Fails once the owner has dropped its receiver.
+        let send = |mut batch: Batch| {
+            batch.folders.extend(around.take());
+            self.batches.send(batch).is_ok()
+        };
         match (self.questions, self.root) {
             (None, Some(root)) => {
                 let (generation, limits) = (self.generation, self.limits);

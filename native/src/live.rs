@@ -286,7 +286,9 @@ mod tests {
             None
         }
 
-        fn watch_root(&self, _: &Path) {}
+        fn watch_root(&self, _: &Path) -> Option<FolderNumber> {
+            None
+        }
 
         fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {
             let paths = names.iter().map(|name| folder.join(name));
@@ -1000,6 +1002,32 @@ mod tests {
             pass(LONG, cx);
             let status = status(&view, cx);
             assert!(status.ends_with("4 files in 1 folder"), "{status}");
+        }
+
+        /// As programs do that export photos or build something.
+        #[gpui::test]
+        fn a_folder_that_is_deleted_and_written_anew_shows_its_photos(cx: &mut TestAppContext) {
+            let _quiet = nothing_starts();
+            let (names, place) = (["a.png", "b.png", "c.png", "d.png"], Fixture::new(0));
+            place.image("template.png");
+            let bytes = fs::read(place.0.join("template.png")).unwrap();
+            let out = place.0.join("out");
+            let write = |more: usize| {
+                fs::create_dir(&out).unwrap();
+                for name in names {
+                    fs::write(out.join(name), [&bytes[..], &vec![0; more]].concat()).unwrap();
+                }
+            };
+            write(0);
+            let (view, cx) = window(crate::events::start, cx);
+            show(&view, &out, cx);
+            for more in [16, 32] {
+                fs::remove_dir_all(&out).unwrap();
+                write(more);
+                pass(LONG, cx);
+                let status = status(&view, cx);
+                assert!(status.ends_with("4 files in 1 folder"), "{status}");
+            }
         }
 
         #[gpui::test]

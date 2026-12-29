@@ -168,12 +168,10 @@ mod linux {
             self.add(folder, ALL | libc::IN_DONT_FOLLOW, |it| it.is_whole = true)
         }
 
-        fn watch_root(&self, root: &Path) {
+        fn watch_root(&self, root: &Path) -> Option<FolderNumber> {
             self.known().root = Some(root.into());
-            if let Some(parent) = root.parent() {
-                // Much else can happen there, for example in a home folder.
-                self.add(parent, COMING, |_| {});
-            }
+            // Much else can happen there, for example in a home folder.
+            self.add(root.parent()?, COMING, |_| {})
         }
 
         fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {

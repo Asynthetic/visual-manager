@@ -27,8 +27,9 @@ pub trait Watcher: Send + Sync {
     /// right before the folder is read, so that nothing can happen unnoticed between.
     /// Returns its number, unless it cannot be watched.
     fn watch(&self, folder: &Path) -> Option<FolderNumber>;
-    /// Reports when the folder that is read as a whole comes, goes or is replaced.
-    fn watch_root(&self, root: &Path);
+    /// Reports when the folder that is read as a whole comes, goes or is replaced. Returns
+    /// the number of the one around it as [`Self::watch`] does.
+    fn watch_root(&self, root: &Path) -> Option<FolderNumber>;
     /// Reports what happens to these files of a folder, and nothing else there. Returns
     /// its number as [`Self::watch`] does.
     fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber>;
@@ -440,7 +441,9 @@ struct Places<'a> {
     watcher: Option<&'a dyn Watcher>,
     root: Option<&'a Path>,
     judged: &'a HashSet<FolderNumber>,
-    /// What was found out so far.
+    /// What was found out before anything was read.
+    before: HashMap<PathBuf, Option<bool>>,
+    /// What was found out since.
     known: RefCell<HashMap<PathBuf, Option<bool>>>,
 }
 
@@ -451,7 +454,11 @@ impl Places<'_> {
         if let Some(&known) = self.known.borrow().get(folder) {
             return known;
         }
-        let is_judged = self.find_out(folder);
+        // A disk can go again right after its files were read.
+        let is_judged = match self.before.get(folder) {
+            Some(&before) if before != Some(true) => before,
+            _ => self.find_out(folder),
+        };
         self.known.borrow_mut().insert(folder.into(), is_judged);
         is_judged
     }
@@ -469,9 +476,9 @@ impl Places<'_> {
             return otherwise;
         };
         // One that was made since, or is gone, is on the disk of the one around it, unless
-        // another disk is mounted there or a link leads to one.
+        // another disk is mounted there or a link leads to one. That goes for the root, too.
         let mut inside = folder;
-        while inside != root
+        while inside.starts_with(root)
             && let Some(around) = inside.parent()
             && !survey::is_other_disk(inside, around)
         {
@@ -551,12 +558,28 @@ pub fn look(
         };
         folders.sort_unstable();
     }
+    let entries: HashSet<&Path> = pass.entries.iter().map(|it| it.path.as_path()).collect();
+    let is_inside = |path: &Path| path.ancestors().skip(1).any(|it| hinted.contains(it));
+    let mut places = Places {
+        watcher,
+        root,
+        judged: &judged,
+        before: HashMap::new(),
+        known: RefCell::default(),
+    };
+    for path in known.iter().map(|known| known.locator.as_path()) {
+        if (pass.everything || entries.contains(path) || is_inside(path))
+            && let Some(folder) = path.parent()
+        {
+            places.is_judged(folder);
+        }
+    }
+    places.before = places.known.take();
+
     let mut looked_in = Vec::new();
     if let Some(watcher) = watcher.filter(|_| pass.everything) {
-        if let Some(root) = root {
-            watcher.watch_root(root);
-        }
         looked_in = watch_known(watcher, root, &known);
+        looked_in.extend(root.and_then(|root| watcher.watch_root(root)));
     }
 
     let (mut observed, mut read, mut looks) = (Vec::new(), None, 0);
@@ -590,18 +613,10 @@ pub fn look(
     // Only another disk is a reason to judge what is found. While it is the same one, files
     // that differ were edited, also those whose writers have not closed them, and so
     // nothing was reported about them yet.
-    let places = Places {
-        watcher,
-        root,
-        judged: &judged,
-        known: RefCell::default(),
-    };
     let scope = match pass.everything && (is_in_doubt || !places.are_all_judged(&known)) {
         true => Scope::Whole,
         false => Scope::Part,
     };
-    let entries: HashSet<&Path> = pass.entries.iter().map(|it| it.path.as_path()).collect();
-    let is_inside = |path: &Path| path.ancestors().skip(1).any(|it| hinted.contains(it));
     // A folder is also reported when another disk comes there. A file is not, so its own
     // report is enough where nothing else tells.
     let is_same_disk = |path: &Path| {
@@ -611,10 +626,15 @@ pub fn look(
     if scope == Scope::Whole {
         // What was reported about a file that was the right one until now is an edit, if it
         // differs. It says nothing about the disk, however many there are, so the others
-        // decide, and so do those that are as before.
+        // decide, and so do those that are as before. Nothing has to be reported if the disk
+        // was there all the time, and only another one has to be judged.
+        let is_judged = |path: &Path| {
+            path.parent()
+                .is_some_and(|it| places.is_judged(it) == Some(true))
+        };
         let is_edited = |known: &Known| {
             let path = known.locator.as_path();
-            (entries.contains(path) || is_inside(path))
+            (entries.contains(path) || is_inside(path) || is_judged(path))
                 && !away.contains_key(&known.id)
                 && !unconfirmed.contains(&known.id)
                 && is_same_disk(path)
