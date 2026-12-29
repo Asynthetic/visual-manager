@@ -33,10 +33,7 @@ mod loader;
 mod pictures;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform;
-#[cfg(target_os = "macos")]
-mod playback;
-#[cfg(target_os = "linux")]
-#[path = "no_playback.rs"]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod playback;
 #[cfg(all(target_os = "linux", feature = "workloads"))]
 mod present;
@@ -44,6 +41,8 @@ mod present;
 mod prompt;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod reopen;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod surface;
 #[cfg(all(target_os = "macos", any(test, feature = "workloads")))]
 #[cfg_attr(not(feature = "workloads"), allow(dead_code))]
 mod tally;

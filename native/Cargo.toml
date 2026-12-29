@@ -11,6 +11,11 @@ repository = "https://github.com/Asynthetic/visual-manager"
 # Runs a scripted, measured session instead of the app. Never enable in a release.
 workloads = ["gpui/profiler"]
 
+# It converts every frame of a video. Without this, one in 1080p takes 140 ms, and a
+# development build shows seven per second.
+[profile.dev.package.visual-manager-video-linux]
+opt-level = 3
+
 [dependencies]
 visual-manager-core = { path = "core" }
 
