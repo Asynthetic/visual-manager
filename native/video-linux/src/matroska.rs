@@ -86,7 +86,7 @@ impl Names {
                     let is_alone = self.index <= MAX_ASIDE;
                     self.index = self.index.saturating_add(length.min(size).max(LEAST));
                     let is_fast = self.index <= MAX_MIXED
-                        || is_alone && self.index <= MAX_INDEX && {
+                        || is_alone && self.index <= MAX_INDEX && length <= MAX_INDEX && {
                             let mut points = vec![0; length as usize];
                             read(after + width(head[0]) as u64, &mut points)?;
                             is_ascending(&points)
@@ -126,9 +126,20 @@ fn is_ascending(mut points: &[u8]) -> bool {
         if name != POINT {
             continue; // Such as a checksum.
         }
-        let Some((TIME, time @ [_, ..], _)) = take(inside) else {
+        let Some((TIME, time @ [_, ..], mut others)) = take(inside) else {
             return false;
         };
+        // FFmpeg takes the last time of an entry, as a signed number.
+        while let Some((name, _, rest)) = take(others) {
+            if name == TIME {
+                return false;
+            }
+            others = rest;
+        }
+        let is_negative = time.len() == 8 && time[0] >= 0x80;
+        if !others.is_empty() || time.len() > 8 || is_negative {
+            return false;
+        }
         let time = time
             .iter()
             .fold(0, |sum: u64, &byte| sum << 8 | u64::from(byte));
@@ -144,7 +155,8 @@ fn is_ascending(mut points: &[u8]) -> bool {
 /// Takes one element with a name of one byte apart, into the name, what is in it, and what
 /// follows.
 fn take(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&name, rest) = bytes.split_first()?;
+    // Others have more bytes.
+    let (&name, rest) = bytes.split_first().filter(|(name, _)| **name >= 0x80)?;
     let mut head = [0; 8];
     head.iter_mut().zip(rest).for_each(|(to, from)| *to = *from);
     let length = usize::try_from(length(head)?).ok()?;
@@ -291,6 +303,22 @@ mod tests {
         assert!(is_shown(&with(&checked)));
         assert!(!is_shown(&with(&points[..points.len() - 1])), "cut");
         assert!(!is_shown(&with(&[0xBB, 0x80].repeat(MANY as usize * 2))));
+        // FFmpeg reads these in another way: it keeps the last time of an entry, a time can be
+        // negative, and a name can have two bytes.
+        let time = |name: &[u8], time: u64| [name, &[0x88], &time.to_be_bytes()].concat();
+        let point = |inside: &[u8]| [&[0xBB, 0x80 | inside.len() as u8], inside].concat();
+        let all = |entry: &dyn Fn(u64) -> Vec<u8>| {
+            let points: Vec<u8> = (0..u64::from(MANY)).flat_map(entry).collect();
+            with(&points)
+        };
+        let ordinary = |at: u64| point(&time(&[0xB3], at));
+        assert!(is_shown(&all(&ordinary)));
+        let last = |at: u64| point(&[time(&[0xB3], at), time(&[0xB3], 1 << 40 | !at)].concat());
+        assert!(!is_shown(&all(&last)));
+        let negative = |at: u64| point(&time(&[0xB3], at | (at & 1) << 63));
+        assert!(!is_shown(&all(&negative)));
+        let long_name = |at: u64| [vec![0x42, 0x81, 0x82, 0xEC, 0x8C], ordinary(!at)].concat();
+        assert!(!is_shown(&all(&long_name)));
         // The list of what is where leads to it.
         let list = [
             &[0x53, 0xAB, 0x84][..],
@@ -306,6 +334,27 @@ mod tests {
         let both = seen(&mut Names::default(), &film, 1000).unwrap();
         let second = film.len() / 2 + 3;
         assert_eq!((both[3], both[second]), (film[3], film[second] ^ 1));
+    }
+
+    #[test]
+    fn an_index_that_claims_more_than_the_film_has_is_hidden() {
+        for claimed in [
+            &[0xFF][..],
+            &[1, 4, 0, 0, 0, 0, 0, 0],
+            &[1, 0, 0, 1, 0, 0, 0, 0],
+        ] {
+            let film = [&INDEX.to_be_bytes()[..], claimed, &[0; 100]].concat();
+            let read = |at: u64, bytes: &mut [u8]| {
+                assert!(bytes.len() as u64 <= MAX_INDEX, "{}", bytes.len());
+                let rest = film.get(at as usize..).unwrap_or_default();
+                (bytes.iter_mut().zip(rest)).for_each(|(to, from)| *to = *from);
+                Ok(())
+            };
+            let mut seen = film.clone();
+            // As long as an ordinary film.
+            let result = Names::default().look(0, &mut seen, 1 << 20, read);
+            assert_eq!((result, seen[3]), (Ok(()), film[3] ^ 1));
+        }
     }
 
     fn index_of(length: usize) -> Vec<u8> {
