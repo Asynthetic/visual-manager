@@ -31,6 +31,7 @@
 | `core/src/canvas.rs` | Navigation, selection and direct manipulation as one gesture state |
 | `core/src/previews.rs` | Which previews to load, in what order and resolution, and which to keep |
 | `core/src/cache.rs` | Previews on disk: format, checks, limits and cleanup |
+| `core/src/media.rs` | The errors, limits and types that all crates for pictures and videos share |
 | `media/src/` | Reading, checking and decoding image files with ImageIO, and the pictures embedded in HEIC and RAW files |
 | `core/src/raw.rs`, `core/src/tiff.rs` | Finding the JPEG previews in RAW files and describing such files, in small bounded reads, for both media crates |
 | `media-linux/src/` | The same interface for JPEG, PNG and the previews in RAW files on Linux |
@@ -296,7 +297,7 @@ ImageIO fills in the missing part of a truncated file without reporting it, so t
 
 A panic is caught and becomes a failure of that file. A crash or endless loop inside ImageIO is not contained. That needs a separate process. Six visible files on a volume that does not answer occupy all six jobs until the user scrolls away from them, and twelve occupy every thread.
 
-**Memory of decoders on Linux.** glibc learns from the first large blocks to keep them, and does so for each thread: 1.9 GiB stayed after the still frames of 79 films in 4K. So the app has blocks from 1 MiB on go back to the system when they are freed, except while a film is open (`video-linux/src/memory.rs`). This concerns only its own process. With a limit of 128 KiB, the longest draw rose from 3 to 7 ms, which is why smaller blocks stay as they were.
+**Memory of decoders on Linux.** glibc learns from the first large blocks to keep them, and does so for each thread: 1.9 GiB stayed after the still frames of 79 films in 4K. So the app has blocks from 1 MiB on go back to the system when they are freed, except while a film is open (`video-linux/src/memory.rs`). Then too, no thread keeps more than about 18 MiB at the end of its heap. This concerns only its own process, where it takes precedence over `GLIBC_TUNABLES`. With a limit of 128 KiB, the longest draw rose from 3 to 7 ms, which is why smaller blocks stay as they were.
 
 ### Formats
 
@@ -377,6 +378,7 @@ Findings from reading GPUI 0.3.0 and Apple's interfaces, and from the measuremen
 - **What is shown:** H.264, HEVC, AV1, VP9, VP8 and ProRes, as far as that FFmpeg has the decoder. It is the first good keyframe at 10, 25, 40, 60 or 0 percent of the film, else a frame of a short run from the start. The colors follow the same curve as on macOS. HDR videos (PQ and HLG) have no picture yet.
 - **Reading:** Rust does all of it, at most 64 MiB for a probe and 128 MiB for a poster; a usual film takes 1 to 2 MiB. FFmpeg cannot open another file. Decoding uses one thread and the processor.
 - **Hostile files:** FFmpeg makes an index of every track before it says what is in a file, and searches it in quadratic time. `outline.rs` therefore walks the headers first and leaves only known boxes of the one track that is shown. A new kind of box that a poster needs has to be added there. Long searches are not begun.
+- **A film that is black at all of these places** shows a black frame.
 - **Location** metadata never reaches FFmpeg or the app.
 - **A crash inside a decoder ends the app,** and may do so again with the same folder. `VISUAL_MANAGER_VIDEO=off` turns videos off.
 
@@ -396,7 +398,7 @@ GPUI draws surfaces only on Apple systems. So every frame is a new image, which 
 
 - **Early frames.** A frame is due 8 ms before its time. The times of a video with 60 frames per second lie exactly on the refreshes of a display with 60 Hz, and the smallest jitter would drop one.
 - **Changes.** A file that is replaced or edited stops its video within about a second, also during a pause, and the bar says **changed on disk**. So does one of which only the permissions changed, and **K** plays it again. A removed one stops as well, is **missing** and has no bar. A renamed one is found again and plays with the next **K**. Until then, the status bar calls it **changed on disk** or **unavailable**, whichever was noticed first. An MP4 file that is shorter than its index says plays to that place and is **damaged** then.
-- **Memory after closing.** While a film is open, glibc keeps freed frames, because a new block for each costs the main thread 2 ms. The thread of a closed player has them returned to the system. Opening and closing a video 24 times left the process about 50 MiB larger than before, and it stopped growing.
+- **Memory after closing.** While a film is open, glibc keeps freed frames, because a new block for each costs the main thread 2 ms. Closing the player ends that at once, and its thread returns the gaps to the system. Opening and closing films 200 times left the process as large as before.
 - **Jumps** decode everything from the keyframe before. With a keyframe every 250 frames in 1080p60, that took up to 165 ms for H.264 and 379 ms for HEVC (p95), and a second for HEVC in 4K. In a film without an index, a jump over more than 512 MiB fails.
 - **AV1** is decoded by dav1d. Before 1.5.1, it can wait for itself without end if it works on several frames of a damaged film at once. Ubuntu 24.04 has 1.4.1. These versions get one frame at a time, which halved the speed here: 74 frames per second in 4K on 24 threads.
 - **HEVC** has a tool for recordings of a screen that lets a frame refer to itself. FFmpeg up to at least 9.1 then waits for itself without end if several threads decode. One damaged byte can turn it on, so `hevc.rs` reads the headers first: a film that has it from the start gets one frame at a time, and later packets with it count as damaged.

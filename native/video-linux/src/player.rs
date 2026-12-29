@@ -66,7 +66,7 @@ use visual_manager_core::{cache, geometry::Turn};
 
 use crate::{
     MediaError, Probe,
-    memory::Kept,
+    memory::{Kept, Trim},
     poster::fit,
     reader::{Reader, Stop, kept_frames, threads_for},
 };
@@ -229,6 +229,7 @@ pub struct Player<S> {
     thread: Option<JoinHandle<()>>,
     clock: Clock,
     shown: Option<Picture<S>>,
+    _kept: Kept,
 }
 
 impl<S: Send + 'static> Player<S> {
@@ -248,6 +249,7 @@ impl<S: Send + 'static> Player<S> {
         make: fn(u32, u32, Vec<u8>) -> S,
         open: impl FnOnce(Stop) -> Result<R, MediaError> + Send + 'static,
     ) -> Self {
+        let kept = Kept::new();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 generation: 0,
@@ -267,9 +269,9 @@ impl<S: Send + 'static> Player<S> {
         let thread = thread::Builder::new()
             .name("video decoder".into())
             .spawn(move || {
-                let kept = Kept::new();
+                let trim = Trim;
                 run(&worker, make, open);
-                drop((worker, kept));
+                drop((worker, trim));
             });
         if let Err(error) = &thread {
             shared.lock().failure = Some(MediaError::Unavailable(error.kind()));
@@ -279,6 +281,7 @@ impl<S: Send + 'static> Player<S> {
             thread: thread.ok(),
             clock: Clock::Paused(Duration::ZERO),
             shown: None,
+            _kept: kept,
         }
     }
 }
