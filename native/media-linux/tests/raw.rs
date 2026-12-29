@@ -371,6 +371,12 @@ fn a_progressive_raw_preview_counts_its_coefficients() {
         working_bytes(&probed, 600) - probed.embedded.unwrap().bytes
     };
     assert_eq!(estimate(true) - estimate(false), 6 * 600 * 400);
+
+    // The smaller one may be decoded, so it counts if only that one is progressive.
+    let large = jpeg_with(600, 400, &corners(600, 400), false);
+    let small = jpeg_with(300, 200, &corners(300, 200), true);
+    let path = directory.file("a.dng", dng(1, &[&large, &small], 2));
+    assert!(probe(&path).unwrap().interlaced);
 }
 
 #[test]
