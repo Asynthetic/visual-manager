@@ -186,8 +186,8 @@ pub struct Source {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Cannot be read at the moment. If it was `Changing` before, it is looked at again
-    /// a few times.
+    /// Cannot be read at the moment. If it was `Changing` before, or if results disagree
+    /// about it, it is looked at again a few times.
     Unavailable,
     /// Changed during every attempt to read it. It is looked at again after a rest,
     /// see [`Previews::wakes_at`].
@@ -489,9 +489,11 @@ impl File {
         if let Some(failure) = self.failure {
             // It may be about what was there for a moment.
             self.dispute(now, self.failed_tier.is_some());
-            if self.doubted.is_none() {
-                // This was the look that had been asked for, and it did not count.
-                self.keep_looking(now, failure);
+            if self.doubted.is_none() && failure.is_temporary() {
+                // This was the look that had been asked for, and it did not count. But
+                // it has found the file, so it is no miss, and never the last look.
+                self.misses = self.misses.max(1);
+                self.rest(now);
             }
         }
         true
@@ -554,7 +556,7 @@ impl File {
     }
 
     /// Whoever writes the file will be done at some time, and nobody may tell. So
-    /// this has to follow whenever a doubt was settled and the file is still said to be
+    /// a rest has to follow whenever a doubt was settled and the file is still said to be
     /// changing, or was `found` to be. While it is written it may be missing at times.
     fn keep_looking(&mut self, now: u64, found: Failure) {
         if [Some(found), self.failure].contains(&Some(Failure::Changing)) {

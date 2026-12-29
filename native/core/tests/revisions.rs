@@ -1142,6 +1142,70 @@ fn a_late_preview_does_not_make_a_missing_file_final() {
     assert!(both.iter().all(|it| painted(&mut p, it.asset) == Some(2)));
 }
 
+/// The last probe finds the file, but an older one returned just before, so it does not
+/// count as news. It is not one of the looks that found nothing either.
+#[test]
+fn a_look_that_finds_the_file_does_not_make_unavailable_final() {
+    let asset = assets(1)[0];
+    let three = [0, 1, 2].map(|turn| {
+        let turn = Turn::ALL[turn];
+        d(Shown { asset, turn }, 100.)
+    });
+    let one = three[0].asset;
+    let missing = || Outcome::Failed(Failure::Unavailable);
+    for was_written in [true, false] {
+        for is_back in [true, false] {
+            let mut p = Previews::<Img, Shown>::new(LIMITS);
+            frame(&mut p, &three[..1]);
+            let fail = |p: &mut Previews<Img, Shown>, failure| {
+                let probe = p.dispatch().unwrap();
+                done(p, &probe, read(&probe, 1));
+                let decode = p.dispatch().unwrap();
+                done(p, &decode, Outcome::Failed(failure));
+            };
+            if was_written {
+                for _ in 0..3 {
+                    fail(&mut p, Failure::Changing);
+                }
+                wake(&mut p);
+                fail(&mut p, Failure::Unavailable);
+                wake(&mut p);
+            } else {
+                for _ in 0..2 {
+                    fail(&mut p, Failure::Unavailable);
+                }
+            }
+            frame(&mut p, &three);
+            let [a, b, c] = std::array::from_fn(|_| p.dispatch().unwrap());
+            done(&mut p, &a, read(&a, 1));
+            let decode = p.dispatch().unwrap();
+            done(&mut p, &decode, missing());
+            // This one contradicts it, so the file is looked at again at once.
+            done(&mut p, &b, read(&b, 1));
+            let again = p.dispatch().unwrap();
+            assert_eq!(again.work, Work::Probe);
+            done(&mut p, &c, read(&c, 1));
+            done(&mut p, &again, read(&again, 1));
+
+            assert_eq!(p.failure(one), Some(Failure::Unavailable));
+            assert!(p.dispatch().is_none() && p.is_settled());
+            wake(&mut p);
+            if is_back {
+                finish(&mut p, &three, 1);
+                assert_eq!((p.failure(one), p.wakes_at()), (None, None));
+                assert!(three.iter().all(|it| painted(&mut p, it.asset) == Some(1)));
+            } else {
+                // Nothing contradicts this look, so it is the last one.
+                while let Some(look) = p.dispatch() {
+                    done(&mut p, &look, missing());
+                }
+                assert_eq!(p.failure(one), Some(Failure::Unavailable));
+                assert_eq!(p.wakes_at(), None);
+            }
+        }
+    }
+}
+
 /// Some programs delete the file and write it anew, so that it is missing at times.
 #[test]
 fn a_file_that_is_written_anew_over_and_over_is_shown_in_the_end() {
