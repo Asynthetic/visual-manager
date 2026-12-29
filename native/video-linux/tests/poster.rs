@@ -794,6 +794,30 @@ fn two_posters_of_4k_fit_into_the_memory_of_the_loader() {
 }
 
 #[test]
+fn the_estimate_counts_every_frame_that_is_kept() {
+    let estimate = working_bytes(&probe("references.mp4").unwrap(), 64) >> 20;
+    let (used, text) = peak(&fixture("references.mp4"), "VmHWM");
+    assert!(text.contains("Ok(())"), "{text}");
+    // A tiny video, for what the libraries take.
+    let (libraries, _) = peak(&fixture("h264.mp4"), "VmHWM");
+    let used = used - libraries;
+    assert!(
+        (used..used + 64).contains(&estimate),
+        "{estimate} MiB, and {used} are used"
+    );
+}
+
+#[test]
+fn the_estimate_counts_every_copy_of_a_large_poster() {
+    // The scaled frame, the copy, the turned one and the best so far.
+    for (name, copies) in [("h264.mov", 3), ("turned-90.mov", 4)] {
+        let probe = probe(name).unwrap();
+        let more = working_bytes(&probe, 320) - working_bytes(&probe, 1);
+        assert_eq!(more, copies * 4 * (320 * 192 - 1), "{name}");
+    }
+}
+
+#[test]
 fn a_video_is_described_by_its_headers() {
     let lines = |path: &Path| {
         let details = details(path, &AtomicBool::new(false)).unwrap();

@@ -25,4 +25,6 @@ ff -f lavfi -i "color=0xC02020:s=640x360:r=5:d=0.2[a];color=0x20A040:s=640x360:r
 ff -i $from/h264.mp4 -c:v libvpx-vp9 -b:v 0 -crf 40 -g 12 -keyint_min 12 -flags +bitexact whole.webm
 ff -i whole.webm -ss 0.25 -copyinkf -c copy between-keys.webm
 rm whole.webm
+# Black, so that all frames are looked at, and each may refer to sixteen others.
+ff -f lavfi -i "color=black:s=3840x2160:r=30:d=1" -c:v libx264 -preset veryfast -x264-params ref=16:level=60:threads=1:mixed-refs=0:scenecut=0 -pix_fmt yuv420p -flags +bitexact references.mp4
 ls -l

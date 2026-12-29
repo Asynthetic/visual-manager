@@ -63,6 +63,8 @@ typedef struct VmInfo {
     // Numbers of ISO/IEC 23091-2, where 2 stands for unknown.
     int32_t primaries, transfer, colors;
     int32_t full_range;
+    // Most frames that a later one may refer to. Only H.264 says so.
+    int32_t references;
 } VmInfo;
 
 typedef struct VmPacket {
@@ -325,6 +327,7 @@ static void describe(VmVideo *v, VmInfo *info) {
     info->coded_width = FFMAX(decoder->coded_width, decoder->width);
     info->coded_height = FFMAX(decoder->coded_height, decoder->height);
     info->frame_bytes = frame_bytes(decoder);
+    info->references = decoder->codec_id == AV_CODEC_ID_H264 ? decoder->refs : 0;
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 10, 100)
     const AVPacketSideData *crop = side_data(v, AV_PKT_DATA_FRAME_CROPPING);
     if (crop && crop->size >= 4 * sizeof(uint32_t)) {

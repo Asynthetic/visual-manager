@@ -46,6 +46,7 @@ pub struct Info {
     pub transfer: i32,
     pub colors: i32,
     pub full_range: i32,
+    pub references: i32,
 }
 
 /// `VmPacket`.

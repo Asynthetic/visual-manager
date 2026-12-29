@@ -103,6 +103,9 @@ pub struct Probe {
     pub coded_height: u32,
     /// Memory of a decoded frame.
     pub frame_bytes: u64,
+    /// Most frames that a later one may refer to, if the stream says so. That of H.264
+    /// does.
+    pub references: Option<u32>,
     pub orientation: Orientation,
     pub codec: Codec,
     pub color: Color,
@@ -211,17 +214,27 @@ pub fn poster_observed(
 
 /// Estimates the most memory that [`poster`] uses at once.
 pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
-    // The scaled frame and a copy of it that is turned upright.
     let (width, height) = poster::fit(probe.width, probe.height, max_pixel);
     let result = 4 * u64::from(width) * u64::from(height);
-    // The largest frames that a level allows leave room for about six others that a
-    // decoder keeps. Those of ProRes do not refer to each other.
-    let surfaces = match probe.codec {
+    // The scaled frame, a copy of it and the best one so far. Turning takes another.
+    let copies = match probe.orientation.turn {
+        Turn::None => 3,
+        _ => 4,
+    };
+    // Usual encoders leave a decoder with about six frames to keep at 4K. Those of
+    // ProRes do not refer to each other.
+    let usual = match probe.codec {
         Codec::ProRes => 2,
         _ => 8,
     };
+    // H.264 allows sixteen at 4K from level 6 on. FFmpeg keeps 141 bytes with each block
+    // of 16 x 16 pixels, most of it for motion. HEVC allows as many, but FFmpeg does not
+    // tell how many a film has.
+    let blocks = u64::from(probe.coded_width) * u64::from(probe.coded_height) / 256;
+    let kept = u64::from(probe.references.unwrap_or(0)) + 1;
+    let frames = (usual * probe.frame_bytes).max(kept * (probe.frame_bytes + 141 * blocks));
     const OVERHEAD: u64 = 16 << 20;
-    OVERHEAD + surfaces * probe.frame_bytes + 2 * result
+    OVERHEAD + frames + copies * result
 }
 
 /// An open file that is a video by its first bytes.
@@ -275,6 +288,7 @@ fn describe(info: &Info, fingerprint: Fingerprint) -> Result<Probe, MediaError> 
         coded_width: coded.0,
         coded_height: coded.1,
         frame_bytes: info.frame_bytes.max(0) as u64,
+        references: side(info.references),
         orientation,
         codec: codec.ok_or(MediaError::Unsupported)?,
         color,
