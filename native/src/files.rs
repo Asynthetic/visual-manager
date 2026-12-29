@@ -52,6 +52,9 @@ type Then = Box<dyn FnOnce(&mut WorkspaceView, &mut Window, &mut Context<Workspa
 #[derive(Default)]
 pub struct Files {
     file: Option<Origin>,
+    /// The version that was opened, until a later one is safe in the same file. This
+    /// session may have left a copy of it before.
+    base: Option<Origin>,
     kept: Kept,
     /// Counts the workspaces of this window, so that a result that arrives late
     /// is not taken for one of the present workspace.
@@ -94,8 +97,11 @@ struct Kept {
     saved: Option<State>,
     /// What the last save wrote, for as long as a power failure could undo it.
     doubtful: Option<Arc<Document>>,
-    /// The contents of the last copy, or of the one being written.
+    /// The contents of the last copy, or of the one being written, if it refers to the
+    /// file as it is now.
     copied: Option<State>,
+    /// There may be a copy, whatever is in it.
+    has_copy: bool,
 }
 
 impl Kept {
@@ -188,16 +194,23 @@ struct Keeper {
 }
 
 enum Order {
-    /// Replaces the copy that the workspace was recovered from, if any. The answer
-    /// is sent back.
-    Write(
-        Arc<Document>,
-        Option<Origin>,
-        Option<Abandoned>,
-        Sender<Result<(), SaveError>>,
-    ),
+    Write(Box<NewCopy>),
     Discard,
-    Leave,
+    /// With the version of the file that has the same work, if there is one.
+    Leave(Option<Origin>),
+    /// Work that was based on this version is safe.
+    Supersede(Origin),
+}
+
+struct NewCopy {
+    document: Arc<Document>,
+    origin: Option<Origin>,
+    /// The copy that the workspace was recovered from. This one replaces it.
+    recovered: Option<Abandoned>,
+    /// The version whose copies this one replaces as well.
+    base: Option<Origin>,
+    /// For the result.
+    answer: Sender<Result<(), SaveError>>,
 }
 
 impl Keeper {
@@ -206,17 +219,23 @@ impl Keeper {
         let work = move || {
             for order in orders {
                 match order {
-                    Order::Write(document, origin, replaced, answer) => {
-                        let document = Arc::unwrap_or_clone(document);
-                        let written = recovery.write(document, origin.as_ref());
-                        if let (Ok(()), Some(copy)) = (&written, replaced) {
-                            recovery::forget(&copy);
+                    Order::Write(copy) => {
+                        let document = Arc::unwrap_or_clone(copy.document);
+                        let written = recovery.write(document, copy.origin.as_ref());
+                        if written.is_ok() {
+                            if let Some(recovered) = &copy.recovered {
+                                recovery::forget(recovered);
+                            }
+                            if let Some(base) = &copy.base {
+                                recovery.supersede(base);
+                            }
                         }
                         // Nobody listens when the app is about to quit.
-                        let _ = answer.send(written);
+                        let _ = copy.answer.send(written);
                     }
                     Order::Discard => recovery.discard(),
-                    Order::Leave => recovery.leave(),
+                    Order::Leave(saved_as) => recovery.leave(saved_as),
+                    Order::Supersede(base) => recovery.supersede(&base),
                 }
             }
         };
@@ -345,6 +364,7 @@ impl WorkspaceView {
     pub fn arrived(&mut self, file: Option<Origin>) {
         self.let_go();
         self.files.workspace += 1;
+        self.files.base = file.clone();
         self.files.file = file;
         self.files.kept = Kept {
             saved: Some(self.workspace.state()),
@@ -376,12 +396,8 @@ impl WorkspaceView {
             window.set_window_edited(edited);
             window.set_document_path(self.files.file.as_ref().map(|file| &*file.path));
         }
-        let (now, kept) = (self.workspace.state(), &self.files.kept);
-        let needs_copy = kept.needs_copy(now);
-        // Undone again. The copy would offer work that nobody misses.
-        if kept.is_safe(now) && kept.copied.is_some() && self.files.saving.is_none() {
-            self.discard_copies();
-        }
+        self.discard_unneeded();
+        let needs_copy = self.files.kept.needs_copy(self.workspace.state());
         if needs_copy && self.files.backup.is_none() && self.files.keeper.is_some() {
             self.files.backup = Some(cx.spawn(async move |view, cx| {
                 cx.background_executor().timer(BACKUP_DELAY).await;
@@ -394,6 +410,14 @@ impl WorkspaceView {
                     cx.notify();
                 });
             }));
+        }
+    }
+
+    /// If everything has been undone again. A copy would offer work that nobody misses.
+    fn discard_unneeded(&mut self) {
+        let kept = &self.files.kept;
+        if kept.has_copy && kept.is_safe(self.workspace.state()) && !self.is_saving() {
+            self.discard_copies();
         }
     }
 
@@ -449,10 +473,19 @@ impl WorkspaceView {
         state: State,
     ) -> Option<Receiver<Result<(), SaveError>>> {
         let keeper = self.files.keeper.as_ref()?;
-        let (origin, recovered) = (self.files.file.clone(), self.files.recovered.clone());
+        // Once saved, though in doubt, this work stays in a copy until it is safe. Before,
+        // the user may still refuse it and go back to the version that was opened.
+        let is_saved = self.files.kept.doubtful.is_some();
         let (sender, answer) = channel();
-        keeper.order(Order::Write(document, origin, recovered, sender));
+        keeper.order(Order::Write(Box::new(NewCopy {
+            document,
+            origin: self.files.file.clone(),
+            recovered: self.files.recovered.clone(),
+            base: self.files.base.clone().filter(|_| is_saved),
+            answer: sender,
+        })));
         self.files.kept.copied = Some(state);
+        self.files.kept.has_copy = true;
         Some(answer)
     }
 
@@ -471,8 +504,9 @@ impl WorkspaceView {
         if self.files.keeper.is_none() {
             return self.discard_copies();
         }
+        let mut saved_as = None;
         if !self.is_saving() {
-            let Some(doubtful) = self.files.kept.doubtful.take() else {
+            let Some(doubtful) = self.files.kept.doubtful.clone() else {
                 return self.discard_copies();
             };
             // Without the changes that the user did not want to save.
@@ -481,10 +515,13 @@ impl WorkspaceView {
             {
                 self.order_copy(doubtful, saved);
             }
+            self.files.kept.doubtful = None;
+            saved_as = self.files.file.clone();
         }
         if let Some(keeper) = &self.files.keeper {
-            keeper.order(Order::Leave);
+            keeper.order(Order::Leave(saved_as));
         }
+        self.files.kept.has_copy = false;
     }
 
     /// Unsaved work has been saved or is not wanted.
@@ -496,12 +533,14 @@ impl WorkspaceView {
             recovery::forget(&copy);
         }
         self.files.kept.copied = None;
+        self.files.kept.has_copy = false;
     }
 
     /// Keeps a copy of unsaved work if the app has to quit without asking, which
     /// happens when macOS logs out.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         self.release();
+        self.discard_unneeded();
         if !self.is_unwanted() || self.is_saving() {
             // Another one beside it if it has been left already.
             if self.files.kept.copied != Some(self.workspace.state()) {
@@ -909,6 +948,7 @@ impl WorkspaceView {
             self.files.abandoned.retain(|other| other != copy);
             self.files.recovered = recovered;
             self.files.kept.saved = None;
+            self.files.kept.has_copy = true;
         }
         if !remarks.is_empty() {
             let why = format!("{} The original file stays as it is.", remarks.join(" "));
@@ -1042,6 +1082,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.name = name_of(&path);
+        // Another file says nothing about the one that was opened.
+        self.files.base = self.files.base.take().filter(|base| base.path == path);
+        if doubtful.is_none()
+            && let (Some(base), Some(keeper)) = (self.files.base.take(), &self.files.keeper)
+        {
+            keeper.order(Order::Supersede(base));
+        }
         self.files.file = Some(Origin {
             path,
             revision: saved.revision,
@@ -1052,6 +1099,7 @@ impl WorkspaceView {
             saved: Some(state),
             doubtful: doubtful.clone(),
             copied: None,
+            has_copy: self.files.kept.has_copy,
         };
         // Forces an update of the path that the window stands for.
         self.files.shown = Default::default();
@@ -1314,6 +1362,28 @@ impl WorkspaceView {
 /// them.
 fn describe(doubts: &Doubts) -> (String, String, &'static str) {
     let place = doubts.place.display();
+    if doubts.fitting > 0 {
+        let others = if doubts.is_split {
+            " and in other places"
+        } else {
+            ""
+        };
+        let (question, fact) = match doubts.fitting {
+            1 => (
+                "1 saved file is on a disk that may not be the right one".into(),
+                format!("It is in {place}, with another time than before"),
+            ),
+            count => (
+                format!("{count} saved files are on a disk that may not be the right one"),
+                format!("They are in {place}{others}, with other times than before"),
+            ),
+        };
+        let detail = format!(
+            "{fact}, and more files are missing there than are left. Another disk may be \
+             connected there. Until you agree, what is saved about the files stays as it was."
+        );
+        return (question, detail, "Use These Files");
+    }
     if doubts.files == 0 {
         let (question, fact) = if doubts.is_all_new {
             let question = format!("None of the saved files are in {place}");
@@ -2239,6 +2309,7 @@ mod tests {
         let doubts = |files, new, is_split, is_all_new| Doubts {
             files,
             new,
+            fitting: 0,
             place: "/card".into(),
             is_split,
             is_all_new,
@@ -2260,6 +2331,72 @@ mod tests {
         says(doubts(0, 5, true, false), some, everywhere);
         let one = "1 new file is on a disk that may not be the right one";
         says(doubts(0, 1, false, false), one, "It is in /card. ");
+        let fitting = |fitting, is_split| Doubts {
+            fitting,
+            ..doubts(0, 0, is_split, false)
+        };
+        let some = "4 saved files are on a disk that may not be the right one";
+        says(
+            fitting(4, false),
+            some,
+            "They are in /card, with other times",
+        );
+        let everywhere = "They are in /card and in other places, with other times";
+        says(fitting(4, true), some, everywhere);
+        let one = "1 saved file is on a disk that may not be the right one";
+        says(fitting(1, false), one, "It is in /card, with another time");
+    }
+
+    /// A copy of a few of the files that has lost their times. Nothing is held or new.
+    #[gpui::test]
+    fn files_that_fit_on_a_disk_in_doubt_are_asked_about_until_the_user_agrees(
+        cx: &mut TestAppContext,
+    ) {
+        let place = Fixture::new(0);
+        let (media, file) = (place.0.join("media"), place.0.join("a.vmanager"));
+        fs::create_dir(&media).unwrap();
+        let write = |index: usize| {
+            let path = media.join(format!("{index}.txt"));
+            fs::write(&path, "x".repeat(index + 1)).unwrap();
+            path
+        };
+        for index in 0..5 {
+            write(index);
+        }
+        {
+            let (_view, cx) = open(media.clone(), cx);
+            save_to(&file, cx);
+        }
+        let before = assets(&file);
+        fs::rename(&media, place.0.join("away")).unwrap();
+        fs::create_dir(&media).unwrap();
+        for index in 0..2 {
+            let copy = fs::File::options().write(true).open(write(index)).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+            copy.set_modified(time).unwrap();
+        }
+
+        let asked = "2 saved files are on a disk that may not be the right one";
+        {
+            let (view, cx) = open(file.clone(), cx);
+            assert_eq!(question(cx), asked);
+            answer("Not Now", cx);
+            assert!(!edited(&view, cx) && !cx.has_pending_prompt());
+            let status = view.read_with(cx, |view, _| view.status());
+            let remark = "2 on a disk that is not confirmed";
+            assert!(status.contains(remark), "{status}");
+        }
+        let (view, cx) = open(file.clone(), cx);
+        assert_eq!(question(cx), asked);
+        answer("Use These Files", cx);
+        assert!(edited(&view, cx) && !cx.has_pending_prompt());
+        cx.simulate_keystrokes("secondary-s");
+        cx.run_until_parked();
+        let after = assets(&file);
+        assert_ne!(after[0], before[0]);
+        assert_eq!(after[4], before[4]);
+        let (_view, cx) = open(file, cx);
+        assert!(!cx.has_pending_prompt());
     }
 
     #[gpui::test]
@@ -3212,7 +3349,9 @@ mod tests {
                 ..store::save(&document, file, Replace::Any).unwrap()
             };
             let doubtful = Some(Arc::new(document));
-            view.wrote(file.into(), state, saved, doubtful, None, window, cx);
+            // As a save does, which matters where the temporary folder is behind a link.
+            let file = file.canonicalize().unwrap();
+            view.wrote(file, state, saved, doubtful, None, window, cx);
         });
         cx.run_until_parked();
     }
@@ -3398,6 +3537,114 @@ mod tests {
         assert!(!cx.has_pending_prompt() && !edited(&view, cx));
         crash(&view, cx);
         assert_eq!(folder.paths().len(), 0);
+    }
+
+    /// The copy is of an earlier state than the one that was saved and the one after it.
+    /// It may also be the one that the work was recovered from.
+    #[gpui::test]
+    fn a_copy_from_before_a_save_goes_when_a_later_change_is_undone(cx: &mut TestAppContext) {
+        for (recovers, quits) in [(false, false), (false, true), (true, false), (true, true)] {
+            let folder = Crashed::new(&[]);
+            let media = Fixture::new(3);
+            let (mut view, mut cx) = open(media.0.clone(), cx);
+            folder.keep(&view, cx);
+            move_object(&view, 0, (300., 0.), cx);
+            wait_for_copies(cx);
+            if recovers {
+                crash(&view, cx);
+                (view, cx) = open_view(None, cx);
+                folder.offer(&view, cx);
+                answer("Recover", cx);
+                finish(&view, cx);
+            }
+            assert_eq!(folder.paths().len(), 1);
+            view.update_in(cx, |view, window, cx| {
+                // Changed while it is being saved, and undone before the next frame.
+                let (state, file) = (view.workspace.state(), folder.folder.0.join("w.vmanager"));
+                let saved = store::save(&snapshot(view), &file, Replace::Any).unwrap();
+                view.canvas.select_all(view.workspace.scene());
+                assert!(view.workspace.duplicate(&mut view.canvas));
+                view.wrote(file, state, saved, None, None, window, cx);
+                assert!(view.is_edited());
+                assert!(view.workspace.undo(&mut view.canvas));
+                assert!(!view.is_edited());
+                match quits {
+                    true => view.quit(cx),
+                    false => cx.notify(),
+                }
+            });
+            cx.run_until_parked();
+            crash(&view, cx);
+            assert_eq!(folder.paths().len(), 0, "{recovers} {quits}");
+        }
+    }
+
+    /// The copy that was left for a doubtful save, when the same file is opened and
+    /// changed again in that session.
+    #[gpui::test]
+    fn a_copy_that_was_left_goes_when_its_work_is_safe_in_a_later_version(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Save,
+            /// To a disk that can never say more.
+            SaveInDoubt,
+            SaveElsewhere,
+            DontSave,
+            /// Without the work of the copy, by another program.
+            Replace,
+        }
+        for (then, copies, is_offered) in [
+            (Then::Save, 0, false),
+            (Then::SaveInDoubt, 1, false),
+            (Then::SaveElsewhere, 1, false),
+            (Then::DontSave, 1, false),
+            (Then::Replace, 2, true),
+        ] {
+            let folder = Crashed::new(&[]);
+            let media = Fixture::new(3);
+            let file = folder.folder.0.join("w.vmanager");
+            let other = folder.folder.0.join("other.vmanager");
+            {
+                let (view, cx) = open(media.0.clone(), cx);
+                folder.keep(&view, cx);
+                save_in_doubt(&view, &file, cx);
+                let leave = |view: &View, cx: &mut VisualTestContext| {
+                    view.update_in(cx, |view, window, cx| view.new_workspace(window, cx));
+                    cx.run_until_parked();
+                };
+                leave(&view, cx);
+                if then == Then::Replace {
+                    store::save(&zoomed(2.), &file, Replace::Any).unwrap();
+                }
+                start_opening(&view, &file, cx);
+                cx.run_until_parked();
+                if then != Then::Replace {
+                    finish(&view, cx);
+                    settle(&view, cx);
+                    move_object(&view, 0, (300., 0.), cx);
+                }
+                match then {
+                    Then::DontSave | Then::Save => {}
+                    Then::SaveElsewhere => save_in_doubt(&view, &other, cx),
+                    Then::SaveInDoubt | Then::Replace => save_in_doubt(&view, &file, cx),
+                }
+                if matches!(then, Then::Save | Then::SaveElsewhere) {
+                    view.update_in(cx, |view, window, cx| view.save(window, cx));
+                    cx.run_until_parked();
+                }
+                leave(&view, cx);
+                if then == Then::DontSave {
+                    answer("Don’t Save", cx);
+                }
+                crash(&view, cx);
+            }
+            let left = folder.paths().len();
+            assert_eq!(
+                (left, folder.is_offered(cx)),
+                (copies, is_offered),
+                "{then:?}"
+            );
+        }
     }
 
     /// Nobody in that session learns how the save ends, but its file tells the next.

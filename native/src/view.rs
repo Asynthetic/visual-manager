@@ -22,7 +22,7 @@ use visual_manager_core::{
     evidence,
     geometry::{Point, Rect, Turn},
     identity::{AssetId, Locator},
-    previews::{Demand, Failure, JobId, Outcome, Previews, Shown},
+    previews::{Demand, Failure, JobId, Outcome, Previews, Shown, Subject},
     scene::ObjectId,
     survey::{Absence, Known},
     workspace::{Applied, Filter, Ingestion, Presence, Sheet, Workspace},
@@ -447,6 +447,8 @@ impl WorkspaceView {
         self.learn_early();
         self.recheck(applied.changed);
         self.sample_contents(cx);
+        // Files on other disks may be a question of their own.
+        self.unsure = self.workspace.doubts().is_some();
         cx.notify();
     }
 
@@ -716,10 +718,12 @@ impl WorkspaceView {
         outcome: Outcome<Image>,
         cx: &mut Context<Self>,
     ) {
-        let is_same = matches!(outcome, Outcome::Unchanged);
         let probed = matches!(outcome, Outcome::Probed(_) | Outcome::Found { .. });
         let changed = self.previews.complete(id, outcome);
-        if changed && probed || is_same && self.early.contains(&shown) {
+        // What was seen of the file earlier counts for all its objects, which may have been
+        // turned since. The job may have been the check that it waits for.
+        let is_early = shown.siblings().any(|it| self.early.contains(&it));
+        if changed && probed || is_early {
             // Another disk may be in the place of the right one, also since the last
             // survey. Its pictures must not shape anything that is saved.
             match self.is_surveyed(shown) {
@@ -733,7 +737,9 @@ impl WorkspaceView {
     }
 
     fn learn_size(&mut self, shown: Shown) {
-        self.early.remove(&shown);
+        for sibling in shown.siblings() {
+            self.early.remove(&sibling);
+        }
         if let Some(source) = self.previews.source(shown) {
             let (width, height) = (source.width, source.height);
             self.workspace
@@ -843,6 +849,11 @@ impl WorkspaceView {
         match self.workspace.left_out() {
             0 => {}
             new => status.push_str(&format!(" · {} left out", plural(new, "new file"))),
+        }
+        // Nothing is learned about them meanwhile, even after "Not Now".
+        match self.workspace.unconfirmed() {
+            0 => {}
+            count => status.push_str(&format!(" · {count} on a disk that is not confirmed")),
         }
         // A look while the window is open finds them without a question.
         if self.live.is_watching() && self.workspace.is_in_doubt() {
@@ -1577,6 +1588,7 @@ pub mod tests {
         document, layout,
         previews::{Job, Limits, TIERS},
         store::{self, Replace},
+        survey::{self, Finding},
     };
 
     /// Enough files to need several ingestion ticks.
@@ -2119,6 +2131,13 @@ pub mod tests {
         assert!(view.read_with(cx, |view, _| view.early.is_empty()));
     }
 
+    /// The object that shows the file at `path`. A folder lists its files in any order.
+    fn object_at(workspace: &Workspace, path: &Path) -> ObjectId {
+        let is_it = |id: &ObjectId| (workspace.locator(*id)).is_some_and(|at| at.as_path() == path);
+        let mut objects = workspace.scene().objects().iter().map(|object| object.id);
+        objects.find(is_it).unwrap()
+    }
+
     /// What is saved about the picture at `path`: its object and its size.
     fn saved_shape(
         view: &Entity<WorkspaceView>,
@@ -2175,8 +2194,10 @@ pub mod tests {
             view.previews.recheck();
             view.canvas.look_from(unseen.0.bounds.origin, 1.0);
             cx.notify();
-            let objects = view.workspace.scene().objects().iter();
-            objects.last().unwrap().payload.shown()
+            let objects = view.workspace.scene().objects();
+            let id = object_at(&view.workspace, &last);
+            let shown = objects.iter().find(|object| object.id == id).unwrap();
+            shown.payload.shown()
         });
         settle(&view, cx);
         let is_there = view.read_with(cx, |view, _| view.previews.source(shown).is_some());
@@ -2240,7 +2261,7 @@ pub mod tests {
             let shown = view.update(cx, |view, cx| {
                 view.canvas.look_from(unseen.0.bounds.origin, 1.0);
                 cx.notify();
-                view.workspace.scene().objects().last().unwrap().id
+                object_at(&view.workspace, &last)
             });
             settle(&view, cx);
             let pixels = view.read_with(cx, |view, _| view.pixels(shown));
@@ -2265,6 +2286,115 @@ pub mod tests {
             let expected = f64::from(expected.0) / f64::from(expected.1);
             assert!((shape - expected).abs() < 1e-6, "{shape}");
         }
+    }
+
+    /// The size belongs to the file, and not to the way that an object shows it.
+    #[gpui::test]
+    fn a_picture_that_was_turned_while_its_disk_was_in_doubt_is_learned_afterwards(
+        cx: &mut TestAppContext,
+    ) {
+        for is_turned in [false, true] {
+            let place = Fixture::new(0);
+            let media = place.0.join("media");
+            fs::create_dir(&media).unwrap();
+            let last = media.join("z.png");
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+            fs::copy(source.join("../public/fixtures/mock-image.png"), &last).unwrap();
+            let others = |longer: usize| {
+                for index in 0..600 {
+                    let path = media.join(format!("{index:03}.txt"));
+                    fs::write(path, "x".repeat(index + longer)).unwrap();
+                }
+            };
+            others(1);
+            let (view, cx) = open_view(Some(media.clone()), cx);
+            settle(&view, cx);
+            others(1_001);
+            look_again(&view, cx);
+            cx.simulate_prompt_answer("Not Now");
+            cx.run_until_parked();
+            let unseen = saved_shape(&view, &last, cx);
+            assert_eq!((unseen.0.settled, unseen.1), (false, None));
+            view.update(cx, |view, cx| {
+                view.canvas.look_from(unseen.0.bounds.origin, 1.0);
+                cx.notify();
+            });
+            settle(&view, cx);
+            if is_turned {
+                view.update(cx, |view, cx| {
+                    let id = object_at(&view.workspace, &last);
+                    view.canvas.select([id].into_iter().collect());
+                    view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+                });
+                settle(&view, cx);
+            }
+            assert!(view.read_with(cx, |view, _| !view.early.is_empty()));
+
+            others(1);
+            view.update(cx, |view, cx| {
+                // The picture is checked after the survey has ended.
+                view.previews.recheck();
+                view.survey(view.workspace.known(), cx);
+                while matches!(view.workspace.ingestion(), Ingestion::Running(_)) {
+                    view.ingest(cx);
+                }
+                assert_eq!(view.workspace.doubts(), None);
+            });
+            settle(&view, cx);
+            let (object, pixels) = saved_shape(&view, &last, cx);
+            let found = (object.settled, pixels);
+            assert_eq!(found, (true, Some((640, 360))), "turned: {is_turned}");
+            assert_eq!(object.bounds.width < object.bounds.height, is_turned);
+            assert!(view.read_with(cx, |view, _| view.early.is_empty()));
+        }
+    }
+
+    /// One question names one disk with what is held there. The other gets its own.
+    #[gpui::test]
+    fn a_disk_that_the_question_did_not_name_is_asked_about_afterwards(cx: &mut TestAppContext) {
+        let place = Fixture::new(3);
+        let (view, cx) = open_view(Some(place.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            let mut findings = Vec::new();
+            for (index, known) in view.workspace.known().into_iter().enumerate() {
+                let mut found = survey::look(known.locator.as_path()).unwrap();
+                found.file_key.as_mut().unwrap().volume = index as u64;
+                found.revision.as_mut().unwrap().modified_ns += 1;
+                findings.push(match index {
+                    0 => Finding::Doubtful(known.id, found),
+                    _ => Finding::Likely(known.id, found),
+                });
+            }
+            let mut discovery = Discovery::default();
+            let generation = discovery.start(place.0.clone(), DISCOVERY_LIMITS).unwrap();
+            discovery.stop();
+            view.workspace.resume(generation);
+            let batch = discovery::Batch {
+                generation,
+                observations: Vec::new(),
+                progress: Progress::default(),
+                findings,
+                volumes: Vec::new(),
+                flushed_at: Instant::now(),
+                end: Some(ScanEnd::Exhausted),
+                folders: Vec::new(),
+            };
+            view.workspace.apply(batch).unwrap();
+            view.surveyed(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let agree = |question: &str, cx: &mut VisualTestContext| {
+            assert_eq!(cx.pending_prompt().expect("a question").0, question);
+            cx.simulate_prompt_answer("Use These Files");
+            cx.run_until_parked();
+        };
+        agree("1 file is not the one that was saved", cx);
+        let both = "2 saved files are on a disk that may not be the right one";
+        agree(both, cx);
+        assert!(!cx.has_pending_prompt());
+        assert!(view.read_with(cx, |view, _| view.workspace.doubts().is_none()));
     }
 
     #[gpui::test]

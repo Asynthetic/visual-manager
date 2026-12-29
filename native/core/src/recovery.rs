@@ -10,7 +10,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io,
+    io, iter,
     path::{Path, PathBuf},
     sync::mpsc::channel,
     thread,
@@ -54,6 +54,8 @@ pub struct Recovery {
     session: String,
     /// The copy that this session has written.
     current: Option<PathBuf>,
+    /// Copies that it has left, with the version of a file that has the same work.
+    left: Vec<(PathBuf, Origin)>,
 }
 
 /// A copy that an earlier session left behind.
@@ -79,6 +81,7 @@ impl Recovery {
             _lock: lock,
             session,
             current: None,
+            left: Vec::new(),
         };
         let now = SystemTime::now();
         for copy in recovery.ended() {
@@ -134,9 +137,21 @@ impl Recovery {
         }
     }
 
-    /// Leaves the copy of this session to the next one, whatever this one does.
-    pub fn leave(&mut self) {
-        self.current = None;
+    /// Leaves the copy of this session to the next one, whatever this one does. Only if
+    /// its work was saved as a version of a file, that can [supersede](Self::supersede)
+    /// it.
+    pub fn leave(&mut self, saved_as: Option<Origin>) {
+        // Nobody could recognize a version that is not known.
+        let saved_as = saved_as.filter(|origin| origin.revision.is_some());
+        self.left.extend(self.current.take().zip(saved_as));
+    }
+
+    /// Removes the copies that were left with the work of this version of a file,
+    /// because work that was based on it is safe now.
+    pub fn supersede(&mut self, base: &Origin) {
+        for (copy, _) in self.left.extract_if(.., |(_, saved_as)| saved_as == base) {
+            let _ = fs::remove_file(copy);
+        }
     }
 
     /// Copies of sessions that have ended, newest first.
@@ -172,7 +187,7 @@ impl Recovery {
         if session == self.session {
             return false;
         }
-        match File::open(self.folder.join(session).with_extension(LOCK)) {
+        match store::open_to_lock(&self.folder.join(session).with_extension(LOCK)) {
             Ok(lock) => lock.try_lock().is_ok(),
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         }
@@ -232,23 +247,31 @@ fn sift(
     if thread.spawn(compare).is_err() {
         return copies;
     }
-    let mut unsaved = 0;
-    let is_needed = |copy: &Abandoned| {
+    let in_time = || {
         let left = deadline.saturating_duration_since(Instant::now());
-        match answers.recv_timeout(left) {
-            Ok(false) if unsaved < MOST_ABANDONED => {
-                unsaved += 1;
-                true
-            }
-            Ok(_) => {
-                forget(copy);
-                false
-            }
-            Err(_) => true,
-        }
+        answers.recv_timeout(left).ok()
     };
-    let mut copies = copies;
-    copies.retain(is_needed);
+    keep_needed(copies, iter::from_fn(in_time))
+}
+
+/// The answers say of one copy after the other whether it is saved, until the time is
+/// over.
+fn keep_needed(mut copies: Vec<Abandoned>, answers: impl Iterator<Item = bool>) -> Vec<Abandoned> {
+    // Nothing after the first one that is missing: it may still come, and would then be
+    // taken for the answer about the next copy.
+    let mut answers = answers.fuse();
+    let mut unsaved = 0;
+    copies.retain(|copy| match answers.next() {
+        Some(false) if unsaved < MOST_ABANDONED => {
+            unsaved += 1;
+            true
+        }
+        Some(_) => {
+            forget(copy);
+            false
+        }
+        None => true,
+    });
     copies
 }
 
@@ -328,20 +351,22 @@ fn create_private(folder: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::UsesLocks;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
-    struct Folder(PathBuf);
+    struct Folder(PathBuf, #[allow(dead_code)] UsesLocks);
 
     impl Folder {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            Self(std::env::temp_dir().join(format!(
+            let path = std::env::temp_dir().join(format!(
                 "vm-recovery-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
-            )))
+            ));
+            Self(path, UsesLocks::new())
         }
 
         fn open(&self) -> Recovery {
@@ -530,7 +555,7 @@ mod tests {
         let mut session = folder.open();
         let mut document = Document::new();
         session.write(document.clone(), None).unwrap();
-        session.leave();
+        session.leave(None);
         let left = document.clone();
         document.next_key = 7;
         session.write(document.clone(), None).unwrap();
@@ -546,6 +571,34 @@ mod tests {
         let copies = folder.open().abandoned();
         assert_eq!(copies.len(), 1);
         assert_eq!(read(&copies[0]).unwrap().0, left);
+    }
+
+    #[test]
+    fn only_the_same_version_of_a_file_supersedes_a_copy() {
+        let folder = Folder::new();
+        let mut session = folder.open();
+        let unknown = Origin {
+            revision: None,
+            ..origin()
+        };
+        let elsewhere = Origin {
+            path: "/somewhere/b.vmanager".into(),
+            ..origin()
+        };
+        for saved_as in [None, Some(unknown.clone()), Some(origin())] {
+            session.write(Document::new(), None).unwrap();
+            session.leave(saved_as);
+        }
+        // The present one is not one that was left.
+        session.write(Document::new(), Some(&origin())).unwrap();
+        for base in [&unknown, &elsewhere] {
+            session.supersede(base);
+            assert_eq!(folder.count(), 1 + 4);
+        }
+        session.supersede(&origin());
+        assert_eq!(folder.count(), 1 + 3);
+        session.discard();
+        assert_eq!(folder.count(), 1 + 2);
     }
 
     /// A document with one file of a folder that does not exist, and where it is saved.
@@ -653,6 +706,20 @@ mod tests {
         assert_eq!(folder.open().abandoned(), copies, "none is removed");
         drop(answer); // The disk answers after all.
         assert_eq!(count.iter().count(), 1, "nothing else is compared then");
+    }
+
+    /// It is the answer for the copy whose time was over, and not for the next one.
+    #[test]
+    fn an_answer_that_comes_too_late_does_not_count_for_another_copy() {
+        let folder = Folder::new();
+        for index in 0..4 {
+            folder.abandon(Document::new(), None, Duration::from_secs(index));
+        }
+        let copies = folder.open().abandoned();
+        let mut answers = [Some(true), None, Some(true), Some(true)].into_iter();
+        let left = keep_needed(copies.clone(), iter::from_fn(|| answers.next()?));
+        assert_eq!(left, copies[1..]);
+        assert_eq!(folder.open().abandoned(), left, "only the first is removed");
     }
 
     #[test]

@@ -224,6 +224,7 @@ fn a_card_with_equal_names_sizes_and_times_is_held() {
         let doubts = Doubts {
             files: COUNT,
             new: 0,
+            fitting: 0,
             place: folder.card(),
             is_split: false,
             is_all_new: false,
@@ -304,6 +305,7 @@ fn a_card_with_other_names_adds_nothing_until_the_user_agrees() {
     let doubts = Doubts {
         files: 0,
         new: 59,
+        fitting: 0,
         place: folder.card(),
         is_split: false,
         is_all_new: true,
@@ -485,7 +487,7 @@ fn accepting_brings_nothing_back_that_only_an_earlier_survey_has_found() {
 }
 
 #[test]
-fn a_fitting_file_is_unconfirmed_until_nothing_on_its_disk_can_be_in_doubt() {
+fn a_fitting_file_on_a_disk_in_doubt_is_unconfirmed_until_the_user_agrees() {
     let folder = Folder::new();
     let document = partly_equal(&folder);
     let (mut workspace, _) = reopen(&document);
@@ -515,7 +517,11 @@ fn a_fitting_file_is_unconfirmed_until_nothing_on_its_disk_can_be_in_doubt() {
         workspace.is_unconfirmed(asset)
     };
     assert!(look(vec![Finding::Likely(asset, found)], None));
-    assert!(!look(Vec::new(), Some(ScanEnd::Exhausted)));
+    // Nothing did, but the survey has not said either that the disk is the right one.
+    assert!(look(Vec::new(), Some(ScanEnd::Exhausted)));
+    assert_eq!(workspace.doubts().unwrap().fitting, 1);
+    workspace.accept();
+    assert!(!workspace.is_unconfirmed(asset));
     assert_eq!(workspace.doubts(), None);
 }
 
@@ -568,14 +574,41 @@ fn files_that_differ_in_a_partly_equal_copy_are_held() {
         let (who, hour) = if is_equal { (1, 0) } else { (2, 5) };
         photo(&folder.card(), index, who, hour);
     }
-    photo(&folder.card(), 100, 1, 0);
     let number = |folder: &Path| survey::look(&path(folder, 0)).unwrap().file_key;
     assert_ne!(number(&away), number(&folder.card()));
-    let (workspace, applied) = reopen(&document);
-    assert_eq!(applied.added.len(), 1, "it is a copy with a new photo");
-    assert_eq!(found_and_held(&workspace), (25 + 1, 15));
-    // The files that fit are no evidence for as long as the others are in doubt.
-    assert!(workspace.unsampled().is_empty());
+    // More new ones than known ones that fit, so that they could speak for the disk.
+    for index in 100..130 {
+        photo(&folder.card(), index, 2, 9);
+    }
+    let (mut workspace, applied) = reopen(&document);
+    let is_as_before = |workspace: &Workspace| {
+        assert_eq!(found_and_held(workspace), (25, 15));
+        assert_eq!((workspace.left_out(), workspace.unconfirmed()), (30, 25));
+        // Files that fit are no evidence for as long as the others are in doubt.
+        assert!(workspace.unsampled().is_empty());
+        let saved = snapshot(workspace);
+        let mut both = saved.assets.iter().zip(&document.assets);
+        assert!(both.all(|(now, before)| now.revision == before.revision));
+        saved
+    };
+    assert_eq!(applied.added.len(), 0);
+    is_as_before(&workspace);
+    // Without an answer, neither looking again nor opening again changes anything.
+    survey(&mut workspace);
+    let saved = is_as_before(&workspace);
+    is_as_before(&reopen(&saved).0);
+
+    workspace.accept();
+    assert_eq!(found_and_held(&workspace), (40 + 30, 0));
+    assert_eq!((workspace.left_out(), workspace.unconfirmed()), (0, 0));
+
+    folder.take_out("wrong");
+    folder.put_in(&away);
+    let (workspace, _) = reopen(&saved);
+    assert_eq!(
+        (found_and_held(&workspace), workspace.doubts()),
+        ((40, 0), None)
+    );
 }
 
 #[test]
@@ -606,6 +639,58 @@ fn one_photo_changed_with_its_time_kept_holds_only_itself() {
     // An edit beside it is still one.
     write(&folder.card(), 1, 200_000, 9);
     assert_eq!(found_and_held(&reopen(&document).0), (63, 1));
+}
+
+/// Its old contents must not speak against it for ever.
+#[test]
+fn agreeing_to_a_photo_changed_with_its_time_kept_ends_the_question() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let document = saved(&folder.card(), true);
+    photo(&folder.card(), 0, 9, 0);
+    let (mut workspace, _) = reopen(&document);
+    assert_eq!(workspace.doubts().unwrap().files, 1);
+    workspace.accept();
+    let (workspace, _) = reopen(&snapshot(&workspace));
+    assert_eq!(
+        (found_and_held(&workspace), workspace.doubts()),
+        ((COUNT, 0), None)
+    );
+}
+
+/// Agreeing says that this is the right disk, so what was renamed there is found.
+#[test]
+fn agreeing_finds_photos_that_were_renamed_beside_several_edits() {
+    let folder = Folder::new();
+    if !is_exact(&folder.0) {
+        return; // Its numbers may change at any time.
+    }
+    card(&folder.card(), 1, 0);
+    let mut document = saved(&folder.card(), true);
+    for asset in &mut document.assets {
+        asset.flagged = true;
+    }
+    for index in 0..25 {
+        write(&folder.card(), index, 200_000 + 2 * index, 9);
+    }
+    fs::rename(path(&folder.card(), 39), path(&folder.card(), 139)).unwrap();
+    photo(&folder.card(), 200, 1, 9);
+    let (mut workspace, applied) = reopen(&document);
+    assert_eq!(applied.added.len(), 0);
+    let doubts = workspace.doubts().unwrap();
+    assert_eq!((doubts.files, doubts.new), (25, 2));
+
+    let applied = workspace.accept();
+    assert_eq!(applied.added.len(), 1);
+    let locators: Vec<_> = workspace.catalog().iter().collect();
+    assert_eq!(locators.len(), COUNT + 1);
+    let new_name = path(&folder.card(), 139);
+    let renamed = locators
+        .iter()
+        .find(|(_, it)| it.locator.as_path() == new_name);
+    assert!(workspace.is_flagged(renamed.unwrap().0));
+    assert_eq!(found_and_held(&workspace), (COUNT + 1, 0));
+    assert_eq!(reopen(&snapshot(&workspace)).0.doubts(), None);
 }
 
 #[test]
@@ -812,6 +897,14 @@ fn a_file_that_every_card_has_does_not_let_another_one_in() {
         let doubts = workspace.doubts().unwrap();
         assert_eq!((doubts.files, doubts.new), (colliding, 61));
         assert!(!doubts.is_all_new, "some are there");
+        // Its picture must not shape the canvas either.
+        let is_there = |id: &AssetId| workspace.presence(*id) == Some(Presence::Found);
+        let mut there = workspace
+            .catalog()
+            .iter()
+            .map(|(id, _)| id)
+            .filter(is_there);
+        assert!(there.all(|id| workspace.is_unconfirmed(id)));
         // Saving does not make the common file one of this card.
         let after = snapshot(&workspace);
         assert_eq!(after.assets, document.assets);
@@ -827,7 +920,7 @@ fn a_file_that_every_card_has_does_not_let_another_one_in() {
     }
 }
 
-/// There is nothing to ask about yet, and nothing to learn either.
+/// Nothing is learned from it, and the user is asked even before anything else is there.
 #[test]
 fn a_card_with_nothing_but_a_common_file_is_not_taken_for_the_right_one() {
     let folder = Folder::new();
@@ -841,10 +934,16 @@ fn a_card_with_nothing_but_a_common_file_is_not_taken_for_the_right_one() {
     fs::create_dir(folder.card().join("A")).unwrap();
     index_file(&folder.card().join("A"), 0, 500);
     let (workspace, _) = reopen(&document);
-    assert_eq!(
-        (found_and_held(&workspace), workspace.doubts()),
-        ((1, 0), None)
-    );
+    assert_eq!(found_and_held(&workspace), (1, 0));
+    let doubts = Doubts {
+        files: 0,
+        new: 0,
+        fitting: 1,
+        place: folder.card().join("A"),
+        is_split: false,
+        is_all_new: false,
+    };
+    assert_eq!(workspace.doubts(), Some(doubts));
     let after = snapshot(&workspace);
     assert_eq!(after.assets, document.assets);
     // Then photos are taken with it.
@@ -889,6 +988,100 @@ fn a_small_part_of_a_copy_without_its_times_is_asked_about_once() {
     photo(&folder.card(), 101, 1, 9);
     let (workspace, applied) = reopen(&snapshot(&workspace));
     assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+}
+
+/// Nothing is held and nothing is new, but the times of the copy have to be agreed to.
+/// Without them, none of its files could be found under another name.
+#[test]
+fn a_small_part_of_a_copy_keeps_its_flags_when_it_is_renamed_after_agreeing() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let mut document = saved(&folder.card(), true);
+    for asset in &mut document.assets {
+        asset.flagged = true;
+    }
+    folder.take_out("away");
+    fs::create_dir(folder.card()).unwrap();
+    for index in 0..4 {
+        photo(&folder.card(), index, 1, 9);
+    }
+    // As long as nobody agrees, the evidence stays and the question returns.
+    for _ in 0..2 {
+        let (mut workspace, _) = reopen(&document);
+        assert_eq!(found_and_held(&workspace), (4, 0));
+        assert_eq!(workspace.doubts().unwrap().fitting, 4);
+        sample(&mut workspace);
+        let after = snapshot(&workspace);
+        assert_eq!(after.assets, document.assets);
+        assert_eq!(after.contents, document.contents);
+    }
+    let (mut workspace, _) = reopen(&document);
+    let state = workspace.state();
+    assert_eq!(workspace.accept(), Applied::default());
+    assert_ne!(workspace.state(), state, "has to be saved");
+    assert_eq!(workspace.doubts(), None);
+
+    let (from, to) = (path(&folder.card(), 1), path(&folder.card(), 500));
+    fs::rename(from, &to).unwrap();
+    let (workspace, applied) = reopen(&snapshot(&workspace));
+    assert_eq!((applied.added.len(), workspace.doubts()), (0, None));
+    let mut assets = workspace.catalog().iter();
+    let renamed = assets.find(|(_, asset)| asset.locator.as_path() == to);
+    assert!(workspace.is_flagged(renamed.unwrap().0));
+}
+
+/// The question names the disk with the files that are held, and not the other one.
+#[test]
+fn accepting_takes_no_file_on_a_disk_that_the_question_did_not_name() {
+    let folder = Folder::new();
+    let mut workspace = Workspace::default();
+    workspace.restore(few(&folder, 3));
+    let mut discovery = Discovery::default();
+    let generation = discovery.start(folder.card(), LIMITS).unwrap();
+    discovery.stop();
+    workspace.resume(generation);
+    let ids: Vec<_> = workspace.catalog().iter().map(|(id, _)| id).collect();
+    let later = |index: usize, volume| {
+        let mut found = survey::look(&path(&folder.card(), index)).unwrap();
+        found.revision.as_mut().unwrap().modified_ns += 1;
+        found.file_key.as_mut().unwrap().volume = volume;
+        found
+    };
+    let findings = vec![
+        Finding::Doubtful(ids[0], later(0, 1)),
+        Finding::Likely(ids[1], later(1, 1)),
+        Finding::Likely(ids[2], later(2, 2)),
+    ];
+    let batch = Batch {
+        generation,
+        observations: Vec::new(),
+        progress: Progress::default(),
+        findings,
+        volumes: Vec::new(),
+        folders: Vec::new(),
+        flushed_at: Instant::now(),
+        end: Some(ScanEnd::Exhausted),
+    };
+    workspace.apply(batch).unwrap();
+    let doubts = workspace.doubts().unwrap();
+    assert_eq!((doubts.files, doubts.is_split), (1, false));
+    let before = snapshot(&workspace).assets;
+    let taken = |workspace: &Workspace| {
+        let now = snapshot(workspace).assets;
+        let pairs = now.iter().zip(&before);
+        pairs
+            .map(|(now, old)| now.revision != old.revision)
+            .collect::<Vec<_>>()
+    };
+    workspace.accept();
+    assert_eq!(taken(&workspace), [true, true, false]);
+    // That one is a question of its own.
+    let doubts = workspace.doubts().unwrap();
+    assert_eq!((doubts.files, doubts.new, doubts.fitting), (0, 0, 1));
+    assert!(workspace.is_unconfirmed(ids[2]));
+    workspace.accept();
+    assert_eq!(taken(&workspace), [true, true, true]);
+    assert_eq!(workspace.doubts(), None);
 }
 
 #[test]
@@ -1059,9 +1252,11 @@ fn doubts_name_the_disk_that_holds_the_most_and_say_if_there_are_others() {
     assert_eq!(place(found), named("/none/one", true));
     let found = doubts_of(&[one, two, two], &[], &[]);
     assert_eq!(place(found), named("/none/two", true));
-    // New files elsewhere do not matter as long as known ones are held.
-    let found = doubts_of(&[one], &[two], &[two, two]);
+    // The answer lets the new files in, too, so their disk is another place.
+    let found = doubts_of(&[one], &[two], &[one, one]);
     assert_eq!(place(found), named("/none/one", false));
+    let found = doubts_of(&[one], &[two], &[two, two]);
+    assert_eq!(place(found), named("/none/one", true));
 }
 
 /// A disk inside the folder, for example. The rest of the folder is as it was.
@@ -1340,7 +1535,8 @@ fn photos_taken_with_a_card_that_may_be_another_one_are_held_while_open() {
     fs::create_dir(folder.card().join("A")).unwrap();
     index_file(&folder.card().join("A"), 0, 500);
     let (mut workspace, _) = reopen(&document);
-    assert_eq!(workspace.doubts(), None);
+    let doubts = workspace.doubts().unwrap();
+    assert_eq!((doubts.files, doubts.new, doubts.fitting), (0, 0, 1));
     let new: Vec<_> = (COUNT..COUNT + 5)
         .map(|index| {
             photo(&folder.card(), index, 2, 501);
