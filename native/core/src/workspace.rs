@@ -558,7 +558,7 @@ impl Workspace {
 
     /// Whether the last look at everything has held anything back, or found files that fit
     /// on a disk that may be another one.
-    fn is_in_doubt(&self) -> bool {
+    pub fn is_in_doubt(&self) -> bool {
         !(self.doubtful.is_empty() && self.strangers.is_empty() && self.unconfirmed.is_empty())
     }
 

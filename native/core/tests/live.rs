@@ -285,6 +285,20 @@ fn a_file_that_looks_as_before_is_named_and_nothing_else() {
     assert!(seen.is_done());
 }
 
+/// Or its preview would be asked about twice.
+#[test]
+fn a_file_that_has_changed_is_told_once() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut workspace = open(&folder.root());
+    folder.write("a", "longer than before");
+    fs::remove_file(folder.at("b")).unwrap();
+    let question = ask(&workspace, files(&folder, &["a", "b"])).unwrap();
+    let mut seen = look(question);
+    let [a, b] = ["a", "b"].map(|name| asset(&workspace, &folder.at(name)));
+    assert_eq!(seen.named, [b], "nothing is there to be changed");
+    assert_eq!(workspace.reconcile(&mut seen, 10).unwrap().changed, [a]);
+}
+
 #[test]
 fn a_missing_file_keeps_its_place_and_comes_back() {
     let folder = Folder::new(&["a", "b"]);

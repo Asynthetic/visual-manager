@@ -354,7 +354,8 @@ pub struct Seen {
     pub(crate) looked_at: HashSet<AssetId>,
     /// What it answers, in case it comes too late.
     pub pass: Pass,
-    /// Known files that something was reported about, whether they look different or not.
+    /// Known files that something was reported about, although it is not known what: they
+    /// look as before, or they are gone.
     pub named: Vec<AssetId>,
     /// New files to look at again later.
     pub unfinished: Vec<Entry>,
@@ -508,7 +509,7 @@ pub fn look(
         }
     }
     let is_named = |known: &&Known| entries.contains(known.locator.as_path());
-    let named = known.iter().filter(is_named).map(|it| it.id).collect();
+    let mut named: Vec<_> = known.iter().filter(is_named).map(|it| it.id).collect();
     let revisions: HashMap<_, _> = known.iter().map(|it| (it.id, it.revision)).collect();
     looks += match scope {
         Scope::Part => known.len(),
@@ -525,6 +526,11 @@ pub fn look(
             Finding::Absent(id, _, absence) => away.get(id) != Some(&Presence::Absent(*absence)),
             _ => true,
         });
+        // These are reported as changed when they are taken over.
+        let is_there = |finding: &&Finding| !matches!(finding, Finding::Absent(..));
+        let changed = findings.iter().filter(is_there).filter_map(Finding::asset);
+        let changed: HashSet<_> = changed.collect();
+        named.retain(|asset| !changed.contains(asset));
     }
     let mut seen = Seen {
         stamp,
