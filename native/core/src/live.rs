@@ -698,13 +698,13 @@ pub fn look(
     // Files that no folder has listed were read just now.
     places.ask_again();
     let mut stamp = Some(stamp);
+    let changed = |finding: &Finding| match finding {
+        Finding::Present(id, now) | Finding::Renamed(id, _, now) => {
+            (revisions.get(id) != Some(&now.revision)).then(|| now.clone())
+        }
+        _ => None,
+    };
     if scope == Scope::Part {
-        let changed = |finding: &Finding| match finding {
-            Finding::Present(id, now) | Finding::Renamed(id, _, now) => {
-                (revisions.get(id) != Some(&now.revision)).then(|| now.clone())
-            }
-            _ => None,
-        };
         let is_unjudged = |finding: &Finding| {
             let path = match finding {
                 Finding::Renamed(_, before, _) => before.as_path(),
@@ -721,19 +721,20 @@ pub fn look(
         {
             (stamp, findings, new) = (None, Vec::new(), Vec::new());
         }
-        // One that came and went meanwhile has left nothing but this, so it says nothing about
-        // its disk. That it went is reported. Without a revision it replaces nothing.
-        let is_gone = |finding: &mut Finding| {
-            let volume = |it: &Observation| it.file_key.map(|key| key.volume);
-            changed(finding).is_some_and(|now| {
-                now.revision.is_some()
-                    && !survey::look(now.locator.as_path())
-                        .is_ok_and(|it| volume(&it) == volume(&now))
-            })
-        };
-        if findings.extract_if(.., is_gone).count() > 0 {
-            looked_in.clear();
-        }
+    }
+    // One that came and went meanwhile has left nothing but this, so it says nothing about
+    // its disk. That it went is reported. Without a revision it replaces nothing.
+    let is_gone = |finding: &mut Finding| {
+        let volume = |it: &Observation| it.file_key.map(|key| key.volume);
+        changed(finding).is_some_and(|now| {
+            now.revision.is_some()
+                && !survey::look(now.locator.as_path()).is_ok_and(|it| volume(&it) == volume(&now))
+        })
+    };
+    if findings.extract_if(.., is_gone).count() > 0 {
+        looked_in.clear();
+    }
+    if scope == Scope::Part {
         findings.retain(|finding| match finding {
             Finding::Present(id, now) => {
                 away.contains_key(id) || revisions.get(id) != Some(&now.revision)
