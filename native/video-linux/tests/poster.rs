@@ -392,6 +392,15 @@ fn a_file_that_was_cut_off_shows_what_is_there() {
     let whole = fs::read(fixture("count-h264-1080p30.mp4")).unwrap();
     let copy = Copy::with("half.mp4", &whole[..whole.len() / 2]);
     assert!(poster(&copy.0, 256).is_ok());
+    // The table counts all frames, also if it has one size for them and most are gone.
+    let mut same = fs::read(fixture("count-h264-1080p30.mp4")).unwrap();
+    let (at, _) = find_box(&same, b"stsz");
+    let first: [u8; 4] = *same[at + 20..].first_chunk().unwrap();
+    same[at + 12..at + 16].copy_from_slice(&first);
+    let copy = Copy::with("same-size.mp4", &same[..same.len() / 2]);
+    let frames = 60 * u32::from_be_bytes(first) as usize;
+    assert!(frames > same.len() / 2, "{frames}");
+    assert!(poster(&copy.0, 256).is_ok());
 }
 
 #[test]

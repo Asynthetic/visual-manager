@@ -21,9 +21,12 @@ pub type Patch = (u64, [u8; 4]);
 /// Most boxes or elements to look at. Usual files have less than a hundred.
 const MAX_PARTS: u32 = 10_000;
 /// Most frames that may share one size. Others cost four bytes each in the file, but
-/// these are only a number, and tables are made for it. They have to fit into the
-/// file as well.
+/// these are only a number, and tables are made for it.
 const MAX_EQUAL: u32 = 1 << 20;
+/// Of those, how many any file may claim. The tables for them take a few MiB. For more,
+/// the file has to be as large as a list of their sizes would be. It need not have the
+/// frames themselves, because it can be the start of a film.
+const FREE_EQUAL: u32 = 20_000;
 /// Most bytes that describe the frames of a track. Usual are less than a thousand.
 const MAX_DESCRIPTION: u64 = 512 << 10;
 
@@ -255,7 +258,8 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
                     // Zero if each frame has a size of its own.
                     let each = u64::from(self.number(atom.body + 4)?);
                     let count = self.number(atom.body + 8)?;
-                    let is_too_much = count > MAX_EQUAL || each * u64::from(count) > self.size;
+                    let is_too_much =
+                        count > MAX_EQUAL || count > FREE_EQUAL && 4 * u64::from(count) > self.size;
                     if each != 0 && is_too_much {
                         track.problem = Some(MediaError::Corrupt);
                     }
