@@ -104,6 +104,7 @@ fn a_poster_skips_the_black_start_and_keeps_the_colors() {
         "av1.mkv",
         "vp9.mkv",
         "fragmented.mp4",
+        "listed-sound.mp4",
         "late.mkv",
         "late.mp4",
     ] {
@@ -270,6 +271,7 @@ fn failures_are_told_apart() {
     let whole = fs::read(fixture("h264.mp4")).unwrap();
     let matroska = fs::read(fixture("h264.mkv")).unwrap();
     let (moov, _) = find_box(&whole, b"moov");
+    let packed = [&whole[..moov], b"\0\0\0\x10moov\0\0\0\x08cmov"].concat();
     for (name, bytes, expected) in [
         ("text.mkv", &text[..], unsupported),
         ("text.mp4", text, corrupt),
@@ -277,6 +279,7 @@ fn failures_are_told_apart() {
         ("empty.mov", b"", corrupt),
         ("without-index.mp4", &whole[..moov], corrupt),
         ("start-only.mkv", &matroska[..40], corrupt),
+        ("packed-index.mov", &packed, unsupported),
         (
             "spoiled.mp4",
             &fs::read(fixture("spoiled.mp4")).unwrap(),
@@ -519,7 +522,9 @@ fn tell_about_a_file() {
     println!("{:?}", video::probe(&path, &cancelled));
     println!("{:?}", poster(&path, 64).map(|_| ()));
     let status = fs::read_to_string("/proc/self/status").unwrap();
-    let peaks = status.lines().filter(|line| line.starts_with("VmPeak"));
+    // Of what was asked for, and of what was used.
+    let is_peak = |line: &&str| line.starts_with("VmPeak") || line.starts_with("VmHWM");
+    let peaks = status.lines().filter(is_peak);
     peaks.for_each(|line| println!("{line}"));
 }
 
@@ -548,6 +553,16 @@ fn the_place_where_a_video_was_taken_goes_nowhere() {
     assert!(!text.contains("48.8") && !text.contains("2.29"), "{text}");
 }
 
+/// What `tell_about_a_file` says, and its peak in MiB of `VmPeak` or `VmHWM`.
+fn peak(path: &Path, kind: &str) -> (u64, String) {
+    let output = support::alone("tell_about_a_file", path);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{text}");
+    let peak = text.lines().find_map(|line| line.strip_prefix(kind));
+    let kib = peak.unwrap().trim_matches([':', ' ', '\t', 'k', 'B']);
+    (kib.parse::<u64>().unwrap() >> 10, text)
+}
+
 #[test]
 fn an_index_that_claims_millions_of_frames_does_not_get_their_memory() {
     let mut bytes = fs::read(fixture("h264.mp4")).unwrap();
@@ -555,26 +570,144 @@ fn an_index_that_claims_millions_of_frames_does_not_get_their_memory() {
     // One size for all, and how many there are.
     bytes[at + 12..at + 16].copy_from_slice(&1_u32.to_be_bytes());
     bytes[at + 16..at + 20].copy_from_slice(&80_000_000_u32.to_be_bytes());
-    let peak = |path: &Path| {
-        let output = support::alone("tell_about_a_file", path);
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(output.status.success(), "{text}");
-        let peak = text.lines().find_map(|line| line.strip_prefix("VmPeak:"));
-        let kib: u64 = peak
-            .unwrap()
-            .trim()
-            .trim_end_matches(" kB")
-            .parse()
-            .unwrap();
-        (kib >> 10, text)
-    };
     let copy = Copy::with("claims.mp4", &bytes);
-    let (claimed, text) = peak(&copy.0);
+    let (claimed, text) = peak(&copy.0, "VmPeak");
     assert!(text.contains("Err(Corrupt)"), "{text}");
-    let (usual, _) = peak(&fixture("h264.mp4"));
+    // Few enough, but far more than fit into the file.
+    let (at, _) = find_box(&bytes, b"stsz");
+    bytes[at + 12..at + 16].copy_from_slice(&750_u32.to_be_bytes());
+    bytes[at + 16..at + 20].copy_from_slice(&1_000_000_u32.to_be_bytes());
+    let shorter = Copy::with("claims-less.mp4", &bytes);
+    let corrupt = Some(MediaError::Corrupt);
+    assert_eq!(poster(&shorter.0, 64).err(), corrupt);
+    let (usual, _) = peak(&fixture("h264.mp4"), "VmPeak");
     // The index would take 1,831 MiB, which is less than what
     // FFmpeg allows by itself.
     assert!(claimed < usual + 512, "{claimed} MiB instead of {usual}");
+}
+
+/// The first track of a film with another number, and an index of ten million frames
+/// if it `claims` them.
+fn track(film: &[u8], id: u32, claims: bool) -> Vec<u8> {
+    let (at, length) = find_box(film, b"trak");
+    let mut track = film[at..at + length].to_vec();
+    let (at, _) = find_box(&track, b"tkhd");
+    track[at + 20..at + 24].copy_from_slice(&id.to_be_bytes());
+    if claims {
+        // All of one size, in one piece and with one duration.
+        for (kind, at, number) in [
+            (b"stsz", 12, 1),
+            (b"stsz", 16, 10_000_000),
+            (b"stsc", 20, 10_000_000),
+            (b"stts", 16, 10_000_000_u32),
+        ] {
+            let at = find_box(&track, kind).0 + at;
+            track[at..at + 4].copy_from_slice(&number.to_be_bytes());
+        }
+    }
+    track
+}
+
+#[test]
+fn many_tracks_do_not_add_up() {
+    let film = fs::read(fixture("h264.mp4")).unwrap();
+    let tracks: Vec<u8> = (2..10).flat_map(|id| track(&film, id, true)).collect();
+    let mut inside = film.clone();
+    grow_boxes(&mut inside, &[b"moov"], &tracks);
+    // FFmpeg takes them there as well.
+    let behind = [&film[..], &tracks].concat();
+    let nested = ((tracks.len() + 8) as u32).to_be_bytes();
+    let nested = [&nested[..], b"moov", &tracks].concat();
+    let mut twice = film.clone();
+    grow_boxes(&mut twice, &[b"moov"], &nested);
+    let (usual, _) = peak(&fixture("h264.mp4"), "VmPeak");
+    for (name, bytes) in [
+        ("inside.mp4", inside),
+        ("behind.mp4", behind),
+        ("twice.mp4", twice),
+    ] {
+        let copy = Copy::with(name, &bytes);
+        let (claimed, text) = peak(&copy.0, "VmPeak");
+        assert!(text.contains("Ok(())"), "{name}: {text}");
+        // Each of the indexes would take 343 MiB.
+        assert!(claimed < usual + 100, "{name}: {claimed}, usually {usual}");
+        let picture = poster(&copy.0, 4000).unwrap();
+        assert_close(quarters(&picture), UPRIGHT, 3, name);
+    }
+}
+
+#[test]
+fn the_pictures_of_chapters_are_not_the_film() {
+    // They come first here, and lie on their side.
+    let chapters = track(&fs::read(fixture("turned-90.mov")).unwrap(), 9, false);
+    let mut film = fs::read(fixture("h264.mov")).unwrap();
+    let list = [&12_u32.to_be_bytes()[..], b"chap", &9_u32.to_be_bytes()].concat();
+    let list = [&20_u32.to_be_bytes()[..], b"tref", &list].concat();
+    grow_boxes(&mut film, &[b"moov", b"trak"], &list);
+    let turn_of = |bytes: &[u8]| {
+        let copy = Copy::with("chapters.mov", bytes);
+        let probe = video::probe(&copy.0, &AtomicBool::new(false)).unwrap();
+        probe.orientation.turn
+    };
+    let with_chapters = |mut film: Vec<u8>| {
+        let (moov, length) = find_box(&film, b"moov");
+        let longer = (length + chapters.len()) as u32;
+        film[moov..moov + 4].copy_from_slice(&longer.to_be_bytes());
+        let (first, _) = find_box(&film, b"trak");
+        film.splice(first..first, chapters.iter().copied());
+        film
+    };
+    assert_eq!(turn_of(&with_chapters(film)), Turn::None);
+    // Without the list, the first video is the film.
+    let film = fs::read(fixture("h264.mov")).unwrap();
+    assert_eq!(turn_of(&with_chapters(film)), Turn::Right);
+}
+
+/// An element of Matroska with its length in eight bytes.
+fn element(id: &[u8], length: u64, contents: &[u8]) -> Vec<u8> {
+    [id, &(length | 1 << 56).to_be_bytes(), contents].concat()
+}
+
+#[test]
+fn attachments_are_not_read() {
+    const FONT: u64 = 70 << 20;
+    let whole = fs::read(fixture("live.mkv")).unwrap();
+    let find = |id: &[u8]| whole.windows(4).position(|four| four == id).unwrap();
+    let origin = find(&[0x18, 0x53, 0x80, 0x67]) + 12;
+    let frames = find(&[0x1F, 0x43, 0xB6, 0x75]);
+    // One file with a name, a type and a number. Its contents follow.
+    let mut font = element(&[0x46, 0x6E], 5, b"a.ttf");
+    font.extend(element(&[0x46, 0x60], 8, b"font/ttf"));
+    font.extend(element(&[0x46, 0xAE], 1, &[1]));
+    font.extend(element(&[0x46, 0x5C], FONT, &[]));
+    let font = element(&[0x61, 0xA7], font.len() as u64 + FONT, &font);
+    let font = element(&[0x19, 0x41, 0xA4, 0x69], font.len() as u64 + FONT, &font);
+    // A list in front, which says that they are behind the frames.
+    let entry = |place: u64| {
+        let mut entry = element(&[0x53, 0xAB], 4, &[0x19, 0x41, 0xA4, 0x69]);
+        entry.extend(element(&[0x53, 0xAC], 8, &place.to_be_bytes()));
+        let entry = element(&[0x4D, 0xBB], entry.len() as u64, &entry);
+        element(&[0x11, 0x4D, 0x9B, 0x74], entry.len() as u64, &entry)
+    };
+    let behind = whole.len() - origin + entry(0).len();
+    for (name, front, length, end) in [
+        ("fonts-first.mkv", font.clone(), FONT, vec![]),
+        ("fonts-last.mkv", entry(behind as u64), 0, font),
+    ] {
+        let copy = Copy::with(name, &[&whole[..frames], &front].concat());
+        let mut file = File::options().write(true).open(&copy.0).unwrap();
+        file.seek(SeekFrom::Start((frames + front.len()) as u64 + length))
+            .unwrap();
+        file.write_all(&[&whole[frames..], &end].concat()).unwrap();
+        if !end.is_empty() {
+            let size = file.metadata().unwrap().len();
+            file.set_len(size + FONT).unwrap();
+        }
+        let cancelled = AtomicBool::new(false);
+        let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
+        assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, name);
+        assert!(cost.bytes < 2 << 20, "{name}: {cost:?}");
+    }
 }
 
 /// The demuxer and the decoder may refuse or show something, but must return.

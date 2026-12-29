@@ -15,6 +15,8 @@ use std::{
 
 use visual_manager_core::media::MediaError;
 
+use crate::outline::Patch;
+
 /// What a call took, for tests and measurements.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cost {
@@ -66,10 +68,19 @@ pub struct Input<C> {
     failure: Cell<Option<MediaError>>,
     cancelled: C,
     meter: Arc<Meter>,
+    /// What FFmpeg reads instead of the bytes at some places.
+    patches: Arc<[Patch]>,
 }
 
 impl<C: Deref<Target = AtomicBool>> Input<C> {
-    pub fn new(file: Arc<File>, size: u64, limit: u64, cancelled: C, meter: Arc<Meter>) -> Self {
+    pub fn new(
+        file: Arc<File>,
+        size: u64,
+        limit: u64,
+        cancelled: C,
+        meter: Arc<Meter>,
+        patches: Arc<[Patch]>,
+    ) -> Self {
         Self {
             file,
             size,
@@ -78,6 +89,7 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
             failure: Cell::new(None),
             cancelled,
             meter,
+            patches,
         }
     }
 
@@ -106,7 +118,13 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         loop {
             match self.file.read_at(buffer, self.at.get()) {
                 Ok(count) => {
-                    self.at.set(self.at.get().saturating_add(count as u64));
+                    let start = self.at.get();
+                    patch(
+                        buffer.get_mut(..count).unwrap_or_default(),
+                        start,
+                        &self.patches,
+                    );
+                    self.at.set(start.saturating_add(count as u64));
                     Meter::add(&self.meter.bytes, count as u64);
                     Meter::add(&self.meter.reads, 1);
                     return Ok(count);
@@ -115,6 +133,19 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
                 Err(error) => return Err(MediaError::Unavailable(error.kind())),
             }
         }
+    }
+
+    /// Reads from a place until the buffer is full or the file ends.
+    pub fn read_from(&self, at: u64, buffer: &mut [u8]) -> Result<usize, MediaError> {
+        self.at.set(at);
+        let mut length = 0;
+        while let Some(rest) = buffer.get_mut(length..).filter(|rest| !rest.is_empty()) {
+            match self.read(rest)? {
+                0 => break,
+                count => length += count,
+            }
+        }
+        Ok(length)
     }
 
     fn seek(&self, offset: i64, whence: c_int) -> Option<u64> {
@@ -134,6 +165,20 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         self.at.set(to);
         Meter::add(&self.meter.seeks, 1);
         Some(to)
+    }
+}
+
+/// Writes over what was read from `start` on.
+fn patch(bytes: &mut [u8], start: u64, patches: &[Patch]) {
+    for (first, with) in patches {
+        for (at, byte) in (*first..).zip(with) {
+            let at = at
+                .checked_sub(start)
+                .and_then(|at| usize::try_from(at).ok());
+            if let Some(old) = at.and_then(|at| bytes.get_mut(at)) {
+                *old = *byte;
+            }
+        }
     }
 }
 
@@ -199,4 +244,26 @@ pub unsafe extern "C" fn stop<C: Deref<Target = AtomicBool>>(of: *mut c_void) ->
     // SAFETY: the caller promises it.
     let input = unsafe { &*of.cast::<Input<C>>() };
     c_int::from(input.proceed().is_err())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_patch_is_complete_wherever_the_reads_begin() {
+        for length in 1..12 {
+            let mut bytes: Vec<u8> = (0..12).collect();
+            for (number, piece) in bytes.chunks_mut(length).enumerate() {
+                let start = 100 + (number * length) as u64;
+                patch(
+                    piece,
+                    start,
+                    &[(98, [70; 4]), (104, [80; 4]), (111, [90; 4])],
+                );
+            }
+            let expected = [70, 70, 2, 3, 80, 80, 80, 80, 8, 9, 10, 90];
+            assert_eq!(bytes, expected, "{length}");
+        }
+    }
 }

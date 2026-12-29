@@ -18,6 +18,7 @@
 mod color;
 mod ffi;
 mod input;
+mod outline;
 mod poster;
 
 use std::{
@@ -42,6 +43,7 @@ pub use poster::MAX_DECODED;
 
 use ffi::{Cut, Demuxer, Handle, Info};
 use input::{Input, Meter};
+use outline::Patch;
 
 /// Most pixels a frame may have, enough for 8K. A file can claim any size.
 pub const MAX_FRAME_PIXELS: u64 = 8192 * 4608;
@@ -231,6 +233,8 @@ struct Film<'a> {
     /// Most bytes to read with all handles together.
     budget: u64,
     meter: Arc<Meter>,
+    /// Hides what FFmpeg must not see.
+    patches: Arc<[Patch]>,
 }
 
 impl<'a> Film<'a> {
@@ -243,6 +247,7 @@ impl<'a> Film<'a> {
             limit,
             self.cancelled,
             self.meter.clone(),
+            self.patches.clone(),
         );
         // Several files are decoded at the same time already.
         let handle = Handle::open(input, self.demuxer, 1, cut)?;
@@ -298,6 +303,18 @@ fn reading<T>(
     let (file, fingerprint) = media::open(path)?;
     let file = Arc::new(file);
     let result = demuxer(path, &file).and_then(|demuxer| {
+        ffi::libraries()?;
+        let size = fingerprint.size;
+        let nothing = Arc::default();
+        let input = Input::new(
+            file.clone(),
+            size,
+            budget,
+            cancelled,
+            meter.clone(),
+            nothing,
+        );
+        let patches = outline::patches(&input, size, demuxer)?;
         work(&Film {
             file: file.clone(),
             fingerprint,
@@ -305,6 +322,7 @@ fn reading<T>(
             cancelled,
             budget,
             meter: meter.clone(),
+            patches: patches.into(),
         })
     });
     if !matches!(result, Err(MediaError::Cancelled)) {

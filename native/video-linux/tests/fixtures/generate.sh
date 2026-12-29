@@ -13,6 +13,8 @@ ff -display_hflip:v:0 -i $from/h264.mp4 -c copy mirrored.mov
 ff -i $from/h264.mp4 -c copy -movflags frag_keyframe+empty_moov fragmented.mp4
 # The same with one list of the parts in front, as for streaming.
 ff -i $from/h264.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof+global_sidx+skip_trailer listed.mp4
+# With sound in every part, which FFmpeg is not told about.
+ff -i $from/h264.mp4 -i $from/sound-only.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof+global_sidx listed-sound.mp4
 # Needs a key that nobody has. The only one that differs each time, by a random number.
 ff -i $from/h264.mp4 -c copy -encryption_scheme cenc-aes-ctr \
   -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 0123456789abcdef0123456789abcdef protected.mp4

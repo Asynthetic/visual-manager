@@ -409,6 +409,10 @@ static int start(VmVideo *v, const char *name, int64_t max_pixels, int threads,
     v->format->io_open = refuse;
     // Packets are whole frames in both containers.
     v->format->flags |= AVFMT_FLAG_NOPARSE;
+    // outline.rs hides all others. A few hundred bytes can claim a track with an index
+    // of hundreds of MiB, so none may slip through.
+    if (!strcmp(name, "mov"))
+        v->format->max_streams = 1;
 
     AVDictionary *options = NULL;
     if (keep_cut)
