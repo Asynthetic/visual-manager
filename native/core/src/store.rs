@@ -474,7 +474,8 @@ fn is_taken(error: &io::Error) -> bool {
 
 /// The right to replace the file that has the name.
 struct Turn {
-    /// None without permission to read it. Not locked then, nor on a volume without
+    /// None without permission to read it. Not locked then, nor if the file has been
+    /// replaced while its lock was waited for, nor on a volume without
     /// locks, where two apps that save at the same instant can overwrite each other.
     /// Open all the same, because FAT under Linux gives away the space of a replaced
     /// file that nobody has open, which may be before the disk knows the new one.
@@ -524,6 +525,9 @@ fn take_turn(
             Ok(()) => {}
             Err(TryLockError::Error(error)) if has_no_locks(&error) => {}
             Err(TryLockError::Error(error)) if !is_in_use(&error) => return Err(error),
+            // It has been replaced, so its lock is worth nothing, and SMB may go on
+            // denying it. The caller sees that this is not the turn it needs.
+            Err(_) if !is_same(&file, path) => {}
             Err(_) if start.elapsed() > PATIENCE => {
                 let reason = "another program is using it";
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
@@ -1385,6 +1389,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!((left, load(&path)), (0, new));
+    }
+
+    /// SMB denies every lock of a file that has been replaced, however long one waits.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_waits_for_a_file_that_has_lost_its_name() {
+        let folder = Folder::new();
+        let (path, beside) = (folder.0.join("a.vmanager"), folder.0.join("b.vmanager"));
+        let new = document(1, &folder.0);
+        for replaced in [true, false] {
+            save(&document(3, &folder.0), &path, Replace::Any).unwrap();
+            save(&document(4, &folder.0), &beside, Replace::Any).unwrap();
+            let (mut rounds, mut tries) = (0, 0);
+            save_observed(&new, &path, Replace::Any, |at| {
+                rounds += usize::from(at == Step::Check);
+                if at == Step::Lock && rounds == 1 {
+                    tries += 1;
+                    match (tries, replaced) {
+                        (1, true) => fs::rename(&beside, &path)?,
+                        (1, false) => fs::remove_file(&path)?,
+                        _ => {}
+                    }
+                    return Err(io::Error::from_raw_os_error(libc::EACCES));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!((rounds, tries, load(&path)), (2, 1, new.clone()));
+        }
     }
 
     #[test]
