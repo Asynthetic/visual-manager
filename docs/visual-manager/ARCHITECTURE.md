@@ -24,6 +24,7 @@
 | --- | --- |
 | `core/src/discovery.rs` | Traversal, limits, batching, backpressure, cancellation and reader threads |
 | `core/src/identity.rs` | Locators, file keys, logical assets, file revisions and reconciliation |
+| `core/src/live.rs` | Collecting what a system reports about files, and looking at just those |
 | `core/src/geometry.rs` | Points, rectangles and the camera |
 | `core/src/scene.rs` | Objects, paint order, selection, the linear visibility query and hit testing |
 | `core/src/layout.rs` | The slot each arriving object gets |
@@ -52,6 +53,7 @@
 | `src/canvas.rs` | Painting the canvas and routing pointer input to the core |
 | `src/theme.rs` | Colors for light and dark appearance |
 | `src/workload.rs`, `src/browse.rs`, `src/reopen.rs` | Frame, preview and reopening measurements, compiled only with the `workloads` feature |
+| `src/events.rs`, `src/live.rs` | Asking Linux about changes in folders (inotify), and bringing them into the window |
 | `src/loader.rs` | Running preview jobs, limits, and turning pixels into GPUI images |
 | `src/pictures.rs` | Choosing the crate that reads a file |
 | `src/find.rs` | Finding files by name |
@@ -121,6 +123,32 @@ A scan cannot tell a rename from a hard link, because the old name may still exi
 Opening a folder replaces the scene and catalog, resets the camera and selection, ends any gesture, and releases the previous previews from GPUI's atlas. While a folder is being read, new objects are only appended: camera, selection, positions and object IDs do not change.
 
 The view polls every 16 ms while a traversal is active and takes at most one queue (1,024 files) per tick. This bounds the work added to a frame and limits ingestion to about 60,000 files per second. A stalled traversal costs an empty poll per tick. Paths are hashed on the reader thread; hashing them on the UI thread caused an 18 ms stall when the catalog grew.
+
+### Watching folders
+
+On Linux, files that other programs add, change, rename or delete show up while the folder is open. Selection, camera, a gesture and the undo history stay as they are, and the workspace does not count as edited. macOS has no watcher yet: there, files are checked when the window becomes active and with **Look for Files Again**.
+
+**What the system reports is only a hint.** It can come late, more than once, for a file that is still being written, or not at all. So every name that was reported is looked at in the way a survey does it.
+
+1. One inotify queue per folder, without a thread of its own, watches each folder right before it is read. The window asks it every 250 ms.
+2. `Hints` collects names until nothing was reported about them for half a second, but for 2 s at most. What changes again and again is looked at after 1, 2, 4, 8 and then every 16 s. Beyond 4,096 names their folders are looked at, beyond 256 folders everything.
+3. `live::look` runs on a background thread. The window takes over at most 1,024 results at a time.
+
+| Case | Behavior |
+| --- | --- |
+| The queue overflows, a disk goes, or the root or a folder around it moves | Everything is looked at |
+| A new file is still being written | It waits until it is calm, for about 31 s at most, and then gets a tile |
+| A file has several hard links | All its known names are looked at, because the system reports only the one that was used |
+| Known files are outside of the root | Each is watched by its name. Nothing else in their folders matters. |
+| More than 8,192 folders, or some that may not be watched | The status bar counts them |
+| Network, FUSE and shared volumes | The status bar says that changes may go unnoticed. Other computers do not cause reports. |
+| Workspaces, unfinished saves and stored previews | They never get a tile |
+
+**Another disk.** While folders are watched, [evidence](#finding-the-files-again) is only needed where another disk can have come. A watched folder has a number that the kernel never gives to another one, and `Workspace` remembers those whose files were accepted. A folder is on the same disk if its number is known, or if one around it is and no other disk is mounted between. That includes the folder that contains the root, so an export that deletes and writes the opened folder anew leads to edits and not to doubts. Elsewhere the files are judged with their disk, and what was reported about a file by its name counts as an edit. Numbers prove nothing on network and FUSE volumes, so these are judged at every look at everything.
+
+A look while the window is open never asks and never accepts doubtful files. Files that are held say so on their tiles, and **Look for Files Again** asks. While that question is on screen, nothing is looked at.
+
+**Not noticed at once:** a file that is kept open after it was written, a disk that is mounted over a folder, and folders outside of the root that are deleted and made again or move together with one further up. Returning to the window finds these if a file is missing, and **Look for Files Again** always does.
 
 ## Spatial engine (VM-02)
 
@@ -242,7 +270,7 @@ GPUI keeps the pixels of each image in memory after uploading them, so a visible
 
 A preview belongs to the fingerprint of the file it was read from. The media crate compares the fingerprint before and after reading and discards the result if it changed.
 
-- When the window becomes active again, or with **Look for Files Again**, files on screen are checked. A changed file keeps its old preview until the new one is ready.
+- When the window becomes active again, with **Look for Files Again**, or [while it stays open on Linux](#watching-folders), files on screen are checked. A changed file keeps its old preview until the new one is ready.
 - An object whose image changed its proportions keeps its center and its longest side.
 - Each turn of a photo has previews of its own. What a read finds out about the file reaches all of them, so they never show two versions of it.
 - Jobs overlap, and fingerprints do not say which came first. A result that disagrees with what is known replaces it only if its job began after everything known had been learned. Otherwise nothing changes, and a job that begins later decides. Failures count for the file and not for each turn.
@@ -401,6 +429,7 @@ The app builds and runs on Linux with the unmodified GPUI 0.3.0. It was [qualifi
 | Core, saving, recovery, file identity | Same code. Tests pass. |
 | Images | JPEG and PNG through `native/media-linux`, with color management. ARW and DNG show the [JPEG embedded in them](#formats). HEIC, RAF and the others say **no preview**. |
 | Videos | A [still frame](#still-frames-on-linux) and details. No playback: GPUI draws surfaces only on Apple systems. |
+| Changes of files | [Noticed while the window is open](#watching-folders) |
 | Folders | `XDG_STATE_HOME` and `XDG_CACHE_HOME`, with the usual defaults |
 | Menus and panels | No menu bar. **Ctrl** replaces **Cmd**. Files and folders are opened with separate commands, because the panel cannot offer both. |
 | Questions | `src/prompt.rs` draws them. The view that GPUI has for this cut long text off, ignored the keyboard, and let a second **Ctrl+Q** end the app without an answer. |
@@ -519,6 +548,7 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, turnin
 - Without exclusive renames and hard links, an app that is killed during a first save can leave an empty file or the beginning of one. The empty one has to be deleted by hand.
 - On network volumes under Linux, two running apps that save the same workspace at the same instant can overwrite each other. NFS version 4 has no locks for this. On SMB the lock is let go just before the rename, because Linux cannot replace a file in one step there while it is open.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
+- While a folder is watched, another folder of the same disk that takes the place of the opened one, with files of the same names, counts as an edit of these files.
 - Two windows of the app can open one workspace. The second to save is told that the file has changed.
 - The Finder opens `.vmanager` files only with the [app bundle](NATIVE-PACKAGING.md), not with a plain build.
 
