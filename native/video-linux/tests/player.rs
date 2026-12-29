@@ -9,7 +9,10 @@ use std::{
     fs,
     os::unix::fs::FileExt,
     path::Path,
-    sync::{Arc, Barrier, atomic::AtomicBool},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -798,7 +801,10 @@ fn free_frames_on_other_threads() {
     for _ in 0..4 {
         let freed = Arc::clone(&freed);
         thread::spawn(move || {
-            drop((0..6).map(|_| vec![1_u8; 8 << 20]).collect::<Vec<_>>());
+            let frames: Vec<_> = (0..6).map(|_| vec![1_u8; 8 << 20]).collect();
+            // Behind them, so that they leave a gap and not the end of the heap.
+            let _used = std::hint::black_box(vec![1_u8; 1 << 10]);
+            drop(frames);
             freed.wait();
             loop {
                 thread::park();
@@ -842,13 +848,27 @@ fn free_frames_around_a_player() {
     let player = start(&support::given(), Options::default());
     settle(&player);
     assert!(!is_from_the_system(), "it keeps them while a film is open");
-    // Its thread can wait for a disk without end, so the limits do not wait for it.
-    let thread = player.close().unwrap();
+    player.close().unwrap().join().unwrap();
     // The first ones may still fit into gaps that the film has left.
     let frames: Vec<_> = (0..20).map(|_| vec![1_u8; 8 << 20]).collect();
     assert!(is_from_the_system());
     drop(frames);
-    thread.join().unwrap();
+
+    // The thread of a player can wait for a disk without end. The limits do not wait for it.
+    static IS_STUCK: AtomicBool = AtomicBool::new(false);
+    let stuck = player::Player::<()>::open(support::given(), Options::default(), |_, _, _| {
+        IS_STUCK.store(true, Ordering::Release);
+        loop {
+            thread::park();
+        }
+    });
+    while !IS_STUCK.load(Ordering::Acquire) {
+        thread::sleep(MS);
+    }
+    drop(stuck);
+    let frames: Vec<_> = (0..20).map(|_| vec![1_u8; 8 << 20]).collect();
+    assert!(is_from_the_system(), "they waited for the thread");
+    drop(frames);
 }
 
 #[cfg(target_env = "gnu")]
