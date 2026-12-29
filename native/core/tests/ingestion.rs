@@ -468,10 +468,15 @@ fn workspaces_and_unfinished_saves_are_no_media() {
     fixture.file("a.vmanager");
     fixture.file("deeper/b.vmanager");
     fixture.file(".vmanager-0123456789abcdef-0.tmp");
+    // A home folder contains the previews that are stored while it is on screen.
+    fixture.file(".cache/previews/00112233445566778899aabbccddeeff-128.preview");
+    fixture.file(".cache/previews/4711-1700000000000000000-0.partial");
     let other = fixture.file("a.tmp");
+    let (preview, partial) = (fixture.file("a.preview"), fixture.file("a.partial"));
     // Whatever its name says, a folder is no workspace.
     let inside = fixture.file("c.vmanager/c.jpg");
     let (all, progress, _) = scan(&fixture.0, LIMITS);
-    assert_eq!(paths(&all), BTreeSet::from([&*photo, &*other, &*inside]));
-    assert_eq!(progress.files, 3);
+    let shown = [&*photo, &*other, &*preview, &*partial, &*inside];
+    assert_eq!(paths(&all), BTreeSet::from(shown));
+    assert_eq!(progress.files, 5);
 }

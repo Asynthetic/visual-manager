@@ -25,6 +25,7 @@ use std::{
 };
 
 use crate::{
+    cache,
     identity::{FileKey, Locator, Observation, Revision},
     live::{self, Watcher},
     survey::{self, Finding, Known, Scope},
@@ -471,12 +472,14 @@ pub(crate) fn is_bookkeeping(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b"._") || name == ".DS_Store"
 }
 
-/// Whether this app wrote the file: a workspace, or one that is just being saved. In a
-/// folder that is watched, each save would otherwise add the workspace to itself.
+/// Whether this app wrote the file: a workspace, one that is just being saved, or a stored
+/// preview. In a folder that is watched, each save would otherwise add the workspace to
+/// itself, and a home folder would fill with the previews of what it shows.
 pub(crate) fn is_ours(name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
     Path::new(name).extension() == Some(OsStr::new("vmanager"))
         || bytes.starts_with(b".vmanager-") && bytes.ends_with(b".tmp")
+        || cache::is_entry(name)
 }
 
 /// Reads the folder, then reports on the known files and what is new.
