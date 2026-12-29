@@ -618,6 +618,32 @@ fn room_for_new_files_is_limited() {
     assert_eq!(known(&workspace, &folder), is_found(&["a", "b", "c", "d"]));
 }
 
+/// More names than can be remembered become their folder, and that of a known file can be
+/// around the one that is shown.
+#[test]
+fn a_folder_around_the_root_hides_nothing_inside_it() {
+    let folder = Folder::new(&["a", "b", "sub/c"]);
+    let mut workspace = open(&folder.root());
+    let elsewhere = folder.0.join("elsewhere");
+    fs::write(&elsewhere, "").unwrap();
+    let a = asset(&workspace, &folder.at("a"));
+    let found = survey::look(&elsewhere).unwrap();
+    workspace.relink(a, found).unwrap();
+    fs::remove_file(folder.at("a")).unwrap();
+
+    fs::write(&elsewhere, "edited").unwrap();
+    for name in ["d", "e", "sub/f"] {
+        folder.write(name, name);
+    }
+    let outer = folder.0.clone();
+    let pass = reported(&[folder.at("d")], &[outer.clone(), folder.at("sub")]);
+    let applied = follow(&mut workspace, pass);
+    assert_eq!((applied.added.len(), applied.changed), (2, vec![a]));
+    let applied = follow(&mut workspace, reported(&[], &[outer, folder.root()]));
+    assert_eq!(applied.added.len(), 1);
+    assert_eq!(counts(&workspace), (5, 2));
+}
+
 #[test]
 fn nothing_is_seen_once_nobody_waits_for_it() {
     let folder = Folder::new(&["a", "sub/b"]);

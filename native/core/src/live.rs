@@ -432,13 +432,17 @@ pub fn look(
     } = question;
     let root = root.as_deref();
     let hinted: HashSet<&Path> = pass.folders.iter().map(PathBuf::as_path).collect();
+    // One around the root is there for the known files in it, and is not read.
+    let is_shown = |path: &&&Path| root.is_some_and(|root| depth(root, path).is_some());
+    let readable: HashSet<&Path> = hinted.iter().filter(is_shown).copied().collect();
+    let is_read = |path: &Path| path.ancestors().skip(1).any(|it| readable.contains(it));
     // Only the outermost ones have to be read, and not what is too deep.
     let mut folders = Vec::new();
     if let Some(root) = root {
         folders = match pass.everything {
             true => vec![(root, 0)],
-            false => (hinted.iter())
-                .filter(|path| !path.ancestors().skip(1).any(|it| hinted.contains(it)))
+            false => (readable.iter())
+                .filter(|path| !is_read(path))
                 .filter_map(|&path| Some((path, depth(root, path)?)))
                 .filter(|&(_, depth)| depth <= limits.max_depth)
                 .collect(),
@@ -498,7 +502,7 @@ pub fn look(
             // Its folder is one less, and the first name is that of a file in the root.
             depth.is_some_and(|depth| (1..=limits.max_depth + 1).contains(&depth))
                 && !paths.contains(path)
-                && !is_inside(path)
+                && !is_read(path)
         };
         for entry in &pass.entries {
             if is_cancelled() {
