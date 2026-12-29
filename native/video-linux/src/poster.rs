@@ -1,13 +1,13 @@
 //! Picks one frame that represents a video and turns it into pixels.
 
-use std::sync::atomic::AtomicBool;
+use std::{ops::Deref, sync::atomic::AtomicBool};
 
 use visual_manager_core::{cache::Picture, geometry::Turn};
 
 use crate::{
     Film, MAX_FRAME_PIXELS, MediaError, Orientation, Pixels, Probe, Stage,
     color::{self, Converter},
-    ffi::{Cut, Handle},
+    ffi::{Cut, Frame, Handle},
     proceed,
 };
 
@@ -91,19 +91,64 @@ fn upright(width: u32, height: u32, mut bgra: Vec<u8>, orientation: Orientation)
     }
 }
 
+/// Turns decoded frames into upright pictures of one size, for posters and playback.
+pub struct Finisher {
+    /// Of the scaled frame, before it is turned.
+    size: (u32, u32),
+    orientation: Orientation,
+    converter: Converter,
+}
+
+impl Finisher {
+    /// `turn` comes on top of what the file asks for.
+    pub fn new(probe: &Probe, max_pixel: u32, turn: Turn) -> Self {
+        let upright = fit(probe.width, probe.height, max_pixel);
+        let Orientation {
+            turn: first,
+            mirrored,
+        } = probe.orientation;
+        Self {
+            size: first.sides(upright),
+            orientation: Orientation {
+                turn: first.and(turn),
+                mirrored,
+            },
+            converter: Converter::new(probe.color),
+        }
+    }
+
+    /// The last decoded frame, or another one, as it is to be shown.
+    pub fn run<C: Deref<Target = AtomicBool>>(
+        &self,
+        handle: &mut Handle<C>,
+        frame: Option<&Frame>,
+    ) -> Result<Picture, MediaError> {
+        let (width, height) = self.size;
+        let (colors, full_range) = (color::matrix(&handle.info), handle.info.full_range != 0);
+        let (rows, stride) = handle.picture(frame, self.size, colors, full_range)?;
+        let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
+        for row in rows.chunks_exact(stride) {
+            bgra.extend_from_slice(&row[..width as usize * 4]);
+        }
+        self.converter.run(&mut bgra);
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            // A few kinds of ProRes have holes, which macOS does not show either.
+            pixel[3] = 255;
+        }
+        Ok(upright(width, height, bgra, self.orientation))
+    }
+}
+
 pub fn choose(
-    film: &Film,
+    film: &Film<&AtomicBool>,
     max_pixel: u32,
     reached: &mut dyn FnMut(Stage),
 ) -> Result<Pixels, MediaError> {
     // The first handle leaves enough for the second to begin again.
     let (handle, probe) = film.open(film.budget / 2, Cut::Hide)?;
-    let upright = fit(probe.width, probe.height, max_pixel);
     let mut search = Search {
         cancelled: film.cancelled,
-        size: probe.orientation.turn.sides(upright),
-        orientation: probe.orientation,
-        converter: Converter::new(probe.color),
+        finisher: Finisher::new(&probe, max_pixel, Turn::None),
         reached,
         best: None,
         problem: None,
@@ -119,10 +164,7 @@ pub fn choose(
 
 struct Search<'a> {
     cancelled: &'a AtomicBool,
-    /// Of the scaled frame, before it is turned.
-    size: (u32, u32),
-    orientation: Orientation,
-    converter: Converter,
+    finisher: Finisher,
     reached: &'a mut dyn FnMut(Stage),
     best: Option<(u32, Picture)>,
     /// Why some part of the file gave no picture.
@@ -132,7 +174,12 @@ struct Search<'a> {
 type Open<'a> = Handle<&'a AtomicBool>;
 
 impl Search<'_> {
-    fn run(&mut self, film: &Film, mut handle: Open, probe: &Probe) -> Result<Picture, MediaError> {
+    fn run(
+        &mut self,
+        film: &Film<&AtomicBool>,
+        mut handle: Open,
+        probe: &Probe,
+    ) -> Result<Picture, MediaError> {
         let places = self.places(&mut handle, probe);
         let (is_enough, mut has_index) = self.go_on(places)?.unwrap_or((false, true));
         // Going back to the start can mean to read all of a file without an index.
@@ -320,19 +367,7 @@ impl Search<'_> {
 
     /// The last decoded frame as it is to be shown.
     fn picture(&self, handle: &mut Open) -> Result<Picture, MediaError> {
-        let (width, height) = self.size;
-        let (colors, full_range) = (color::matrix(&handle.info), handle.info.full_range != 0);
-        let (rows, stride) = handle.picture(self.size, colors, full_range)?;
-        let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
-        for row in rows.chunks_exact(stride) {
-            bgra.extend_from_slice(&row[..width as usize * 4]);
-        }
-        self.converter.run(&mut bgra);
-        for pixel in bgra.as_chunks_mut::<4>().0 {
-            // A few kinds of ProRes have holes, which macOS does not show either.
-            pixel[3] = 255;
-        }
-        Ok(upright(width, height, bgra, self.orientation))
+        self.finisher.run(handle, None)
     }
 }
 

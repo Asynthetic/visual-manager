@@ -17,6 +17,7 @@ use crate::{
 
 const END: c_int = 1;
 const NO_INDEX: c_int = 2;
+const LAST: c_int = 3;
 const UNSUPPORTED: c_int = -2;
 const TOO_LARGE: c_int = -3;
 
@@ -33,6 +34,7 @@ struct VmInput {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Info {
     pub duration_ns: i64,
+    pub start_ns: i64,
     pub frame_rate: f64,
     pub frame_bytes: i64,
     pub width: i32,
@@ -47,6 +49,7 @@ pub struct Info {
     pub colors: i32,
     pub full_range: i32,
     pub references: i32,
+    pub is_cut: i32,
 }
 
 /// `VmPacket`.
@@ -54,6 +57,7 @@ pub struct Info {
 #[derive(Clone, Copy, Debug, Default)]
 struct RawPacket {
     time_ns: i64,
+    order_ns: i64,
     is_key: i32,
     is_hidden: i32,
 }
@@ -61,14 +65,33 @@ struct RawPacket {
 #[derive(Clone, Copy, Debug)]
 pub struct Packet {
     pub time_ns: i64,
+    /// When it is decoded, by which an MP4 file is searched.
+    pub order_ns: i64,
     pub is_key: bool,
     /// Cut away by an edit. The decoder needs it, but gives no frame for it.
     pub is_hidden: bool,
 }
 
+/// Where [`Handle::go`] has led.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Found,
+    /// To the last keyframe that is known. More may follow, which are known as soon as
+    /// their packets were read.
+    Last,
+    /// Nowhere. The file has to be read from its start.
+    NotIndexed,
+}
+
 /// `VmVideo`, which only C looks into.
 #[repr(C)]
 struct Video {
+    _opaque: [u8; 0],
+}
+
+/// `AVFrame`, the same.
+#[repr(C)]
+struct RawFrame {
     _opaque: [u8; 0],
 }
 
@@ -86,12 +109,17 @@ unsafe extern "C" {
         info: *mut Info,
     ) -> c_int;
     fn vm_seek(video: *mut Video, after_ns: i64) -> c_int;
+    fn vm_go(video: *mut Video, time_ns: i64) -> c_int;
+    fn vm_allow(video: *mut Video, packets: c_int);
     fn vm_packet(video: *mut Video, only_keys: c_int, out: *mut RawPacket) -> c_int;
     fn vm_send(video: *mut Video, alone: c_int) -> c_int;
     fn vm_drain(video: *mut Video) -> c_int;
     fn vm_frame(video: *mut Video, time_ns: *mut i64) -> c_int;
+    fn vm_take(video: *mut Video) -> *mut RawFrame;
+    fn vm_drop(frame: *mut RawFrame);
     fn vm_picture(
         video: *mut Video,
+        frame: *const RawFrame,
         width: c_int,
         height: c_int,
         colors: c_int,
@@ -152,6 +180,19 @@ pub enum Cut {
     Hide,
     /// Gives them times before the start.
     Show,
+}
+
+/// A decoded frame, which stays good when others are decoded.
+pub struct Frame {
+    frame: NonNull<RawFrame>,
+    pub time_ns: i64,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // SAFETY: nobody else has it.
+        unsafe { vm_drop(self.frame.as_ptr()) }
+    }
 }
 
 /// One open video. Used by one thread at a time.
@@ -233,6 +274,33 @@ impl<C: Deref<Target = AtomicBool>> Handle<C> {
         Ok(self.check(code)? == 0)
     }
 
+    /// Goes to the last known keyframe at this time or before it, or to the first one, and
+    /// empties the decoder. The time is that of a packet. Not together with
+    /// [`seek`](Self::seek).
+    pub fn go(&mut self, time_ns: i64) -> Result<Place, MediaError> {
+        self.input().look_for_place(true);
+        // SAFETY: see above.
+        let code = unsafe { vm_go(self.video.as_ptr(), time_ns) };
+        self.input().look_for_place(false);
+        Ok(match self.check(code)? {
+            NO_INDEX => Place::NotIndexed,
+            LAST => Place::Last,
+            _ => Place::Found,
+        })
+    }
+
+    /// From now on, so many packets and bytes may be read.
+    pub fn allow(&mut self, packets: i32, bytes: u64) {
+        // SAFETY: see above.
+        unsafe { vm_allow(self.video.as_ptr(), packets) };
+        self.input().allow(bytes);
+    }
+
+    /// Whether FFmpeg was stopped within a call, and may be in the middle of something.
+    pub fn is_broken(&self) -> bool {
+        self.input().is_broken()
+    }
+
     /// The next packet in the order of the file, or `None` at the end.
     pub fn packet(&mut self, only_keys: bool) -> Result<Option<Packet>, MediaError> {
         let mut packet = RawPacket::default();
@@ -244,6 +312,7 @@ impl<C: Deref<Target = AtomicBool>> Handle<C> {
         Meter::add(&self.input().meter().packets, 1);
         Ok(Some(Packet {
             time_ns: packet.time_ns,
+            order_ns: packet.order_ns,
             is_key: packet.is_key != 0,
             is_hidden: packet.is_hidden != 0,
         }))
@@ -257,8 +326,10 @@ impl<C: Deref<Target = AtomicBool>> Handle<C> {
         self.check(code).map(drop)
     }
 
-    /// Lets the decoder give back what it holds after the last packet.
+    /// Lets the decoder give back what it holds after the last packet, also if that is the
+    /// last one because reading failed.
     pub fn drain(&mut self) -> Result<(), MediaError> {
+        self.input().forgive();
         // SAFETY: see above.
         let code = unsafe { vm_drain(self.video.as_ptr()) };
         self.check(code).map(drop)
@@ -276,21 +347,35 @@ impl<C: Deref<Target = AtomicBool>> Handle<C> {
         Ok(Some(time_ns))
     }
 
-    /// Scales the last frame. `colors` is a matrix of ISO/IEC 23091-2. All calls want
-    /// the same size. Returns blue, green, red and an unused byte for each pixel, in
-    /// rows of the second number of bytes.
+    /// The next decoded frame, for longer than until the one after it.
+    pub fn take(&mut self) -> Result<Option<Frame>, MediaError> {
+        let Some(time_ns) = self.frame()? else {
+            return Ok(None);
+        };
+        // SAFETY: see above. The frame belongs to nobody else.
+        let frame = unsafe { vm_take(self.video.as_ptr()) };
+        let frame = NonNull::new(frame).ok_or(MediaError::TooLarge)?;
+        Ok(Some(Frame { frame, time_ns }))
+    }
+
+    /// Scales a frame, or the last one. `colors` is a matrix of ISO/IEC 23091-2. It is
+    /// faster if all calls want the same size. Returns blue, green, red and an unused byte
+    /// for each pixel, in rows of the second number of bytes.
     pub fn picture(
         &mut self,
+        frame: Option<&Frame>,
         (width, height): (u32, u32),
         colors: i32,
         full_range: bool,
     ) -> Result<(&[u8], usize), MediaError> {
         let side = |side: u32| c_int::try_from(side).map_err(|_| MediaError::TooLarge);
         let (mut rows, mut stride) = (ptr::null(), 0);
-        // SAFETY: the pointers are writable.
+        let frame = frame.map_or(ptr::null(), |frame| frame.frame.as_ptr().cast_const());
+        // SAFETY: the pointers are writable, and the frame is valid or null.
         let code = unsafe {
             vm_picture(
                 self.video.as_ptr(),
+                frame,
                 side(width)?,
                 side(height)?,
                 colors,
@@ -324,7 +409,19 @@ impl<C: Deref<Target = AtomicBool>> Drop for Handle<C> {
     }
 }
 
-/// Whether there was something (0) or not (1, 2). What went wrong while reading
+/// Has the allocator return to the system what this process has freed. It keeps blocks of
+/// the size of a frame otherwise. Threads that allocate wait meanwhile. That is longer the
+/// more free blocks there are: up to 2.3 ms in the app with 2,000 photos and 2,300 blocks,
+/// but 17 ms with 20,000.
+pub fn return_memory() {
+    // SAFETY: may be called at any time, and touches only free memory.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Whether there was something (0, 3) or not (1, 2). What went wrong while reading
 /// comes first, since FFmpeg takes it for damage.
 fn check<C: Deref<Target = AtomicBool>>(
     input: &Input<C>,
@@ -332,7 +429,7 @@ fn check<C: Deref<Target = AtomicBool>>(
 ) -> Result<c_int, MediaError> {
     input.proceed()?;
     match code {
-        0 | END | NO_INDEX => Ok(code),
+        0 | END | NO_INDEX | LAST => Ok(code),
         UNSUPPORTED => Err(MediaError::Unsupported),
         TOO_LARGE => Err(MediaError::TooLarge),
         _ => Err(MediaError::Corrupt),

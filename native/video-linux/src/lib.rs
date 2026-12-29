@@ -1,10 +1,10 @@
-//! Probes videos and makes poster frames on Linux, with the FFmpeg libraries of the
+//! Probes videos, makes poster frames and plays on Linux, with the FFmpeg libraries of the
 //! system. They are loaded when the first video is read, so the app also starts
 //! without them; videos are [`MediaError::Unsupported`] then.
 //!
 //! [`supported`], [`probe`], [`details`], [`poster`] and [`working_bytes`] have the
 //! shape of `visual-manager-video`, which uses Apple's frameworks, so the app uses
-//! either under one name. There is no player. Every function blocks and may be
+//! either under one name, and so has [`player`]. Every function here blocks and may be
 //! called from any thread. Nothing is cached or scheduled here.
 //!
 //! A film can be many gigabytes. It is never read whole: a poster takes the headers,
@@ -20,10 +20,13 @@ mod ffi;
 mod input;
 mod matroska;
 mod outline;
+pub mod player;
 mod poster;
+mod reader;
 
 use std::{
     fs::File,
+    ops::Deref,
     os::unix::fs::FileExt,
     path::Path,
     sync::{
@@ -209,7 +212,7 @@ pub fn poster_observed(
     let meter = Arc::default();
     let result = reading(path, cancelled, budget, &meter, |film| {
         reached(Stage::Opened);
-        poster::choose(film, max_pixel, &mut reached)
+        poster::choose(&film, max_pixel, &mut reached)
     });
     (result, meter.cost())
 }
@@ -240,11 +243,13 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
 }
 
 /// An open file that is a video by its first bytes.
-struct Film<'a> {
+struct Film<C> {
     file: Arc<File>,
     fingerprint: Fingerprint,
     demuxer: Demuxer,
-    cancelled: &'a AtomicBool,
+    cancelled: C,
+    /// Those of the decoder.
+    threads: i32,
     /// Most bytes to read with all handles together.
     budget: u64,
     meter: Arc<Meter>,
@@ -252,9 +257,11 @@ struct Film<'a> {
     patches: Arc<[Patch]>,
     /// Only the beginning is shown, because the film has too many parts.
     is_beginning: bool,
+    /// How many edits show something. FFmpeg can also leave a single one to others.
+    edits: u64,
 }
 
-impl<'a> Film<'a> {
+impl<C: Deref<Target = AtomicBool> + Clone> Film<C> {
     fn probe(&self) -> Result<Probe, MediaError> {
         let (_, mut probe) = self.open(self.budget, Cut::Hide)?;
         if self.is_beginning {
@@ -265,18 +272,17 @@ impl<'a> Film<'a> {
 
     /// Opens the video at its start. Reading ends when all handles have read `limit`
     /// bytes together.
-    fn open(&self, limit: u64, cut: Cut) -> Result<(Handle<&'a AtomicBool>, Probe), MediaError> {
+    fn open(&self, limit: u64, cut: Cut) -> Result<(Handle<C>, Probe), MediaError> {
         let input = Input::new(
             self.file.clone(),
             self.fingerprint.size,
             self.demuxer,
             limit,
-            self.cancelled,
+            self.cancelled.clone(),
             self.meter.clone(),
             self.patches.clone(),
         );
-        // Several files are decoded at the same time already.
-        let handle = Handle::open(input, 1, cut)?;
+        let handle = Handle::open(input, self.threads, cut)?;
         let probe = describe(&handle.info, self.fingerprint)?;
         Ok((handle, probe))
     }
@@ -316,14 +322,14 @@ fn describe(info: &Info, fingerprint: Fingerprint) -> Result<Probe, MediaError> 
 
 /// Runs `work` between two looks at the open file, and discards the result if it was
 /// changed, replaced or deleted meanwhile.
-fn reading<T>(
+fn reading<T, C: Deref<Target = AtomicBool> + Clone>(
     path: &Path,
-    cancelled: &AtomicBool,
+    cancelled: C,
     budget: u64,
     meter: &Arc<Meter>,
-    work: impl FnOnce(&Film) -> Result<T, MediaError>,
+    work: impl FnOnce(Film<C>) -> Result<T, MediaError>,
 ) -> Result<T, MediaError> {
-    proceed(cancelled)?;
+    proceed(&cancelled)?;
     if !supported(path) {
         return Err(MediaError::Unsupported);
     }
@@ -335,21 +341,32 @@ fn reading<T>(
         let shown = match demuxer {
             Demuxer::Movie => {
                 let (file, meter, nothing) = (file.clone(), meter.clone(), Arc::default());
-                let input = Input::new(file, size, demuxer, budget, cancelled, meter, nothing);
+                let input = Input::new(
+                    file,
+                    size,
+                    demuxer,
+                    budget,
+                    cancelled.clone(),
+                    meter,
+                    nothing,
+                );
                 outline::shown(&input, size)?
             }
             // FFmpeg reads its headers through an [`Input`] that hides the rest.
             Demuxer::Matroska => Shown::default(),
         };
-        work(&Film {
+        work(Film {
             file: file.clone(),
             fingerprint,
             demuxer,
             cancelled,
+            // Several files are decoded at the same time already.
+            threads: 1,
             budget,
             meter: meter.clone(),
             patches: shown.patches.into(),
             is_beginning: shown.is_beginning,
+            edits: shown.edits,
         })
     });
     if !matches!(result, Err(MediaError::Cancelled)) {

@@ -23,10 +23,14 @@
 //! It is separate from that of the previews, because those are given up and loaded
 //! again as needed, while a player holds all of its frames at once.
 //!
-//! - A surface has the size that the object takes on screen, in four steps, and at
-//!   most that of a 4K frame: 12 MiB. A player has at most [`SURFACES`] of them,
-//!   which makes 119 MiB. Its decoder holds frames of its own on top. Playing 4K
-//!   took about 160 MiB in all.
+//! - A surface has the size that the object takes on screen, in steps, and at most
+//!   [`MOST_PIXELS`]. A player has at most [`SURFACES`] of them, and its decoder holds
+//!   frames of its own on top.
+//! - On macOS that is a 4K frame: 12 MiB, and 119 MiB for all of them. Playing 4K took
+//!   about 160 MiB in all.
+//! - On Linux it is one of 1080p: 8 MiB, and 47 MiB for all of them. The decoder works
+//!   on several frames at once. The most is about 235 MiB for a film in 1080p and 610 MiB
+//!   for one in 4K.
 //! - One player is open. One more may be closing, and a third waits for it.
 //! - While the size changes, frames of both sizes are in the queue.
 
@@ -41,20 +45,16 @@ use gpui::{
 };
 use visual_manager_core::{
     geometry::{Point, Rect, Size},
-    playback::{
-        Followed, Length, MAX_SURFACE_PIXELS, Observed, Order, Session, Subject, Tap, surface_side,
-    },
+    playback::{Followed, Length, Observed, Order, Session, Subject, Tap, surface_side},
     previews::Source,
     scene::ObjectId,
 };
-use visual_manager_video::{
-    MediaError,
-    player::{Options, Player, SURFACES, Stats, blank},
-};
+use visual_manager_video::{MediaError, player::Stats};
 
 use crate::{
     desktop::{ReturnToPoster, SeekBack, SeekForward, TogglePlayback},
     pictures,
+    surface::{self, BITS_PER_PIXEL, KEEPS_FRAMES, MOST_PIXELS, Player, SURFACES},
     view::WorkspaceView,
 };
 
@@ -62,8 +62,8 @@ use crate::{
 const SETTLED: Duration = Duration::from_millis(300);
 /// The playhead moves at least this often, however long a frame is shown.
 const PLAYHEAD: Duration = Duration::from_millis(100);
-/// GPUI's texture cache gives up what was not used for a second, but only when it
-/// makes another texture.
+/// GPUI's texture cache on macOS gives up what was not used for a second, but only
+/// when it makes another texture.
 const FORGOTTEN: Duration = Duration::from_millis(1_200);
 /// Between looks at whether a thread has ended. It doubles with every look.
 const FIRST_LOOK: Duration = Duration::from_millis(10);
@@ -106,7 +106,7 @@ pub struct Playback {
     ticking: bool,
     /// When the player last had something drawn.
     drawn_at: Instant,
-    /// Metal may still have textures of a closed player.
+    /// GPUI may still have frames of a closed player, see [`KEEPS_FRAMES`].
     leftovers: bool,
     /// The next frame draws something else to get rid of them.
     flush: bool,
@@ -158,7 +158,7 @@ impl Playback {
         let Some(player) = self.player.take() else {
             return self.session.closed();
         };
-        self.leftovers |= player.shown().is_some();
+        self.leftovers |= KEEPS_FRAMES && player.shown().is_some();
         self.hdr = false;
         self.resizing = None;
         match player.close() {
@@ -333,7 +333,7 @@ impl WorkspaceView {
         let needed = self.on_screen(object).map_or(0.0, side);
         let source = self.poster(object);
         let media = source.map_or((1, 1), |source| (source.width, source.height));
-        surface_side(media, needed, before)
+        surface_side(media, needed, before, MOST_PIXELS)
     }
 
     /// The window was covered or minimized, or is no longer.
@@ -401,13 +401,8 @@ impl WorkspaceView {
                     let scale = window.scale_factor().into();
                     let side = self.wanted_side(subject.object, scale, None);
                     let turn = self.turn(subject.object);
-                    let options = Options {
-                        max_pixel: side,
-                        turn,
-                        ..Options::default()
-                    };
                     (self.playback.side, self.playback.turn) = (side, turn);
-                    self.playback.player = Some(Player::open(path, options));
+                    self.playback.player = Some(surface::open(path, side, turn));
                 }
                 (Order::Seek(to), Some(player)) => player.seek(to),
                 (Order::Play, Some(player)) => player.play(now),
@@ -687,13 +682,12 @@ impl WorkspaceView {
             .as_ref()
             .map(Player::stats)
             .unwrap_or_default();
-        // 12 bits per pixel.
-        let mib = |pixels: u64| (pixels * 3 / 2 * SURFACES as u64) >> 20;
+        let mib = |pixels: u64| (pixels * BITS_PER_PIXEL / 8 * SURFACES as u64) >> 20;
         format!(
             "{open} open · {closing} closing · {width} × {height} · {} of {} MiB · \
              {shown} shown · {dropped} dropped",
             mib(u64::from(width) * u64::from(height)),
-            mib(MAX_SURFACE_PIXELS),
+            mib(MOST_PIXELS),
         )
     }
 
@@ -734,20 +728,17 @@ impl WorkspaceView {
         Some(lying_like(self.pixels(object)?, frame))
     }
 
-    /// Draws the frame of the player over `area`, if it has one for this object.
-    /// Surfaces must stay outside of layers: within one, they would cover all that
-    /// is painted after them.
+    /// Draws the frame of the player over `area`, if it has one for this object. Has to
+    /// stay outside of layers. Returns whether there is something to see.
     pub fn paint_video(&self, object: ObjectId, area: Bounds<Pixels>, window: &mut Window) -> bool {
         let player = self.playback.player.as_ref();
         let shown = player.and_then(Player::shown);
-        let Some(shown) = shown.filter(|_| self.playback.shows(object)) else {
-            return false;
-        };
-        window.paint_surface(area, shown.surface.clone());
-        true
+        shown
+            .filter(|_| self.playback.shows(object))
+            .is_some_and(|shown| surface::paint(shown, area, window))
     }
 
-    /// Makes Metal let go of the frames of a closed player. Has to run before
+    /// Makes GPUI let go of the frames of a closed player. Has to run before
     /// anything is painted over the canvas at `origin`.
     pub fn flush_video(&mut self, origin: gpui::Point<Pixels>, window: &mut Window) {
         if !std::mem::take(&mut self.playback.flush) {
@@ -755,10 +746,8 @@ impl WorkspaceView {
         }
         // Frames of another player have the same effect.
         let playing = self.playback.player.as_ref();
-        if playing.is_none_or(|player| player.shown().is_none())
-            && let Ok(blank) = blank()
-        {
-            window.paint_surface(Bounds::new(origin, size(px(1.0), px(1.0))), blank);
+        if playing.is_none_or(|player| player.shown().is_none()) {
+            surface::flush(origin, window);
         }
     }
 
@@ -1494,9 +1483,114 @@ mod tests {
         assert_eq!(remark(&view, cx), Some("unavailable"));
     }
 
+    /// The system reports it, so it is noticed without a key and also during a pause.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_file_replaced_while_the_window_stays_open_is_let_go(cx: &mut TestAppContext) {
+        let (fixture, view, cx) = opened(&["count-h264-1080p30.mp4"], cx);
+        let path = fixture.0.join("0 count-h264-1080p30.mp4");
+        view.update(cx, |view, cx| {
+            view.live.start = crate::events::start;
+            view.open(fixture.0.clone(), cx);
+        });
+        finish(&view, cx);
+        select(&view, 0, cx);
+        enlarge(&view, cx);
+        let listen =
+            |what: &str, cx: &mut VisualTestContext, reached: fn(&WorkspaceView) -> bool| {
+                let start = Instant::now();
+                while !view.read_with(cx, |view, _| reached(view)) {
+                    assert!(start.elapsed().as_secs() < 20, "never: {what}");
+                    thread::sleep(Duration::from_millis(2));
+                    cx.executor().advance_clock(Duration::from_millis(100));
+                    frame(cx);
+                }
+            };
+        let is_ready =
+            |view: &WorkspaceView| view.previews.is_settled() && view.subject().is_some();
+        let is_over = |view: &WorkspaceView| view.playback.session.subject().is_none();
+
+        let edits: [(&str, &dyn Fn()); 3] = [
+            ("another file", &|| {
+                let new = fixture.0.with_extension("new");
+                fs::copy(clip("h264.mov"), &new).unwrap();
+                fs::rename(&new, &path).unwrap();
+            }),
+            ("other contents", &|| {
+                fs::copy(clip("h264.mp4"), &path).unwrap();
+            }),
+            ("half of it", &|| {
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+            }),
+        ];
+        for (what, edit) in edits {
+            for plays in [false, true] {
+                fs::copy(clip("count-h264-1080p30.mp4"), &path).unwrap();
+                cx.executor().advance_clock(Duration::from_secs(5));
+                listen("its poster", cx, is_ready);
+                reaped(&view, cx);
+                paused(&view, cx);
+                if plays {
+                    cx.simulate_keystrokes("k");
+                }
+                edit();
+                listen(what, cx, is_over);
+                assert_eq!(remark(&view, cx), Some("changed on disk"), "{what} {plays}");
+                assert_eq!(players(&view, cx).0, 0);
+                reaped(&view, cx);
+            }
+        }
+
+        fs::copy(clip("count-h264-1080p30.mp4"), &path).unwrap();
+        cx.executor().advance_clock(Duration::from_secs(5));
+        listen("its poster", cx, is_ready);
+        paused(&view, cx);
+        fs::remove_file(&path).unwrap();
+        listen("the loss", cx, is_over);
+        assert_eq!(players(&view, cx).0, 0);
+        let why = |view: &WorkspaceView| view.remark(view.workspace.scene().objects()[0].id);
+        assert_eq!(view.read_with(cx, |view, _| why(view)), Some("missing"));
+    }
+
+    /// Each frame is an image of its own there.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn no_frame_stays_in_the_image_atlas(cx: &mut TestAppContext) {
+        let (_fixture, view, cx) = opened(&["count-h264-1080p30.mp4"], cx);
+        let shown = |view: &WorkspaceView| {
+            let shown = view.playback.player.as_ref()?.shown()?;
+            Some(shown.surface.id)
+        };
+        let mut seen = Vec::new();
+        cx.simulate_keystrokes("k");
+        while seen.len() < 10 {
+            until(&view, cx, "another frame", |view| {
+                shown(view).is_some_and(|id| seen.last() != Some(&id))
+            });
+            let new = view.read_with(cx, |view, _| shown(view)).unwrap();
+            seen.push(new);
+            cx.update(|window, _| {
+                let kept = |id: &&_| window.has_image_frame_atlas_entry(**id, 0);
+                let kept: Vec<_> = seen.iter().filter(kept).collect();
+                assert_eq!(kept, [&new], "only the one on screen");
+            });
+        }
+        cx.dispatch_action(ReturnToPoster);
+        cx.update(|window, _| {
+            let is_kept = |&id: &_| window.has_image_frame_atlas_entry(id, 0);
+            assert!(!seen.iter().any(is_kept));
+        });
+    }
+
     #[gpui::test]
     fn a_damaged_or_unsupported_video_never_disturbs_browsing(cx: &mut TestAppContext) {
-        let (_fixture, view, cx) = opened(&["h264.mp4", "vp9.mkv"], cx);
+        // One is a kind that nothing here decodes, and the other is HDR.
+        let refused = match cfg!(target_os = "macos") {
+            true => "vp9.mkv",
+            false => "pq.mp4",
+        };
+        let (_fixture, view, cx) = opened(&["h264.mp4", refused], cx);
         // Without a poster there is nothing to play.
         select(&view, 1, cx);
         enlarge(&view, cx);
@@ -1531,15 +1625,17 @@ mod tests {
         assert_eq!(players(&view, cx).0, 0);
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
-    fn hdr_is_named_and_zooming_changes_the_surfaces(cx: &mut TestAppContext) {
-        let (_fixture, view, cx) = opened(&["pq.mp4", "count-h264-4k60.mp4"], cx);
+    fn hdr_is_named(cx: &mut TestAppContext) {
+        let (_fixture, view, cx) = opened(&["pq.mp4"], cx);
         paused(&view, cx);
         assert_eq!(remark(&view, cx), Some("HDR shown as SDR"));
+    }
 
-        select(&view, 1, cx);
-        enlarge(&view, cx);
-        until(&view, cx, "a poster", |view| view.previews.is_settled());
+    #[gpui::test]
+    fn zooming_changes_the_surfaces(cx: &mut TestAppContext) {
+        let (_fixture, view, cx) = opened(&["count-h264-4k60.mp4"], cx);
         paused(&view, cx);
         let size = |view: &WorkspaceView| {
             view.playback
@@ -1549,6 +1645,7 @@ mod tests {
                 .map(|shown| shown.size())
         };
         let large = view.read_with(cx, |view, _| size(view)).unwrap();
+        assert!(u64::from(large.0) * u64::from(large.1) <= MOST_PIXELS);
         view.update(cx, |view, cx| {
             view.canvas.zoom_by(view.workspace.scene_mut(), 0.1);
             cx.notify();
@@ -1561,7 +1658,11 @@ mod tests {
         });
         assert_eq!(players(&view, cx).0, 1, "the file stays open");
         let text = view.read_with(cx, |view, _| view.video_diagnostics());
-        assert!(text.contains("480 × 270 · 1 of 118 MiB"), "{text}");
+        let memory = match cfg!(target_os = "macos") {
+            true => "480 × 270 · 1 of 118 MiB",
+            false => "480 × 270 · 2 of 47 MiB",
+        };
+        assert!(text.contains(memory), "{text}");
     }
 
     #[gpui::test]

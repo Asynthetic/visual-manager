@@ -384,6 +384,6 @@ pub fn footprint_mib() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn footprint() -> String {
+pub fn footprint() -> String {
     footprint_mib().map_or("?".into(), |mib| mib.to_string())
 }

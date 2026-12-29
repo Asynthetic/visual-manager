@@ -291,7 +291,7 @@ fn ready(image: Image, fingerprint: Fingerprint) -> Outcome<Image> {
     }
 }
 
-fn image(picture: Picture) -> Option<Image> {
+pub fn image(picture: Picture) -> Option<Image> {
     // Named for RGBA, but GPUI reads the bytes as BGRA.
     let pixels = RgbaImage::from_raw(picture.width, picture.height, picture.bgra)?;
     Some(Arc::new(RenderImage::new([Frame::new(pixels)])))

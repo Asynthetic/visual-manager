@@ -2,9 +2,9 @@
 //!
 //! `VISUAL_MANAGER_OBJECTS=100000 VISUAL_MANAGER_IMAGES=64` fill the canvas without
 //! any files. The first 64 have previews, which are drawn instead of decoded.
-//! Without these variables, [`crate::browse`] measures the folder argument, and on
-//! macOS [`crate::watch`] measures playback instead. On Linux `present.rs` measures
-//! how a video could be shown, if `VISUAL_MANAGER_PRESENT` is set.
+//! Without these variables, [`crate::browse`] measures the folder argument, and if
+//! `VISUAL_MANAGER_WATCH` is set, [`crate::watch`] playback. On Linux `present.rs` measures
+//! what showing a video costs, if `VISUAL_MANAGER_PRESENT` is set.
 //! `VISUAL_MANAGER_LIVE=60 VISUAL_MANAGER_TRACE=1` only keep the folder open for a
 //! minute, while another program changes the files in it. One synthetic input event per
 //! frame goes through GPUI's own dispatch, and each phase prints a CSV line.
@@ -76,7 +76,6 @@ pub fn arguments(directory: Option<PathBuf>) -> (Option<PathBuf>, Options) {
         let value = std::env::var(format!("VISUAL_MANAGER_{name}")).ok()?;
         value.parse().ok()
     };
-    #[cfg(target_os = "macos")]
     let directory = crate::watch::folder().or(directory);
     let options = Options {
         objects: option("OBJECTS").unwrap_or(0),
@@ -90,7 +89,6 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
     if crate::reopen::is_requested() {
         return crate::reopen::start(view, window);
     }
-    #[cfg(target_os = "macos")]
     if crate::watch::start(view, window) {
         return;
     }

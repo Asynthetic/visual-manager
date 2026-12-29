@@ -154,7 +154,9 @@ fn paint(
             if shown != first.bounds {
                 window.paint_quad(fill(place(first.bounds), theme.tile));
             }
-            view.paint_video(first.id, place(shown), window);
+            if !view.paint_video(first.id, place(shown), window) {
+                window.paint_quad(fill(place(shown), theme.tile));
+            }
             if let Some(mark) = flag_area(view, first) {
                 window.paint_quad(paint_flag(place(mark), &theme));
             }

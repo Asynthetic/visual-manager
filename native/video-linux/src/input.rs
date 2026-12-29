@@ -75,10 +75,12 @@ pub struct Input<C> {
     demuxer: Demuxer,
     at: Cell<u64>,
     /// Reading ends when the meter has counted this many bytes.
-    limit: u64,
+    limit: Cell<u64>,
     /// The first thing that went wrong here. FFmpeg would only say that the file
     /// ended or is damaged. Nothing is read after it.
     failure: Cell<Option<MediaError>>,
+    /// FFmpeg was told of the failure while it read something.
+    is_broken: Cell<bool>,
     cancelled: C,
     meter: Arc<Meter>,
     /// What FFmpeg reads instead of the bytes at some places.
@@ -118,8 +120,9 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
             size,
             demuxer,
             at: Cell::new(0),
-            limit,
+            limit: Cell::new(limit),
             failure: Cell::new(None),
+            is_broken: Cell::new(false),
             cancelled,
             meter,
             patches,
@@ -244,6 +247,25 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         &self.meter
     }
 
+    /// From now on, so many bytes may be read. What went wrong is forgotten, unless FFmpeg
+    /// knows of it.
+    pub fn allow(&self, bytes: u64) {
+        self.limit
+            .set(self.meter.cost().bytes.saturating_add(bytes));
+        if !self.is_broken() {
+            self.failure.set(None);
+        }
+    }
+
+    /// Lets the decoder go on with what was read before the failure.
+    pub fn forgive(&self) {
+        self.failure.set(None);
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.is_broken.get()
+    }
+
     /// Why nothing more is read, if so.
     pub fn proceed(&self) -> Result<(), MediaError> {
         if self.cancelled.load(Ordering::Relaxed) {
@@ -267,6 +289,7 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         self.proceed()?;
         let left = self
             .limit
+            .get()
             .saturating_sub(self.meter.bytes.load(Ordering::Relaxed));
         if left == 0 {
             return Err(MediaError::TooLarge);
@@ -365,6 +388,7 @@ pub unsafe extern "C" fn read<C: Deref<Target = AtomicBool>>(
         Ok(count) => count as c_int,
         Err(error) => {
             input.failure.set(Some(error));
+            input.is_broken.set(true);
             -libc::EIO
         }
     }
@@ -394,7 +418,9 @@ pub unsafe extern "C" fn seek<C: Deref<Target = AtomicBool>>(
 pub unsafe extern "C" fn stop<C: Deref<Target = AtomicBool>>(of: *mut c_void) -> c_int {
     // SAFETY: the caller promises it.
     let input = unsafe { &*of.cast::<Input<C>>() };
-    c_int::from(input.proceed().is_err())
+    let is_over = input.proceed().is_err();
+    input.is_broken.set(input.is_broken() || is_over);
+    c_int::from(is_over)
 }
 
 #[cfg(test)]

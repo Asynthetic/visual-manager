@@ -225,7 +225,7 @@ cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml
 native/target/release/visual-manager-native <folder or workspace>
 ```
 
-With `TURBOJPEG_SOURCE=pkg-config` an installed libjpeg-turbo 3 is linked, and `nasm` is not needed. Still frames of videos come from the FFmpeg of the system, 6.1 or later. Name the toolchain, because the repository pins an older one for the old app.
+With `TURBOJPEG_SOURCE=pkg-config` an installed libjpeg-turbo 3 is linked, and `nasm` is not needed. Videos need the FFmpeg of the system, 6.1 or later. Name the toolchain, because the repository pins an older one for the old app.
 
 **Which renderer.** Start it with `VK_LOADER_DEBUG=driver` to see the device that Vulkan opens. `nvidia-smi` has to list the process. This must print nothing:
 
@@ -277,7 +277,9 @@ Added by [Campaign III-B](CAMPAIGN-III-LINUX.md). Write down first: resolution, 
 
 - [ ] **F** and **Shift+F**, **R** and **Shift+R**, **Ctrl+L** and **Ctrl+Shift+L**, **C** with two photos, **I**: as in [Choosing photos](#choosing-photos-and-playing-videos)
 - [ ] A folder with ARW or DNG files: upright, and the panel says that it shows an embedded JPEG
-- [ ] A folder with videos: each shows a still frame with ▶, and **I** names length, size and codec. Scroll through while the frames load. The status bar says **still frame, not played on Linux** for a selected one.
+- [ ] A folder with videos: each shows a still frame with ▶, and **I** names length, size and codec. Scroll through while the frames load.
+- [ ] Select a video and press **K** or tap the space bar. It plays in its place without sound. **J** and **L** jump by five seconds, and a drag along the bar shows the frames on the way.
+- [ ] While it plays, select another file, open another folder, or replace the file. It stops each time, and after the last one the bar says **changed on disk**.
 - [ ] While a folder is open, copy a photo into it, edit one, rename one and delete one in a file manager. The canvas follows within about a second, and nothing else moves.
 - [ ] Clear the stored previews with `visual-manager-native --clear-preview-cache`. The next start reads everything again, and shows the same.
 - [ ] Save a workspace of a memory card, take the card out, and put in another one with the same file names. The app asks, and **Not Now** changes nothing. Put the first card back: nothing is asked, and flags and turns are there.

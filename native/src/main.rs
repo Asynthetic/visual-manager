@@ -21,7 +21,11 @@ mod files;
 mod find;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod inspect;
-#[cfg(all(test, target_os = "macos", feature = "workloads"))]
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux"),
+    feature = "workloads"
+))]
 mod journey;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod launch;
@@ -33,10 +37,7 @@ mod loader;
 mod pictures;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform;
-#[cfg(target_os = "macos")]
-mod playback;
-#[cfg(target_os = "linux")]
-#[path = "no_playback.rs"]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod playback;
 #[cfg(all(target_os = "linux", feature = "workloads"))]
 mod present;
@@ -44,7 +45,12 @@ mod present;
 mod prompt;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod reopen;
-#[cfg(all(target_os = "macos", any(test, feature = "workloads")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod surface;
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(test, feature = "workloads")
+))]
 #[cfg_attr(not(feature = "workloads"), allow(dead_code))]
 mod tally;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -53,7 +59,7 @@ mod theme;
 mod trace;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod view;
-#[cfg(all(target_os = "macos", feature = "workloads"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod watch;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod workload;
