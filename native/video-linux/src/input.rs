@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     ffi::{c_int, c_void},
     fs::File,
     ops::Deref,
@@ -60,6 +61,12 @@ impl Meter {
 /// to 0.3 seconds, and four times as many take five. Usual parts have a few hundred.
 const MAX_ADDED: u32 = 50_000;
 
+/// Most parts that the lists of a fragmented film may have together, wherever a handle comes
+/// across them. For a part that it did not know, FFmpeg moves all behind it, which takes up
+/// to 0.6 seconds for so many. outline.rs lets 65,535 through where it looks. A few more can
+/// be behind the place where it ends the film, or within a part.
+const MAX_LISTED: u32 = 70_000;
+
 /// Owned by a handle. `C` is a reference for a call that waits for its result, and
 /// can be an [`Arc`] for a handle that outlives one.
 pub struct Input<C> {
@@ -77,13 +84,17 @@ pub struct Input<C> {
     patches: Arc<[Patch]>,
     /// How many of [`MAX_ADDED`] are left, while it looks for a place.
     left: Cell<Option<u32>>,
+    /// How many of [`MAX_LISTED`] are left.
+    listed: Cell<u32>,
+    /// The lists that were counted. FFmpeg can read one again, and knows its parts then.
+    lists: Cell<BTreeSet<u64>>,
     /// The end of the last read, and where the next one goes on.
-    tail: Cell<([u8; TABLE - 1], u64)>,
+    tail: Cell<([u8; HEAD - 1], u64)>,
 }
 
-/// How much of a table of frames says how many it has: its length, name, version with
-/// flags, and their number.
-const TABLE: usize = 16;
+/// How much of a list of parts says how many it has, at most: its length and name, and 32
+/// bytes with their number at the end. A table of frames says it within 16 bytes.
+const HEAD: usize = 40;
 
 impl<C: Deref<Target = AtomicBool>> Input<C> {
     pub fn new(
@@ -104,7 +115,9 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
             meter,
             patches,
             left: Cell::new(None),
-            tail: Cell::default(),
+            listed: Cell::new(MAX_LISTED),
+            lists: Cell::default(),
+            tail: Cell::new(([0; HEAD - 1], 0)),
         }
     }
 
@@ -114,33 +127,69 @@ impl<C: Deref<Target = AtomicBool>> Input<C> {
         self.left.set(is_limited.then_some(MAX_ADDED));
     }
 
-    /// Counts the frames in the tables that are read. FFmpeg goes through them without
-    /// leaving anything out, so none is missed.
+    /// Counts the frames in the tables that are read, and the parts in the lists. FFmpeg
+    /// goes through them without leaving anything out, so none is missed.
     fn count_added(&self, start: u64, bytes: &[u8]) -> Result<(), MediaError> {
-        let Some(mut left) = self.left.get() else {
-            return Ok(());
-        };
         let (tail, end) = self.tail.get();
         let tail = match end == start {
             true => tail,
-            false => Default::default(),
+            false => [0; HEAD - 1],
         };
+        let old = tail.len();
         let bytes = [&tail, bytes].concat();
-        for table in bytes.array_windows::<TABLE>() {
-            let [length @ .., b't', b'r', b'u', b'n', _, _, _, _, a, b, c, d] = *table else {
-                continue;
+        for (at, name) in bytes.array_windows().enumerate() {
+            let is_list = match name {
+                b"sidx" => true,
+                b"trun" => false,
+                _ => continue,
             };
-            let count = match length {
-                // The real one comes next, and moves the rest. Nobody needs that many bits.
-                [0, 0, 0, 1] => u32::MAX,
-                _ => u32::from_be_bytes([a, b, c, d]),
+            // Behind the version and flags. In a list, it is behind four numbers, two of
+            // which can have 64 bits.
+            let version = bytes.get(at + 4).copied();
+            let count = match (is_list, version) {
+                (false, _) => at + 8..at + 12,
+                (true, Some(0)) => at + 26..at + 28,
+                (true, Some(1)) => at + 34..at + 36,
+                // FFmpeg passes others.
+                _ => continue,
             };
-            left = left.checked_sub(count).ok_or(MediaError::TooLarge)?;
+            // Nobody needs a length of 64 bits, which would move the number.
+            let is_long =
+                at.checked_sub(4).and_then(|at| bytes.get(at..at + 4)) == Some(&[0, 0, 0, 1]);
+            let count = match bytes.get(count.clone()).filter(|_| count.end > old) {
+                Some(_) if is_long => u32::MAX,
+                Some(count) => count
+                    .iter()
+                    .fold(0, |sum, byte| sum << 8 | u32::from(*byte)),
+                // It comes with the next read, or came with the last one.
+                None => continue,
+            };
+            match is_list {
+                true => self.add_listed((start + at as u64).saturating_sub(old as u64), count)?,
+                false => self.add_frames(count)?,
+            }
         }
-        self.left.set(Some(left));
-        let tail = bytes.last_chunk().copied().unwrap_or_default();
-        self.tail
-            .set((tail, start + (bytes.len() - tail.len()) as u64));
+        let tail = bytes.last_chunk().copied().unwrap_or([0; HEAD - 1]);
+        self.tail.set((tail, start + (bytes.len() - old) as u64));
+        Ok(())
+    }
+
+    fn add_frames(&self, count: u32) -> Result<(), MediaError> {
+        if let Some(left) = self.left.get() {
+            let left = left.checked_sub(count).ok_or(MediaError::TooLarge)?;
+            self.left.set(Some(left));
+        }
+        Ok(())
+    }
+
+    fn add_listed(&self, place: u64, count: u32) -> Result<(), MediaError> {
+        let mut lists = self.lists.take();
+        let is_new = lists.insert(place);
+        self.lists.set(lists);
+        if is_new {
+            let left = self.listed.get().checked_sub(count);
+            self.listed.set(left.ok_or(MediaError::TooLarge)?);
+        }
         Ok(())
     }
 
@@ -334,6 +383,37 @@ mod tests {
                     false => Err(MediaError::TooLarge),
                 };
                 assert_eq!(count(), expected, "{length}");
+            }
+        }
+    }
+
+    #[test]
+    fn lists_of_parts_count_once_and_for_the_life_of_a_handle() {
+        let list = |version: u8, count: u16| {
+            let head = [&[0, 0, 0, 40], &b"sidx"[..], &[version, 0, 0, 0]].concat();
+            let times = if version == 0 { 18 } else { 26 };
+            [head, vec![0; times], count.to_be_bytes().to_vec()].concat()
+        };
+        let whole = |last| [list(0, 40_000), vec![7; 5], list(1, last)].concat();
+        let too_large = Err(MediaError::TooLarge);
+        for length in 1..80 {
+            for (last, expected) in [(30_000, Ok(())), (30_001, too_large)] {
+                let cancelled = AtomicBool::new(false);
+                let file = Arc::new(File::open("/dev/null").unwrap());
+                let input = Input::new(file, 0, 0, &cancelled, Arc::default(), Arc::default());
+                let count = |bytes: &[u8], start| {
+                    let mut pieces = (start..).step_by(length).zip(bytes.chunks(length));
+                    pieces.try_for_each(|(start, piece)| input.count_added(start, piece))
+                };
+                assert_eq!(count(&whole(last), 100), expected, "{length}");
+                // FFmpeg passes one with another version.
+                assert_eq!(count(&list(2, u16::MAX), 900), Ok(()), "{length}");
+                if expected.is_ok() {
+                    assert_eq!(count(&whole(last), 100), Ok(()), "again, {length}");
+                    input.limit_added(true);
+                    input.limit_added(false);
+                    assert_eq!(count(&list(0, 1), 500), too_large, "{length}");
+                }
             }
         }
     }

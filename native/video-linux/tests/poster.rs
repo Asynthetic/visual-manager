@@ -871,6 +871,45 @@ fn only_so_many_listed_parts_are_believed() {
     assert!(poster(&copy.0, 64).is_ok());
 }
 
+#[test]
+fn lists_of_parts_count_wherever_they_are() {
+    // Each says that its parts are in front of those of the one before.
+    let lists = |count: u32| -> Vec<u8> {
+        let list = |number| list_of(0, 1, (count - number) << 22, &[16; 65_535]);
+        (0..count).flat_map(list).collect()
+    };
+    let listed = fs::read(fixture("listed.mp4")).unwrap();
+    let head = &listed[..find_box(&listed, b"sidx").0];
+    let (part, length) = find_box(&listed, b"moof");
+    let (header, rest) = listed[part..].split_at(length);
+    let (_, length) = find_box(rest, b"mdat");
+    let data = &rest[..length];
+    let cancelled = AtomicBool::new(false);
+
+    // Within the first part, where the film cannot end yet.
+    let inside = [head, header, &lists(2), data].concat();
+    let copy = Copy::with("inside.mp4", &inside);
+    let too_large = Some(MediaError::TooLarge);
+    assert_eq!(video::probe(&copy.0, &cancelled).err(), too_large);
+    assert_eq!(poster(&copy.0, 64).err(), too_large);
+
+    // Behind a list for a track that is not there.
+    let first = [header, data].concat();
+    let parts = [&first[..], &lists(2), &first].concat();
+    let other = list_of(0, 9, 0, &[parts.len() as u32]);
+    let copy = Copy::with("other.mp4", &[head, &other, &parts].concat());
+    assert_eq!(video::probe(&copy.0, &cancelled).unwrap().duration, None);
+    assert!(poster(&copy.0, 64).is_ok());
+
+    // In a later part, where a seek leads.
+    let second = [header, &lists(2), data].concat();
+    let list = list_of(0, 1, 0, &[first.len() as u32, second.len() as u32]);
+    let copy = Copy::with("later.mp4", &[head, &list, &first, &second].concat());
+    let (picture, cost) = poster_observed(&copy.0, 64, &cancelled, BUDGET, |_| {});
+    assert!(picture.is_ok());
+    assert!(cost.packets > 12 && cost.bytes < 1 << 20, "{cost:?}");
+}
+
 /// `h264.mp4` with other tables and edits.
 fn with_tables(tables: &[Vec<u8>], edits: &[u32]) -> Vec<u8> {
     let mut film = fs::read(fixture("h264.mp4")).unwrap();
