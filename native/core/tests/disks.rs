@@ -730,6 +730,51 @@ fn photos_that_went_from_another_disk_do_not_make_an_edit_doubtful() {
     );
 }
 
+/// `count` photos of one size, all sampled.
+fn few(folder: &Folder, count: usize) -> Document {
+    fs::create_dir(folder.card()).unwrap();
+    for index in 0..count {
+        photo(&folder.card(), index, 1, 0);
+    }
+    saved(&folder.card(), true)
+}
+
+/// Whether the disk is the right one, a photo changed behind its time has to wait.
+#[test]
+fn one_contradiction_in_a_small_workspace_makes_no_other_disk() {
+    for count in [1, 2] {
+        let folder = Folder::new();
+        let document = few(&folder, count);
+        photo(&folder.card(), 0, 9, 0);
+        photo(&folder.card(), 100, 1, 0);
+        let (workspace, applied) = reopen(&document);
+        assert_eq!(found_and_held(&workspace), (count, 1), "{count}");
+        assert_eq!(
+            (applied.added.len(), workspace.doubts().unwrap().new),
+            (1, 0)
+        );
+    }
+}
+
+#[test]
+fn new_files_need_no_question_because_one_or_two_photos_changed_or_went() {
+    let folder = Folder::new();
+    let document = few(&folder, 2);
+    // One was edited and one deleted.
+    write(&folder.card(), 0, 200_000, 9);
+    fs::remove_file(path(&folder.card(), 1)).unwrap();
+    photo(&folder.card(), 100, 1, 0);
+    let (workspace, applied) = reopen(&document);
+    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+
+    let folder = Folder::new();
+    let document = few(&folder, 1);
+    fs::remove_file(path(&folder.card(), 0)).unwrap();
+    photo(&folder.card(), 100, 1, 0);
+    let (workspace, applied) = reopen(&document);
+    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+}
+
 /// Only the right ones are offered once one of them was located.
 #[test]
 fn moved_files_with_other_contents_are_not_offered() {
