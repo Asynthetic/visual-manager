@@ -54,6 +54,8 @@ pub struct Recovery {
     session: String,
     /// The copy that this session has written.
     current: Option<PathBuf>,
+    /// Copies that it has left, with the version of a file that has the same work.
+    left: Vec<(PathBuf, Origin)>,
 }
 
 /// A copy that an earlier session left behind.
@@ -79,6 +81,7 @@ impl Recovery {
             _lock: lock,
             session,
             current: None,
+            left: Vec::new(),
         };
         let now = SystemTime::now();
         for copy in recovery.ended() {
@@ -134,9 +137,21 @@ impl Recovery {
         }
     }
 
-    /// Leaves the copy of this session to the next one, whatever this one does.
-    pub fn leave(&mut self) {
-        self.current = None;
+    /// Leaves the copy of this session to the next one, whatever this one does. Only if
+    /// its work was saved as a version of a file, that can [supersede](Self::supersede)
+    /// it.
+    pub fn leave(&mut self, saved_as: Option<Origin>) {
+        // Nobody could recognize a version that is not known.
+        let saved_as = saved_as.filter(|origin| origin.revision.is_some());
+        self.left.extend(self.current.take().zip(saved_as));
+    }
+
+    /// Removes the copies that were left with the work of this version of a file,
+    /// because work that was based on it is safe now.
+    pub fn supersede(&mut self, base: &Origin) {
+        for (copy, _) in self.left.extract_if(.., |(_, saved_as)| saved_as == base) {
+            let _ = fs::remove_file(copy);
+        }
     }
 
     /// Copies of sessions that have ended, newest first.
@@ -530,7 +545,7 @@ mod tests {
         let mut session = folder.open();
         let mut document = Document::new();
         session.write(document.clone(), None).unwrap();
-        session.leave();
+        session.leave(None);
         let left = document.clone();
         document.next_key = 7;
         session.write(document.clone(), None).unwrap();
@@ -546,6 +561,34 @@ mod tests {
         let copies = folder.open().abandoned();
         assert_eq!(copies.len(), 1);
         assert_eq!(read(&copies[0]).unwrap().0, left);
+    }
+
+    #[test]
+    fn only_the_same_version_of_a_file_supersedes_a_copy() {
+        let folder = Folder::new();
+        let mut session = folder.open();
+        let unknown = Origin {
+            revision: None,
+            ..origin()
+        };
+        let elsewhere = Origin {
+            path: "/somewhere/b.vmanager".into(),
+            ..origin()
+        };
+        for saved_as in [None, Some(unknown.clone()), Some(origin())] {
+            session.write(Document::new(), None).unwrap();
+            session.leave(saved_as);
+        }
+        // The present one is not one that was left.
+        session.write(Document::new(), Some(&origin())).unwrap();
+        for base in [&unknown, &elsewhere] {
+            session.supersede(base);
+            assert_eq!(folder.count(), 1 + 4);
+        }
+        session.supersede(&origin());
+        assert_eq!(folder.count(), 1 + 3);
+        session.discard();
+        assert_eq!(folder.count(), 1 + 2);
     }
 
     /// A document with one file of a folder that does not exist, and where it is saved.
