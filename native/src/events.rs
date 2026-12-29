@@ -39,7 +39,7 @@ mod linux {
         time::Instant,
     };
 
-    use visual_manager_core::live::{Coverage, Hints, Watcher};
+    use visual_manager_core::live::{Coverage, FolderNumber, Hints, Watcher};
 
     /// Folders to watch, out of those that all programs of the user share. Older systems
     /// allow 8192 in total.
@@ -116,8 +116,14 @@ mod linux {
         }
 
         /// Watches a folder for more than before.
-        fn add(&self, folder: &Path, mask: u32, note: impl FnOnce(&mut Place)) {
-            let Some(queue) = &self.queue else { return };
+        fn add(
+            &self,
+            folder: &Path,
+            mask: u32,
+            note: impl FnOnce(&mut Place),
+        ) -> Option<FolderNumber> {
+            let queue = self.queue.as_ref()?;
+            let mut added = None;
             // Held until the number is noted, or a report could come for an unknown one.
             let mut known = self.known();
             match watch(queue, folder, mask | libc::IN_MASK_ADD) {
@@ -135,6 +141,7 @@ mod linux {
                         place.path = folder.into();
                         note(place);
                         known.left_out.remove(folder);
+                        added = Some(folder_number(number));
                     }
                 }
                 // Then there is nothing in it either.
@@ -142,6 +149,7 @@ mod linux {
                 Err(_) => drop(known.left_out.insert(folder.into())),
             }
             self.left_out.store(known.left_out.len(), Ordering::Relaxed);
+            added
         }
 
         fn check_disk(&self, folder: &Path) {
@@ -152,9 +160,9 @@ mod linux {
     }
 
     impl Watcher for Inotify {
-        fn watch(&self, folder: &Path) {
+        fn watch(&self, folder: &Path) -> Option<FolderNumber> {
             self.check_disk(folder);
-            self.add(folder, ALL | libc::IN_DONT_FOLLOW, |it| it.is_whole = true);
+            self.add(folder, ALL | libc::IN_DONT_FOLLOW, |it| it.is_whole = true)
         }
 
         fn watch_root(&self, root: &Path) {
@@ -165,30 +173,26 @@ mod linux {
             }
         }
 
-        fn watch_files(&self, folder: &Path, names: &[&OsStr]) {
+        fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {
             self.check_disk(folder);
             let names = names.iter().map(|&name| name.to_owned());
             // Without its parent, nothing else tells that they went away with the folder.
             let mask = ALL | libc::IN_MOVE_SELF;
-            self.add(folder, mask, |it| it.files.extend(names));
+            self.add(folder, mask, |it| it.files.extend(names))
         }
 
         /// The kernel gives a folder one number for as long as it is watched, wherever it is,
-        /// and forgets it when the disk goes.
-        fn is_watching(&self, folder: &Path) -> bool {
-            let Some(queue) = &self.queue else {
-                return false;
-            };
+        /// and forgets it when the disk goes. It counts upwards, so one that is only asked
+        /// for gets a number that no other has.
+        fn number(&self, folder: &Path) -> Option<FolderNumber> {
+            let queue = self.queue.as_ref()?;
             let known = self.known();
             // This is watched for in each of them, so nothing changes.
-            let Ok(number) = watch(queue, folder, libc::IN_DELETE | libc::IN_MASK_ADD) else {
-                return false;
-            };
-            let is_known = known.places.contains_key(&number);
-            if !is_known {
+            let number = watch(queue, folder, libc::IN_DELETE | libc::IN_MASK_ADD).ok()?;
+            if !known.places.contains_key(&number) {
                 unwatch(queue, number);
             }
-            is_known
+            Some(folder_number(number))
         }
 
         /// Returns at once if a folder is just being added, which can take long on a disk
@@ -356,6 +360,10 @@ mod linux {
             ..0 => Err(io::Error::last_os_error()),
             number => Ok(number),
         }
+    }
+
+    fn folder_number(number: c_int) -> FolderNumber {
+        FolderNumber(number.unsigned_abs().into())
     }
 
     fn unwatch(queue: &File, number: c_int) {
@@ -604,24 +612,28 @@ mod linux {
             let (place, away) = (folder.0.join("place"), folder.0.join("away"));
             fs::create_dir(&place).unwrap();
             let watcher = Inotify::new();
-            assert!(!watcher.is_watching(&place));
-            watcher.watch(&place);
-            assert!(watcher.is_watching(&place));
+            let before = watcher.number(&place);
+            let number = watcher.watch(&place);
+            assert!(number.is_some() && number != before);
+            assert_eq!(watcher.number(&place), number);
             fs::rename(&place, &away).unwrap();
-            assert!(!watcher.is_watching(&place), "it is gone");
+            assert_eq!(watcher.number(&place), None, "it is gone");
             fs::create_dir(&place).unwrap();
-            assert!(!watcher.is_watching(&place));
+            let other = watcher.number(&place);
+            assert!(other.is_some() && other != number);
+            assert_ne!(watcher.number(&place), other, "nobody watches it");
             // Asking changes nothing about what is reported.
             fs::write(place.join("a"), "").unwrap();
             assert_eq!(names(&watcher, &folder), files(&[]));
             fs::remove_dir_all(&place).unwrap();
             fs::rename(&away, &place).unwrap();
-            assert!(watcher.is_watching(&place));
+            assert_eq!(watcher.number(&place), number);
             fs::write(place.join("a"), "").unwrap();
             assert_eq!(names(&watcher, &folder), files(&["place/a"]));
             // One that is watched for single files is known as well.
-            watcher.watch_files(&folder.0, &[OsStr::new("b")]);
-            assert!(watcher.is_watching(&folder.0));
+            let number = watcher.watch_files(&folder.0, &[OsStr::new("b")]);
+            assert!(number.is_some());
+            assert_eq!(watcher.number(&folder.0), number);
             fs::write(folder.0.join("b"), "").unwrap();
             assert_eq!(names(&watcher, &folder), files(&["b"]));
         }

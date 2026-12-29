@@ -507,6 +507,7 @@ fn a_fitting_file_is_unconfirmed_until_nothing_on_its_disk_can_be_in_doubt() {
             progress: Progress::default(),
             findings,
             volumes: Vec::new(),
+            folders: Vec::new(),
             flushed_at: Instant::now(),
             end,
         };
@@ -1035,6 +1036,7 @@ fn doubts_of(held: &[(&str, u64)], fitting: &[(&str, u64)], new: &[(&str, u64)])
         progress: Progress::default(),
         findings,
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end,
     };
@@ -1310,6 +1312,7 @@ fn an_event_on_a_held_file_does_not_accept_it() {
         progress: Progress::default(),
         findings: Vec::new(),
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end: Some(ScanEnd::Interrupted),
     });

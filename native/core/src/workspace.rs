@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
@@ -21,7 +22,7 @@ use crate::{
         Asset, AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision,
     },
     layout,
-    live::{self, Entry, MOST_HOLDS, Pass, Question, Seen, Stamp},
+    live::{self, Entry, FolderNumber, MOST_HOLDS, Pass, Question, Seen, Stamp},
     previews::Shown,
     scene::{Object, ObjectId, Scene, Selection},
     survey::{Absence, Finding, Known, Scope},
@@ -164,6 +165,8 @@ pub struct Workspace {
     /// What was found of files that fit, but are on a disk in doubt. It takes the place
     /// of what was saved once the user agrees.
     unconfirmed: HashMap<AssetId, Revision>,
+    /// Folders whose files are known since the last survey, for [`live::look`].
+    judged: Arc<HashSet<FolderNumber>>,
     id: DocumentId,
     next_key: u64,
     next_slot: usize,
@@ -196,6 +199,7 @@ impl Default for Workspace {
             doubtful: Vec::new(),
             strangers: Vec::new(),
             unconfirmed: HashMap::new(),
+            judged: Arc::default(),
             id: DocumentId::random(),
             next_key: 1,
             next_slot: 0,
@@ -228,6 +232,8 @@ impl Workspace {
     pub fn resume(&mut self, generation: Generation) {
         self.generation = Some(generation);
         self.ingestion = Ingestion::Running(Progress::default());
+        // Each survey has a watcher of its own.
+        self.judged = Arc::default();
         self.forget_doubts();
     }
 
@@ -542,6 +548,7 @@ impl Workspace {
             self.note(finding, &mut applied);
         }
         self.admit(batch.observations, &mut applied);
+        Arc::make_mut(&mut self.judged).extend(batch.folders);
         if !batch.volumes.is_empty() {
             self.volumes = batch.volumes;
         }
@@ -632,6 +639,7 @@ impl Workspace {
             away: away.filter(|it| it.1 != Presence::Found).collect(),
             unconfirmed: self.unconfirmed.keys().copied().collect(),
             is_in_doubt: self.is_in_doubt(),
+            judged: self.judged.clone(),
             volumes: self.volumes.clone(),
             limits,
             room: limits.max_entries.saturating_sub(self.catalog.len()),
@@ -722,6 +730,9 @@ impl Workspace {
         {
             progress.files = progress.files.saturating_add_signed(counted);
             progress.directories = seen.folders.unwrap_or(progress.directories);
+        }
+        if seen.is_done() {
+            Arc::make_mut(&mut self.judged).extend(seen.judged.drain(..));
         }
         is_news.then_some(applied)
     }

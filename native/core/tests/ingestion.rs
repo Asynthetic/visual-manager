@@ -387,6 +387,7 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
         progress: held.progress.clone(),
         findings: Vec::new(),
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end: None,
     };
@@ -419,6 +420,7 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
         progress: Progress::default(),
         findings: Vec::new(),
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end: Some(ScanEnd::EntryLimit),
     };
@@ -433,6 +435,7 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
         progress: batch.progress.clone(),
         findings: Vec::new(),
         volumes: Vec::new(),
+        folders: Vec::new(),
         flushed_at: Instant::now(),
         end: None,
     };

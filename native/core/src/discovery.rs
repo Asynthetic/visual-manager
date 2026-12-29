@@ -27,7 +27,7 @@ use std::{
 use crate::{
     cache,
     identity::{FileKey, Locator, Observation, Revision},
-    live::{self, Watcher},
+    live::{self, FolderNumber, Watcher},
     survey::{self, Finding, Known, Scope},
 };
 
@@ -97,12 +97,17 @@ pub struct Batch {
     pub findings: Vec<Finding>,
     /// Mount points of the disks in use, on the last batch of a survey.
     pub volumes: Vec<PathBuf>,
+    /// Folders that were looked at and are watched since. Those of a survey are all on its
+    /// last batch, when it is known what became of the files in them.
+    pub folders: Vec<FolderNumber>,
     /// When the reader handed the batch over, before any wait for queue space.
     pub flushed_at: Instant,
     /// Present on the last batch only.
     pub end: Option<ScanEnd>,
 }
 
+/// One exists at a time, so it does not matter that most of it is empty without a batch.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Poll {
     Batch(Batch),
@@ -314,6 +319,7 @@ impl Discovery {
                 progress: Progress::default(),
                 findings: Vec::new(),
                 volumes: Vec::new(),
+                folders: Vec::new(),
                 flushed_at: Instant::now(),
                 end: Some(ScanEnd::Interrupted),
             },
@@ -356,6 +362,7 @@ fn read_requests(shared: &Shared, run: fn(Request)) {
 struct Batcher<E> {
     generation: Generation,
     observations: Vec<Observation>,
+    folders: Vec<FolderNumber>,
     since: Instant,
     emit: E,
 }
@@ -375,6 +382,7 @@ impl<E: FnMut(Batch) -> bool> Batcher<E> {
             progress: progress.clone(),
             findings: Vec::new(),
             volumes: Vec::new(),
+            folders: std::mem::take(&mut self.folders),
             flushed_at: Instant::now(),
             end,
         });
@@ -396,6 +404,7 @@ pub(crate) fn traverse(
     let mut batcher = Batcher {
         generation,
         observations: Vec::new(),
+        folders: Vec::new(),
         since: Instant::now(),
         emit,
     };
@@ -407,7 +416,7 @@ pub(crate) fn traverse(
             return;
         }
         if let Some(watcher) = watcher {
-            watcher.watch(&directory);
+            batcher.folders.extend(watcher.watch(&directory));
         }
         let entries = match open_directory(&directory) {
             Ok(entries) => entries,
@@ -493,19 +502,20 @@ fn answer(
     mut send: impl FnMut(Batch) -> bool,
 ) {
     let Questions { known, mut volumes } = questions;
-    let mut observed = Vec::new();
+    let (mut observed, mut folders) = (Vec::new(), Vec::new());
+    if let Some(watcher) = watcher {
+        folders = live::watch_known(watcher, root, &known);
+    }
     let mut last = None;
     let collect = |mut batch: Batch| {
         observed.append(&mut batch.observations);
+        folders.append(&mut batch.folders);
         if batch.end.is_some() {
             last = Some(batch);
             return true;
         }
         send(batch)
     };
-    if let Some(watcher) = watcher {
-        live::watch_known(watcher, root, &known);
-    }
     if let Some(root) = root {
         traverse(generation, root, limits, watcher, &is_cancelled, collect);
         if last.is_none() {
@@ -520,13 +530,14 @@ fn answer(
     let Some((findings, new)) = compared else {
         return;
     };
-    let mut batch = |findings, observations, volumes, end| {
+    let mut batch = |findings, observations, volumes, folders, end| {
         send(Batch {
             generation,
             observations,
             progress: progress.clone(),
             findings,
             volumes,
+            folders,
             flushed_at: Instant::now(),
             end,
         })
@@ -535,17 +546,17 @@ fn answer(
     // Known files come first, so that new ones are placed around all of them.
     while findings.len() > 0 {
         let some = findings.by_ref().take(BATCH_SIZE).collect();
-        if !batch(some, Vec::new(), Vec::new(), None) {
+        if !batch(some, Vec::new(), Vec::new(), Vec::new(), None) {
             return;
         }
     }
     while new.len() > 0 {
         let some = new.by_ref().take(BATCH_SIZE).collect();
-        if !batch(Vec::new(), some, Vec::new(), None) {
+        if !batch(Vec::new(), some, Vec::new(), Vec::new(), None) {
             return;
         }
     }
-    batch(Vec::new(), Vec::new(), volumes, end);
+    batch(Vec::new(), Vec::new(), volumes, folders, end);
 }
 
 /// Opens a directory unless its final component is a symlink. The check and the

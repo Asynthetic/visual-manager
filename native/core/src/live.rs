@@ -6,9 +6,11 @@
 //! quiet, and each is then looked at, in the same way as by a survey.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,21 +25,27 @@ use crate::{
 pub trait Watcher: Send + Sync {
     /// Reports from now on what happens in a folder, but not in those inside it. Called
     /// right before the folder is read, so that nothing can happen unnoticed between.
-    fn watch(&self, folder: &Path);
+    /// Returns its number, unless it cannot be watched.
+    fn watch(&self, folder: &Path) -> Option<FolderNumber>;
     /// Reports when the folder that is read as a whole comes, goes or is replaced.
     fn watch_root(&self, root: &Path);
-    /// Reports what happens to these files of a folder, and nothing else there.
-    fn watch_files(&self, folder: &Path, names: &[&OsStr]);
-    /// Whether the folder that has this path now is one that is watched already. Then it
-    /// was there all the time, and so was its disk: whatever takes the place of either is
-    /// another folder. False if that is not certain.
-    fn is_watching(&self, folder: &Path) -> bool;
+    /// Reports what happens to these files of a folder, and nothing else there. Returns
+    /// its number as [`Self::watch`] does.
+    fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber>;
+    /// The number of the folder that has this path now. None if there is none, or
+    /// if nobody can tell.
+    fn number(&self, folder: &Path) -> Option<FolderNumber>;
     /// Hands over what was reported since the last call.
     fn collect(&self, hints: &mut Hints, now: Instant);
     fn coverage(&self) -> Coverage;
     /// How many folders are watched as a whole, if none had to be left out.
     fn folders(&self) -> Option<usize>;
 }
+
+/// Names a folder for as long as it is watched. Whatever takes its place, or that of its
+/// disk, has another number, and none is ever used twice by one [`Watcher`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FolderNumber(pub u64);
 
 /// How much of what happens a [`Watcher`] can report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +346,9 @@ pub struct Question {
     pub(crate) unconfirmed: HashSet<AssetId>,
     /// See [`crate::workspace::Workspace::is_in_doubt`].
     pub(crate) is_in_doubt: bool,
+    /// Folders whose files were taken for the right ones, or judged. That a folder is
+    /// watched says nothing: that begins before anybody has looked at its files.
+    pub(crate) judged: Arc<HashSet<FolderNumber>>,
     pub(crate) volumes: Vec<PathBuf>,
     pub(crate) limits: Limits,
     /// How many more files the workspace takes.
@@ -361,6 +372,8 @@ pub struct Seen {
     pub(crate) is_all_read: bool,
     /// How many folders are read by now, if that is known.
     pub(crate) folders: Option<usize>,
+    /// Those that were looked at, to be known as judged once all of this is taken over.
+    pub(crate) judged: Vec<FolderNumber>,
     pub(crate) looked_at: HashSet<AssetId>,
     /// What it answers, in case it comes too late.
     pub pass: Pass,
@@ -401,8 +414,13 @@ impl Seen {
     }
 }
 
-/// Lets a watcher report on all known files outside of the folder that is read.
-pub(crate) fn watch_known(watcher: &dyn Watcher, root: Option<&Path>, known: &[Known]) {
+/// Lets a watcher report on all known files outside of the folder that is read, and
+/// returns the folders that they are in.
+pub(crate) fn watch_known(
+    watcher: &dyn Watcher,
+    root: Option<&Path>,
+    known: &[Known],
+) -> Vec<FolderNumber> {
     let mut folders: BTreeMap<&Path, Vec<&OsStr>> = BTreeMap::new();
     for known in known {
         let path = known.locator.as_path();
@@ -412,39 +430,72 @@ pub(crate) fn watch_known(watcher: &dyn Watcher, root: Option<&Path>, known: &[K
             folders.entry(folder).or_default().push(name);
         }
     }
-    for (folder, names) in folders {
-        watcher.watch_files(folder, &names);
-    }
+    let watch = |(folder, names): (&Path, Vec<_>)| watcher.watch_files(folder, &names);
+    folders.into_iter().filter_map(watch).collect()
 }
 
-/// Whether no other disk can have come where files are known or looked for since these
-/// folders were read. Has to be asked before they are watched anew.
-fn is_same_place(watcher: &dyn Watcher, root: Option<&Path>, known: &[Known]) -> bool {
-    if root.is_some_and(|root| !watcher.is_watching(root)) {
-        return false;
+/// Tells the folders that were judged from those that may be on another disk.
+struct Places<'a> {
+    watcher: Option<&'a dyn Watcher>,
+    root: Option<&'a Path>,
+    judged: &'a HashSet<FolderNumber>,
+    /// What was found out so far.
+    known: RefCell<HashMap<PathBuf, Option<bool>>>,
+}
+
+impl Places<'_> {
+    /// Whether the files in a folder are on a disk that was there all the time since they
+    /// were judged. None if nobody can tell.
+    fn is_judged(&self, folder: &Path) -> Option<bool> {
+        if let Some(&known) = self.known.borrow().get(folder) {
+            return known;
+        }
+        let is_judged = self.find_out(folder);
+        self.known.borrow_mut().insert(folder.into(), is_judged);
+        is_judged
     }
-    let folders: HashSet<_> = known
-        .iter()
-        .filter_map(|known| known.locator.as_path().parent())
-        .collect();
-    folders.into_iter().all(|folder| {
-        let Some(root) = root.filter(|root| folder.starts_with(root)) else {
-            // Nothing tells what is around it. If it is gone, no file is found there.
-            return watcher.is_watching(folder) || !folder.exists();
+
+    fn find_out(&self, folder: &Path) -> Option<bool> {
+        let watcher = self.watcher?;
+        let number = watcher.number(folder);
+        let is_known = |number: Option<_>| number.is_some_and(|it| self.judged.contains(&it));
+        if is_known(number) {
+            return Some(true);
+        }
+        let otherwise = number.map(|_| false);
+        // Nothing tells what is around one that is elsewhere.
+        let Some(root) = self.root.filter(|root| folder.starts_with(root)) else {
+            return otherwise;
         };
         // One that was made since, or is gone, is on the disk of the one around it, unless
         // another disk is mounted there.
-        let inside = folder.ancestors().take_while(|&folder| folder != root);
-        for folder in inside {
-            if watcher.is_watching(folder) {
-                return true;
+        let mut inside = folder;
+        while inside != root
+            && let Some(around) = inside.parent()
+            && !survey::is_mount_point(inside).unwrap_or(false)
+        {
+            if is_known(watcher.number(around)) {
+                return Some(true);
             }
-            if survey::is_mount_point(folder).unwrap_or(false) {
-                return false;
-            }
+            inside = around;
         }
-        true
-    })
+        otherwise
+    }
+
+    /// Whether no other disk can have come where files are known or looked for.
+    fn are_all_judged(&self, known: &[Known]) -> bool {
+        let is_judged = |folder| self.is_judged(folder) == Some(true);
+        let is_outside = |folder: &Path| self.root.is_none_or(|root| !folder.starts_with(root));
+        let folders: HashSet<_> = known
+            .iter()
+            .filter_map(|known| known.locator.as_path().parent())
+            .collect();
+        self.watcher.is_some()
+            && self.root.is_none_or(is_judged)
+            // If one elsewhere is gone, no file is found there.
+            && (folders.into_iter())
+                .all(|folder| is_judged(folder) || is_outside(folder) && !folder.exists())
+    }
 }
 
 /// How many folders lead from the root to a path below it, itself included. None if it
@@ -470,6 +521,7 @@ pub fn look(
         away,
         unconfirmed,
         is_in_doubt,
+        judged,
         mut volumes,
         limits,
         room,
@@ -494,19 +546,12 @@ pub fn look(
         };
         folders.sort_unstable();
     }
-    // Only another disk is a reason to judge what is found. While it is the same one, files
-    // that differ were edited, also those whose writers have not closed them, and so
-    // nothing was reported about them yet.
-    let is_same = |watcher| is_same_place(watcher, root, &known);
-    let scope = match pass.everything && (is_in_doubt || !watcher.is_some_and(is_same)) {
-        true => Scope::Whole,
-        false => Scope::Part,
-    };
+    let mut looked_in = Vec::new();
     if let Some(watcher) = watcher.filter(|_| pass.everything) {
         if let Some(root) = root {
             watcher.watch_root(root);
         }
-        watch_known(watcher, root, &known);
+        looked_in = watch_known(watcher, root, &known);
     }
 
     let (mut observed, mut read, mut looks) = (Vec::new(), None, 0);
@@ -518,6 +563,7 @@ pub fn look(
         let mut last = None;
         let collect = |mut batch: discovery::Batch| {
             observed.append(&mut batch.observations);
+            looked_in.append(&mut batch.folders);
             last = batch.end.map(|end| (batch.progress, end));
             true
         };
@@ -536,6 +582,19 @@ pub fn look(
         }
     }
 
+    // Only another disk is a reason to judge what is found. While it is the same one, files
+    // that differ were edited, also those whose writers have not closed them, and so
+    // nothing was reported about them yet.
+    let places = Places {
+        watcher,
+        root,
+        judged: &judged,
+        known: RefCell::default(),
+    };
+    let scope = match pass.everything && (is_in_doubt || !places.are_all_judged(&known)) {
+        true => Scope::Whole,
+        false => Scope::Part,
+    };
     let entries: HashSet<&Path> = pass.entries.iter().map(|it| it.path.as_path()).collect();
     let is_inside = |path: &Path| path.ancestors().skip(1).any(|it| hinted.contains(it));
     if scope == Scope::Whole {
@@ -618,6 +677,7 @@ pub fn look(
         read,
         is_all_read: false,
         folders: watcher.and_then(Watcher::folders),
+        judged: looked_in,
         looked_at: revisions.into_keys().collect(),
         pass,
         named,

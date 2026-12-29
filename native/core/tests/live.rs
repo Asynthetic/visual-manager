@@ -3,13 +3,13 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -21,7 +21,7 @@ use visual_manager_core::{
     document::Root,
     geometry::Rect,
     identity::{AssetId, Locator},
-    live::{self, Coverage, Hints, Pass, Question, Seen, Watcher},
+    live::{self, Coverage, FolderNumber, Hints, Pass, Question, Seen, Watcher},
     scene::Selection,
     survey::{self, Absence},
     workspace::{Applied, Filter, Ingestion, Presence, Workspace},
@@ -828,33 +828,68 @@ fn nothing_is_seen_once_nobody_waits_for_it() {
     }
 }
 
-/// Remembers what it was asked to watch, and uses the last moment to change it.
+/// Remembers what it was asked to watch.
 #[derive(Default)]
 struct Fake {
     folders: Mutex<BTreeSet<PathBuf>>,
     root: Mutex<Option<PathBuf>>,
     files: Mutex<BTreeSet<PathBuf>>,
-    /// Folders that were there all the time.
-    lasting: BTreeSet<PathBuf>,
+    /// Uses the last moment before a folder is read to change it.
+    is_late: AtomicBool,
+    numbers: Mutex<HashMap<PathBuf, FolderNumber>>,
+    last_number: AtomicU64,
+}
+
+impl Fake {
+    fn late() -> Self {
+        let watcher = Self::default();
+        watcher.is_late.store(true, Ordering::Relaxed);
+        watcher
+    }
+
+    /// Another folder takes this place.
+    fn exchange(&self, folder: &Path) {
+        self.numbers.lock().unwrap().remove(folder);
+    }
+
+    fn next(&self) -> FolderNumber {
+        FolderNumber(self.last_number.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn note(&self, folder: &Path) -> Option<FolderNumber> {
+        let mut numbers = self.numbers.lock().unwrap();
+        let number = numbers.entry(folder.into());
+        folder
+            .exists()
+            .then(|| *number.or_insert_with(|| self.next()))
+    }
 }
 
 impl Watcher for Fake {
-    fn watch(&self, folder: &Path) {
+    fn watch(&self, folder: &Path) -> Option<FolderNumber> {
         self.folders.lock().unwrap().insert(folder.into());
-        let _ = fs::write(folder.join("late"), "");
+        if self.is_late.load(Ordering::Relaxed) {
+            let _ = fs::write(folder.join("late"), "");
+        }
+        self.note(folder)
     }
 
     fn watch_root(&self, root: &Path) {
         *self.root.lock().unwrap() = Some(root.into());
     }
 
-    fn watch_files(&self, folder: &Path, names: &[&OsStr]) {
+    fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {
         let paths = names.iter().map(|name| folder.join(name));
         self.files.lock().unwrap().extend(paths);
+        self.note(folder)
     }
 
-    fn is_watching(&self, folder: &Path) -> bool {
-        self.lasting.contains(folder)
+    fn number(&self, folder: &Path) -> Option<FolderNumber> {
+        if !folder.exists() {
+            return None;
+        }
+        let known = self.numbers.lock().unwrap().get(folder).copied();
+        Some(known.unwrap_or_else(|| self.next()))
     }
 
     fn collect(&self, _: &mut Hints, _: Instant) {}
@@ -866,6 +901,160 @@ impl Watcher for Fake {
     fn folders(&self) -> Option<usize> {
         Some(self.folders.lock().unwrap().len())
     }
+}
+
+/// As [`open`], but knows the folders again.
+fn open_with(watcher: &Arc<Fake>, root: &Path) -> Workspace {
+    let (mut discovery, mut workspace) = (Discovery::default(), Workspace::default());
+    discovery.watch_with(Some(watcher.clone()));
+    let generation = discovery.start(root.into(), LIMITS).unwrap();
+    workspace.begin(generation, root.into());
+    finish(&mut discovery, &mut workspace);
+    workspace
+}
+
+/// Looks until nothing is left to look at, as the app does, and returns how often that was.
+fn follow_with(watcher: &Fake, workspace: &mut Workspace, pass: Pass) -> usize {
+    let (mut hints, now) = (Hints::default(), Instant::now());
+    hints.put_back(pass, now);
+    for count in 0..10 {
+        let Some(pass) = hints.take(now + Duration::from_secs(3600)) else {
+            return count;
+        };
+        let question = ask(workspace, pass).unwrap();
+        let mut seen = live::look(question, Some(watcher), || false).unwrap();
+        while workspace.reconcile(&mut seen, 2).is_some() {}
+        match seen.is_done() {
+            true => hints.again(seen.unfinished, now),
+            false => hints.put_back(seen.pass, now),
+        }
+    }
+    panic!("this never ends");
+}
+
+const CARD: [&str; 4] = ["1", "2", "3", "4"];
+
+/// Another card with files of the same names is where this folder was.
+fn exchange_card(watcher: &Fake, card: &Path) {
+    let _ = fs::remove_dir_all(card);
+    fs::create_dir(card).unwrap();
+    for (index, name) in CARD.iter().enumerate() {
+        fs::write(card.join(name), "another".repeat(index + 10)).unwrap();
+    }
+    watcher.exchange(card);
+}
+
+/// What is saved about the files of a card.
+fn sizes(workspace: &Workspace, card: &Path) -> Vec<u64> {
+    let known = workspace.known().into_iter();
+    known
+        .filter(|known| known.locator.as_path().starts_with(card))
+        .map(|known| known.revision.unwrap().size)
+        .collect()
+}
+
+/// Its folder is watched before anybody has looked at the files: because one of them was
+/// pointed out, or by a look that came to nothing.
+#[test]
+fn another_card_is_judged_although_its_folder_is_watched_already() {
+    for is_discarded in [false, true] {
+        let folder = Folder::new(&CARD);
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &folder.root());
+        let elsewhere = folder.0.join("elsewhere");
+        fs::write(&elsewhere, "").unwrap();
+        for name in CARD {
+            fs::remove_file(folder.at(name)).unwrap();
+        }
+        follow_with(&watcher, &mut workspace, files(&folder, &CARD));
+        exchange_card(&watcher, &folder.root());
+        let first = asset(&workspace, &folder.at("1"));
+        let mut pass = everything();
+        if is_discarded {
+            let question = ask(&workspace, pass).unwrap();
+            let mut seen = live::look(question, Some(&*watcher), || false).unwrap();
+            let found = survey::look(&elsewhere).unwrap();
+            workspace.relink(first, found).unwrap();
+            assert_eq!(workspace.reconcile(&mut seen, 10), None);
+            pass = seen.pass;
+        } else {
+            let found = survey::look(&folder.at("1")).unwrap();
+            workspace.relink(first, found).unwrap();
+            assert!(
+                watcher
+                    .watch_files(&folder.root(), &[OsStr::new("1")])
+                    .is_some()
+            );
+        }
+        assert_eq!(follow_with(&watcher, &mut workspace, pass), 1);
+        assert_eq!(workspace.doubts().map(|it| it.files), Some(3));
+        let saved = sizes(&workspace, &folder.root());
+        assert_eq!(saved[saved.len() - 3..], [1, 1, 1]);
+    }
+}
+
+/// Known files on a card outside of the folder that is shown.
+fn with_card() -> (Folder, PathBuf, Arc<Fake>, Workspace) {
+    let folder = Folder::new(&CARD);
+    let card = folder.0.join("card");
+    let watcher = Arc::new(Fake::default());
+    let mut workspace = open_with(&watcher, &folder.root());
+    fs::create_dir(&card).unwrap();
+    for (index, name) in CARD.iter().enumerate() {
+        let id = asset(&workspace, &folder.at(name));
+        fs::write(card.join(name), "x".repeat(index + 1)).unwrap();
+        fs::remove_file(folder.at(name)).unwrap();
+        let found = survey::look(&card.join(name)).unwrap();
+        workspace.relink(id, found).unwrap();
+    }
+    assert_eq!(follow_with(&watcher, &mut workspace, everything()), 1);
+    assert!(!workspace.is_in_doubt());
+    (folder, card, watcher, workspace)
+}
+
+/// Nothing that is known is there, but several files are gone.
+#[test]
+fn another_disk_without_known_files_is_noticed() {
+    let (folder, card, watcher, mut workspace) = with_card();
+    fs::remove_dir_all(&card).unwrap();
+    watcher.exchange(&folder.root());
+    folder.write("new", "");
+    follow_with(&watcher, &mut workspace, everything());
+    let doubts = workspace.doubts().map(|it| (it.files, it.new));
+    assert_eq!(doubts, Some((0, 1)));
+}
+
+/// Each survey has a watcher of its own, which may give a number that the one before has
+/// given to another folder.
+#[test]
+fn a_survey_makes_the_folders_known_that_it_has_read_and_no_others() {
+    let folder = Folder::new(&["1", "2", "3", "4", "sub/a"]);
+    let mut workspace = open_with(&Arc::new(Fake::default()), &folder.root());
+    let edit = |contents: &str| {
+        for name in CARD {
+            folder.write(name, contents);
+        }
+    };
+    fs::remove_dir_all(folder.at("sub")).unwrap();
+    let watcher = Arc::new(Fake::default());
+    let mut discovery = Discovery::default();
+    discovery.watch_with(Some(watcher.clone()));
+    for _ in 0..2 {
+        // As in the app, where one discovery does it all, it is not the first.
+        let (known, volumes) = (workspace.known(), workspace.volumes().to_vec());
+        let survey = discovery.survey(Some(folder.root()), LIMITS, known, volumes);
+        workspace.resume(survey.unwrap());
+    }
+    finish(&mut discovery, &mut workspace);
+    edit("edited");
+    follow_with(&watcher, &mut workspace, everything());
+    assert_eq!(sizes(&workspace, &folder.root())[..4], [6; 4]);
+    assert!(!workspace.is_in_doubt());
+
+    edit("another card in the same reader");
+    watcher.exchange(&folder.root());
+    follow_with(&watcher, &mut workspace, everything());
+    assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
 }
 
 /// Files that are being written, or were deleted and written anew, are not reported yet
@@ -889,7 +1078,7 @@ fn files_that_differ_are_edits_while_their_folders_were_there_all_the_time() {
         (vec![elsewhere.clone(), folder.at("sub")], false),
         (vec![], false),
         // The one outside is gone, so nothing can be found there.
-        (vec![root], true),
+        (vec![root.clone()], true),
     ];
     let last = cases.len() - 1;
     for (index, (lasting, is_same)) in cases.into_iter().enumerate() {
@@ -897,10 +1086,14 @@ fn files_that_differ_are_edits_while_their_folders_were_there_all_the_time() {
         for name in names {
             folder.write(name, name);
         }
-        let mut workspace = open(&folder.root());
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &folder.root());
         let a = asset(&workspace, &folder.at("a"));
         let found = survey::look(&elsewhere.join("h")).unwrap();
         workspace.relink(a, found).unwrap();
+        fs::remove_file(folder.at("a")).unwrap();
+        follow_with(&watcher, &mut workspace, everything());
+        folder.write("a", "a");
         fs::remove_dir_all(folder.at("gone")).unwrap();
         if index == last {
             fs::remove_dir_all(&elsewhere).unwrap();
@@ -908,12 +1101,13 @@ fn files_that_differ_are_edits_while_their_folders_were_there_all_the_time() {
         for name in ["b", "c", "sub/d", "sub/deep/e", "new"] {
             folder.write(name, "another one than before");
         }
-        let watcher = Fake {
-            lasting: lasting.into_iter().collect(),
-            ..Fake::default()
-        };
+        let all = [&root, &folder.at("sub"), &folder.at("sub/deep"), &elsewhere];
+        for place in all.into_iter().filter(|&it| !lasting.contains(it)) {
+            watcher.exchange(place);
+        }
+        watcher.is_late.store(true, Ordering::Relaxed);
         let question = ask(&workspace, everything()).unwrap();
-        let mut seen = live::look(question, Some(&watcher), || false).unwrap();
+        let mut seen = live::look(question, Some(&*watcher), || false).unwrap();
         let applied = reconcile(&mut workspace, &mut seen);
         assert_eq!(workspace.is_in_doubt(), !is_same, "{index}");
         if is_same {
@@ -935,22 +1129,18 @@ fn files_that_differ_are_edits_while_their_folders_were_there_all_the_time() {
 #[test]
 fn a_disk_in_doubt_is_judged_even_if_it_was_there_all_the_time() {
     let folder = Folder::new(&["a", "b", "c"]);
-    let mut workspace = open(&folder.root());
+    let watcher = Arc::new(Fake::default());
+    let mut workspace = open_with(&watcher, &folder.root());
     fs::rename(folder.root(), folder.0.join("away")).unwrap();
+    watcher.exchange(&folder.root());
     for name in ["a", "b", "c"] {
         folder.write(name, "another card in the same reader");
     }
-    follow(&mut workspace, everything());
+    follow_with(&watcher, &mut workspace, everything());
     assert_eq!(workspace.doubts().map(|it| it.files), Some(3));
     fs::remove_dir_all(folder.root()).unwrap();
     fs::rename(folder.0.join("away"), folder.root()).unwrap();
-    let watcher = Fake {
-        lasting: BTreeSet::from([folder.root()]),
-        ..Fake::default()
-    };
-    let question = ask(&workspace, everything()).unwrap();
-    let mut seen = live::look(question, Some(&watcher), || false).unwrap();
-    reconcile(&mut workspace, &mut seen);
+    follow_with(&watcher, &mut workspace, everything());
     assert_eq!(workspace.doubts(), None);
     assert!(workspace.absences().is_empty());
 }
@@ -958,12 +1148,8 @@ fn a_disk_in_doubt_is_judged_even_if_it_was_there_all_the_time() {
 #[test]
 fn every_folder_is_watched_before_it_is_read() {
     let folder = Folder::new(&["a", "sub/b"]);
-    let watcher = Arc::new(Fake::default());
-    let (mut discovery, mut workspace) = (Discovery::default(), Workspace::default());
-    discovery.watch_with(Some(watcher.clone()));
-    let generation = discovery.start(folder.root(), LIMITS).unwrap();
-    workspace.begin(generation, folder.root());
-    finish(&mut discovery, &mut workspace);
+    let watcher = Arc::new(Fake::late());
+    let mut workspace = open_with(&watcher, &folder.root());
     let read = BTreeSet::from([folder.root(), folder.at("sub")]);
     assert_eq!(*watcher.folders.lock().unwrap(), read);
     assert_eq!(*watcher.root.lock().unwrap(), Some(folder.root()));
@@ -996,7 +1182,7 @@ fn known_files_outside_of_the_folder_are_watched_one_by_one() {
     let found = survey::look(&elsewhere).unwrap();
     workspace.relink(a, found).unwrap();
 
-    let watcher = Arc::new(Fake::default());
+    let watcher = Arc::new(Fake::late());
     let mut discovery = Discovery::default();
     discovery.watch_with(Some(watcher.clone()));
     let (known, volumes) = (workspace.known(), workspace.volumes().to_vec());

@@ -227,18 +227,20 @@ impl WorkspaceView {
         self.live.look_again |= is_away || self.workspace.absences().into_keys().any(is_lost);
     }
 
-    /// Follows files that the user has pointed out from now on, wherever they are.
-    pub fn follow_known(&self, assets: &[AssetId], cx: &mut Context<Self>) {
+    /// Follows files that the user has pointed out from now on, wherever they are. Says
+    /// nothing about others in the same place, so a look at everything has to.
+    pub fn follow_known(&mut self, assets: &[AssetId], cx: &mut Context<Self>) {
         let Some(watcher) = self.live.watcher.clone() else {
             return;
         };
+        self.live.look_again = true;
         let locator = |&asset| Some(self.workspace.catalog().get(asset)?.locator.clone());
         let files: Vec<_> = assets.iter().filter_map(locator).collect();
         let watching = async move {
             for file in files {
                 let path = file.as_path();
                 if let Some((folder, name)) = path.parent().zip(path.file_name()) {
-                    watcher.watch_files(folder, &[name]);
+                    _ = watcher.watch_files(folder, &[name]);
                 }
             }
         };
@@ -261,7 +263,9 @@ mod tests {
         path::{Path, PathBuf},
         sync::Mutex,
     };
-    use visual_manager_core::{geometry::Rect, identity::Locator, workspace::Presence};
+    use visual_manager_core::{
+        geometry::Rect, identity::Locator, live::FolderNumber, workspace::Presence,
+    };
 
     type View = Entity<WorkspaceView>;
 
@@ -275,20 +279,23 @@ mod tests {
     }
 
     impl Watcher for Reporter {
-        fn watch(&self, folder: &Path) {
+        /// It cannot tell one folder from another, so whatever is found has to speak for
+        /// itself.
+        fn watch(&self, folder: &Path) -> Option<FolderNumber> {
             self.watched.lock().unwrap().push(folder.into());
+            None
         }
 
         fn watch_root(&self, _: &Path) {}
 
-        fn watch_files(&self, folder: &Path, names: &[&OsStr]) {
+        fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {
             let paths = names.iter().map(|name| folder.join(name));
             self.watched.lock().unwrap().extend(paths);
+            None
         }
 
-        /// It cannot tell, so whatever is found has to speak for itself.
-        fn is_watching(&self, _: &Path) -> bool {
-            false
+        fn number(&self, _: &Path) -> Option<FolderNumber> {
+            None
         }
 
         fn collect(&self, hints: &mut Hints, now: Instant) {
@@ -1013,6 +1020,46 @@ mod tests {
                 status.ends_with("2 files in 1 folder · 3 missing"),
                 "{status}"
             );
+        }
+
+        /// They were taken from there by the user, so their folder holds the right ones.
+        #[gpui::test]
+        fn photos_that_were_located_and_then_edited_are_edits(cx: &mut TestAppContext) {
+            let _quiet = nothing_starts();
+            let names = ["a.png", "b.png", "c.png", "d.png"];
+            let (folder, view, cx) = photos(&names, cx);
+            let other = Fixture::new(0);
+            for name in names {
+                fs::rename(folder.0.join(name), other.0.join(name)).unwrap();
+            }
+            pass(5, cx);
+            assert_eq!(presence(&view, &folder.0.join("a.png"), cx), MISSING);
+            view.update_in(cx, |view, window, cx| {
+                let first = view.workspace.scene().objects()[0].id;
+                view.canvas.select([first].into_iter().collect());
+                view.locate(window, cx);
+            });
+            let chosen = view.read_with(cx, |view, _| {
+                let first = view.workspace.scene().objects()[0].id;
+                let path = view.locator(first).unwrap().as_path();
+                other.0.join(path.file_name().unwrap())
+            });
+            cx.simulate_path_prompt_response(|_| Some(vec![chosen]));
+            cx.run_until_parked();
+            cx.simulate_prompt_answer("Use Them Too");
+            cx.run_until_parked();
+            pass(5, cx);
+            for name in names {
+                let mut bytes = fs::read(other.0.join(name)).unwrap();
+                bytes.extend([0; 16]);
+                fs::write(other.0.join(name), bytes).unwrap();
+            }
+            pass(LONG, cx);
+            for name in names {
+                let found = Some(Presence::Found);
+                assert_eq!(presence(&view, &other.0.join(name), cx), found);
+            }
+            assert!(!view.read_with(cx, |view, _| view.workspace.is_in_doubt()));
         }
 
         /// Runs another test in a process of its own, and returns what it has printed.

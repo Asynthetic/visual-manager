@@ -35,6 +35,7 @@ fn workspace(files: usize) -> (Workspace, Canvas) {
         observations: (0..files).map(observation).collect(),
         findings: Vec::new(),
         volumes: Vec::new(),
+        folders: Vec::new(),
         progress: Progress::default(),
         flushed_at: Instant::now(),
         end: Some(ScanEnd::Exhausted),

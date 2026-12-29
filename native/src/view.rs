@@ -884,6 +884,7 @@ impl WorkspaceView {
             observations: (0..objects).map(observation).collect(),
             findings: Vec::new(),
             volumes: Vec::new(),
+            folders: Vec::new(),
             progress: Progress::default(),
             flushed_at: std::time::Instant::now(),
             end: Some(ScanEnd::Exhausted),
