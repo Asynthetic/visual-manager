@@ -36,7 +36,7 @@
 | `viewport` | The same content in the top left corner at the same zoom, since the format does not record the window size |
 | `sourceWidth`, `sourceHeight` | Size in pixels |
 | `crop` | Kept, reported and **not applied**: the object grows by the hidden part, so the visible part stays where it was |
-| Videos | Placed and kept, shown as a still frame, reported as not playing |
+| Videos | Placed and kept. A still frame is shown, and the import says that only the selected one plays, without sound. |
 | `settings`, `devMode`, other fields | Kept under `legacy` and not used |
 | Preview paths, `url` | Dropped. They point into the cache of the Tauri app. |
 
