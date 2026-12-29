@@ -21,13 +21,21 @@ pub type Patch = (u64, [u8; 4]);
 
 /// Most boxes or elements to look at. Usual files have less than a hundred.
 const MAX_PARTS: u32 = 10_000;
-/// Most frames that may share one size. Others cost four bytes each in the file, but
-/// these are only a number, and tables are made for it.
+/// Most frames that may share one size, or have packed ones. Others cost four bytes each
+/// in the file, but these are only a number or half a byte, and tables are made for it.
 const MAX_EQUAL: u32 = 1 << 20;
 /// Of those, how many any file may claim. The tables for them take a few MiB. For more,
 /// the file has to be as large as a list of their sizes would be. It need not have the
 /// frames themselves, because it can be the start of a film.
 const FREE_EQUAL: u32 = 20_000;
+/// Most entries that the index of a film may get, enough for 19 hours with 60 frames per
+/// second. They take up to 300 MiB.
+const MAX_ENTRIES: u64 = 1 << 22;
+/// Most edits. FFmpeg can go through all frames for each of them, and nothing can stop
+/// it. With this many and the frames that [`MAX_ENTRIES`] leaves, it takes 0.3 seconds.
+const MAX_EDITS: u64 = 1_000;
+/// How often FFmpeg lets edits repeat all frames in the index.
+const MAX_REPEATS: u64 = 16;
 /// Most bytes that describe the frames of a track. Usual are less than a thousand.
 const MAX_DESCRIPTION: u64 = 512 << 10;
 
@@ -84,6 +92,8 @@ struct Track {
     is_video: bool,
     /// The tracks that have its chapters. Their pictures are not the film.
     chapters: Vec<u32>,
+    frames: u64,
+    edits: u64,
     /// Why FFmpeg must not see this track.
     problem: Option<MediaError>,
     /// Places of names to hide: of covers, which would be streams of their own, and of
@@ -227,6 +237,10 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
             ..Track::default()
         };
         self.inside(trak, *b"trak", &mut track)?;
+        let entries = track.frames * track.edits.clamp(1, MAX_REPEATS);
+        if track.edits > MAX_EDITS || entries > MAX_ENTRIES {
+            track.problem.get_or_insert(MediaError::Unsupported);
+        }
         Ok(track)
     }
 
@@ -259,15 +273,23 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
                 (b"mdia", b"hdlr") => {
                     track.is_video = self.bytes(atom.body + 8)?.0 == *b"vide";
                 }
-                (b"stbl", b"stsz") => {
-                    // Zero if each frame has a size of its own.
-                    let each = u64::from(self.number(atom.body + 4)?);
+                (b"stbl", b"stsz" | b"stz2") => {
+                    // Zero if each frame has a size of its own, which the other table packs.
+                    let is_short = atom.kind == *b"stz2" || self.number(atom.body + 4)? != 0;
                     let count = self.number(atom.body + 8)?;
                     let is_too_much =
                         count > MAX_EQUAL || count > FREE_EQUAL && 4 * u64::from(count) > self.size;
-                    if each != 0 && is_too_much {
+                    if is_short && is_too_much {
                         track.problem = Some(MediaError::Corrupt);
                     }
+                    track.frames = track.frames.max(count.into());
+                }
+                (b"edts", b"elst") => {
+                    // FFmpeg goes by the length of the box, not by the number in it.
+                    let ([version], _) = self.bytes(atom.body)?;
+                    let each = if version == 1 { 20 } else { 12 };
+                    let length = atom.end.saturating_sub(atom.body + 8);
+                    track.edits = track.edits.max(length / each);
                 }
                 (b"stbl", b"stsd") => self.description(&atom, track)?,
                 // With the groups named `sync`, FFmpeg goes back from the time it looks for
@@ -279,12 +301,11 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
                 | (b"minf", b"stbl" | b"dinf") => {
                     self.inside(&atom, atom.kind, track)?;
                 }
-                (b"edts", b"elst")
-                | (b"mdia", b"mdhd")
+                (b"mdia", b"mdhd")
                 | (b"minf", b"hdlr" | b"vmhd")
                 | (b"dinf", b"dref")
                 | (b"stbl", b"stts" | b"ctts" | b"stss" | b"stps" | b"sdtp")
-                | (b"stbl", b"stsc" | b"stz2" | b"stco" | b"co64")
+                | (b"stbl", b"stsc" | b"stco" | b"co64")
                 | (b"stbl", b"senc" | b"saiz" | b"saio") => {}
                 _ => track.hidden.push(name(&atom)),
             }
@@ -296,9 +317,9 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
     /// too, but boxes are not easy to find in it, because what is in front of them
     /// depends on the format. So the names are looked for.
     fn description(&self, stsd: &Part<[u8; 4]>, track: &mut Track) -> Result<(), MediaError> {
-        /// Tables, a packed header, and what makes FFmpeg lose its place.
-        const NAMES: [&[u8; 4]; 7] = [
-            b"stsz", b"stz2", b"sbgp", b"sgpd", b"cmov", b"trak", b"mdat",
+        /// Tables, edits, a packed header, and what makes FFmpeg lose its place.
+        const NAMES: [&[u8; 4]; 8] = [
+            b"stsz", b"stz2", b"sbgp", b"sgpd", b"elst", b"cmov", b"trak", b"mdat",
         ];
         /// What a video has in front of its boxes.
         const FIXED: usize = 86;

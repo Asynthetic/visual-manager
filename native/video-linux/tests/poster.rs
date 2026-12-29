@@ -720,6 +720,97 @@ fn a_part_with_many_frames_is_not_searched() {
     assert_eq!(cost.packets, 13);
 }
 
+/// `h264.mp4` with other tables and edits.
+fn with_tables(tables: &[Vec<u8>], edits: &[u32]) -> Vec<u8> {
+    let mut film = fs::read(fixture("h264.mp4")).unwrap();
+    for table in tables {
+        let kind = table[4..8].first_chunk().unwrap();
+        let kind = if kind == b"stz2" { b"stsz" } else { kind };
+        let (at, _) = find_box(&film, kind);
+        film[at + 4..at + 8].copy_from_slice(b"skip");
+    }
+    grow_boxes(&mut film, &TABLES, &tables.concat());
+    let (at, _) = find_box(&film, b"edts");
+    film[at + 4..at + 8].copy_from_slice(b"skip");
+    let count = numbers(&[0, edits.len() as u32 / 3]);
+    let edits = boxed(b"elst", &[count, numbers(edits)].concat());
+    grow_boxes(&mut film, &[b"moov", b"trak"], &boxed(b"edts", &edits));
+    film
+}
+
+#[test]
+fn a_film_with_many_edits_is_refused_only_if_they_take_long() {
+    // All of the film, which lasts two seconds, and again.
+    let edit = [2_000, 0x530, 0x10000];
+    let copy = Copy::with("edits.mp4", &with_tables(&[], &edit.repeat(100)));
+    let picture = poster(&copy.0, 4000).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 3, "edits.mp4");
+    // The only keyframe is shown late, so FFmpeg goes back through all frames for each
+    // edit, and nobody can stop it. The size is that of a real film with such a table.
+    let late = |frames: u32, edits: usize| {
+        let tables = [
+            boxed(b"stts", &numbers(&[0, 1, frames, 1])),
+            boxed(b"ctts", &numbers(&[0, 2, 1, 1 << 30, frames - 1, 0])),
+            boxed(b"stss", &numbers(&[0, 1, 1])),
+            boxed(b"stsc", &numbers(&[0, 1, 1, frames, 1])),
+            boxed(b"stsz", &numbers(&[0, 1, frames])),
+        ];
+        let mut film = with_tables(&tables, &[1, frames - 1, 0x10000].repeat(edits));
+        film.resize(film.len().max(4 * frames as usize + 8), 0);
+        film
+    };
+    for (name, film) in [
+        ("many-edits.mp4", late(20_000, 20_000)),
+        // Each of these repeats all frames in the index.
+        ("long-index.mp4", late(1_000_000, 16)),
+    ] {
+        let copy = Copy::with(name, &film);
+        let probed = video::probe(&copy.0, &AtomicBool::new(false));
+        assert_eq!(probed.err(), Some(MediaError::Unsupported), "{name}");
+        assert_eq!(
+            poster(&copy.0, 64).err(),
+            Some(MediaError::Unsupported),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn edits_count_only_at_their_place() {
+    let mut film = fs::read(fixture("h264.mp4")).unwrap();
+    let (at, _) = find_box(&film, b"edts");
+    film[at + 4..at + 8].copy_from_slice(b"skip");
+    let edits = boxed(b"elst", &numbers(&[0, 1, 500, 0, 0x10000]));
+    let entry = find_box(&film, b"stsd").0 + 16;
+    let length = u32::from_be_bytes(*film[entry..].first_chunk().unwrap());
+    grow_boxes(&mut film, &[&TABLES[..], &[b"stsd"]].concat(), &edits);
+    let longer = length + edits.len() as u32;
+    film[entry..entry + 4].copy_from_slice(&longer.to_be_bytes());
+    let copy = Copy::with("inside.mp4", &film);
+    let probe = video::probe(&copy.0, &AtomicBool::new(false)).unwrap();
+    // FFmpeg would take half a second from there.
+    assert_eq!(probe.duration, Some(Duration::from_secs(2)));
+}
+
+#[test]
+fn packed_sizes_of_frames_do_not_get_the_memory_of_millions() {
+    // Half a byte for each in the file, and more than sixty in the index.
+    const FRAMES: u32 = 5_000_000;
+    let sizes = [numbers(&[0, 4, FRAMES]), vec![0x11; FRAMES as usize / 2]].concat();
+    let tables = [
+        boxed(b"stts", &numbers(&[0, 1, FRAMES, 1])),
+        boxed(b"ctts", &numbers(&[0, 1, FRAMES, 0])),
+        boxed(b"stsc", &numbers(&[0, 1, 1, FRAMES, 1])),
+        boxed(b"stz2", &sizes),
+    ];
+    let film = with_tables(&tables, &[FRAMES, 0, 0x10000]);
+    let copy = Copy::with("packed.mp4", &film);
+    let (usual, _) = peak(&fixture("h264.mp4"), "VmPeak");
+    let (claimed, text) = peak(&copy.0, "VmPeak");
+    assert!(text.contains("Err(Corrupt)"), "{text}");
+    assert!(claimed < usual + 100, "{claimed}, usually {usual}");
+}
+
 #[test]
 fn a_keyframe_that_is_shown_late_is_found_without_going_back_in_steps() {
     // With these groups, FFmpeg takes one unit of time after another off the place it
