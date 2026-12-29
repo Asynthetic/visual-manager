@@ -711,6 +711,127 @@ fn a_part_with_many_frames_is_not_searched() {
     assert_eq!(cost.packets, 13);
 }
 
+#[test]
+fn a_keyframe_that_is_shown_late_is_found_without_going_back_in_steps() {
+    // With these groups, FFmpeg takes one unit of time after another off the place it
+    // looks for until it is in front of this keyframe, for hours if the film is made so.
+    const LONG: u32 = 1_000_000;
+    let mut film = fs::read(fixture("count-hevc-1080p60.mov")).unwrap();
+    for kind in [b"ctts", b"stts", b"edts"] {
+        let (at, _) = find_box(&film, kind);
+        film[at + 4..at + 8].copy_from_slice(b"skip");
+    }
+    // The 31st frame, a keyframe, stays until almost the end, and is shown at the end.
+    let tables = [
+        boxed(b"stts", &numbers(&[0, 3, 30, 1, 1, LONG, 89, 1])),
+        boxed(b"ctts", &numbers(&[0, 3, 30, 0, 1, LONG, 89, 0])),
+        // It is of the kind with number 21, behind which some frames need earlier ones.
+        boxed(
+            b"sgpd",
+            &[b"\x01\0\0\0sync", &numbers(&[1, 1])[..], &[21]].concat(),
+        ),
+        boxed(
+            b"sbgp",
+            &[&[0; 4], b"sync", &numbers(&[3, 30, 0, 1, 1, 89, 0])[..]].concat(),
+        ),
+    ];
+    put(&mut film, b"mdhd", 24, LONG);
+    let mut inside = film.clone();
+    grow_boxes(&mut film, &TABLES, &tables.concat());
+    // FFmpeg finds the groups there as well.
+    let (times, groups) = tables.split_at(2);
+    let (stsd, _) = find_box(&inside, b"stsd");
+    let entry = stsd + 16;
+    grow_boxes(
+        &mut inside,
+        &[&TABLES[..], &[b"stsd"]].concat(),
+        &groups.concat(),
+    );
+    let length = u32::from_be_bytes(*inside[entry..].first_chunk().unwrap());
+    let longer = length + groups.concat().len() as u32;
+    inside[entry..entry + 4].copy_from_slice(&longer.to_be_bytes());
+    grow_boxes(&mut inside, &TABLES, &times.concat());
+    for (name, bytes) in [("late.mov", film), ("inside.mov", inside)] {
+        let copy = Copy::with(name, &bytes);
+        let picture = poster(&copy.0, 256).unwrap();
+        // Eight bars with the bits of its number.
+        let bits = (0..8).map(|bit| u32::from(at(&picture, 16 + 32 * bit, 30)[0] > 128) << bit);
+        assert_eq!(bits.sum::<u32>(), 30, "{name}");
+    }
+}
+
+#[test]
+fn a_table_of_frames_counts_only_at_its_place() {
+    let film = fs::read(fixture("h264.mp4")).unwrap();
+    // One size for ten million frames.
+    let claim = boxed(b"stsz", &numbers(&[0, 1, 10_000_000]));
+    let around = |depth: usize| [&TABLES[..], &[b"stsd"]].concat()[..depth].to_vec();
+    let mut files = vec![];
+    for (depth, name) in [(2, "trak"), (3, "mdia"), (4, "minf"), (6, "stsd")] {
+        let mut film = film.clone();
+        grow_boxes(&mut film, &around(depth), &claim);
+        if name == "stsd" {
+            let entry = find_box(&film, b"stsd").0 + 16;
+            let length = u32::from_be_bytes(*film[entry..].first_chunk().unwrap());
+            let longer = length + claim.len() as u32;
+            film[entry..entry + 4].copy_from_slice(&longer.to_be_bytes());
+            // The one at its place comes later and would win.
+            let last = film.windows(4).rposition(|four| four == b"stsz").unwrap();
+            film[last..last + 4].copy_from_slice(b"skip");
+        }
+        // So that all frames would be in one piece.
+        put(&mut film, b"stsc", 20, 10_000_000);
+        let expected = if name == "stsd" {
+            "Err(Corrupt)"
+        } else {
+            "Ok(())"
+        };
+        files.push((name, film, expected));
+    }
+    // The track that claims, under other names of the header and in other boxes.
+    let (moov, length) = find_box(&film, b"moov");
+    let (head, header) = (&film[..moov], &film[moov + 8..moov + length]);
+    let (at, length) = find_box(header, b"trak");
+    let (start, end) = (&header[..at], &header[at + length..]);
+    let header = [start, &track(&film, 1, true), end].concat();
+    let within = |kind| [head, &boxed(kind, &header)].concat();
+    files.push(("hoov", within(b"hoov"), "Err(Corrupt)"));
+    files.push(("free", within(b"free"), "Err(Corrupt)"));
+    let real = &film[moov..];
+    let nested = boxed(b"edts", &boxed(b"moov", &header));
+    files.push(("edts", [head, &nested, real].concat(), "Ok(())"));
+    let part = boxed(b"moof", b"");
+    files.push((
+        "moof",
+        [&part, &within(b"moov")[..]].concat(),
+        "Err(Corrupt)",
+    ));
+    let (usual, _) = peak(&fixture("h264.mp4"), "VmPeak");
+    for (name, bytes, expected) in files {
+        let copy = Copy::with(&format!("{name}.mp4"), &bytes);
+        let (claimed, text) = peak(&copy.0, "VmPeak");
+        assert!(text.contains(expected), "{name}: {text}");
+        // The index alone would take 229 MiB.
+        assert!(claimed < usual + 100, "{name}: {claimed}, usually {usual}");
+    }
+}
+
+#[test]
+fn a_header_under_another_name_is_understood() {
+    // Some recorders write its name only at the end. Its sound is not the film.
+    let mut film = fs::read(fixture("h264.mp4")).unwrap();
+    let mut sound = track(&fs::read(fixture("sound-only.mp4")).unwrap(), 2, false);
+    put(&mut sound, b"stco", 16, 48);
+    grow_boxes(&mut film, &[b"moov"], &sound);
+    let (moov, _) = find_box(&film, b"moov");
+    for name in [b"moov", b"hoov", b"free"] {
+        film[moov + 4..moov + 8].copy_from_slice(name);
+        let copy = Copy::with("renamed.mp4", &film);
+        let picture = poster(&copy.0, 4000).unwrap();
+        assert_close(quarters(&picture), UPRIGHT, 3, "renamed.mp4");
+    }
+}
+
 /// The first track of a film with another number, and an index of ten million frames
 /// if it `claims` them.
 fn track(film: &[u8], id: u32, claims: bool) -> Vec<u8> {

@@ -5,6 +5,9 @@
 //! table of hundreds of MiB. That of Matroska reads all fonts into memory. So the
 //! containers are walked here first, by their headers alone, and what a picture does
 //! not need gets another name, which FFmpeg skips.
+//!
+//! The demuxer of MP4 also takes most boxes wherever they are, a table of frames in
+//! the header of a track as well as in its place. So only what is at its place stays.
 
 use std::{cell::Cell, ops::Deref, sync::atomic::AtomicBool};
 
@@ -19,8 +22,10 @@ pub type Patch = (u64, [u8; 4]);
 const MAX_PARTS: u32 = 10_000;
 /// Most frames that may share one size. Others cost four bytes each in the file, but
 /// these are only a number, and tables are made for it. They have to fit into the
-/// file as well, because FFmpeg can search for hours among frames that are not there.
+/// file as well.
 const MAX_EQUAL: u32 = 1 << 20;
+/// Most bytes that describe the frames of a track. Usual are less than a thousand.
+const MAX_DESCRIPTION: u64 = 512 << 10;
 
 /// The element of Matroska that has fonts and covers.
 const ATTACHMENTS: u32 = 0x1941_A469;
@@ -58,16 +63,24 @@ struct Part<T> {
     end: u64,
 }
 
+/// Where the name of a box is, behind its length.
+fn name(atom: &Part<[u8; 4]>) -> u64 {
+    atom.at + 4
+}
+
 #[derive(Default)]
 struct Track {
-    at: u64,
+    /// Where its name is.
+    name: u64,
     id: u32,
     is_video: bool,
     /// The tracks that have its chapters. Their pictures are not the film.
     chapters: Vec<u32>,
-    claims_too_much: bool,
-    /// Covers, which would be streams of their own.
-    extras: Vec<u64>,
+    /// Why FFmpeg must not see this track.
+    problem: Option<MediaError>,
+    /// Places of names to hide: of covers, which would be streams of their own, and of
+    /// everything that is not where it belongs.
+    hidden: Vec<u64>,
 }
 
 impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
@@ -129,22 +142,35 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
 
     fn movie(&self) -> Result<Vec<Patch>, MediaError> {
         let mut hidden = Vec::new();
-        let mut has_header = false;
+        let (mut has_header, mut spare) = (false, None);
         self.atoms(0, self.size, &mut |atom| {
             match &atom.kind {
                 // The parts of a fragmented film follow, which can be thousands.
-                b"moof" => return Ok(false),
-                b"moov" if !has_header => {
+                b"moof" if has_header => return Ok(false),
+                b"moov" | b"hoov" if !has_header && self.is_header(&atom)? => {
                     has_header = true;
                     self.header(&atom, &mut hidden)?;
                 }
-                b"trak" | b"meta" | b"udta" => hidden.push(atom.at),
-                _ => {}
+                b"free" if spare.is_none() && self.is_header(&atom)? => spare = Some(atom),
+                b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"sidx" => {}
+                _ => hidden.push(name(&atom)),
             }
             Ok(true)
         })?;
-        // After the length. `skip` is a box without a meaning.
-        Ok(hidden.into_iter().map(|at| (at + 4, *b"skip")).collect())
+        // FFmpeg looks into it only if there is no other header at all.
+        if let Some(atom) = spare.filter(|_| !has_header) {
+            self.header(&atom, &mut hidden)?;
+        }
+        // A box without a meaning.
+        Ok(hidden.into_iter().map(|at| (at, *b"skip")).collect())
+    }
+
+    /// Whether FFmpeg takes this for the header of a film. Some recorders give it its
+    /// name only at the end, so it goes by the first box in others.
+    fn is_header(&self, atom: &Part<[u8; 4]>) -> Result<bool, MediaError> {
+        Ok(atom.kind == *b"moov"
+            || self.number(atom.at)? >= 8
+                && matches!(&self.bytes(atom.at + 12)?.0, b"mvhd" | b"cmov"))
     }
 
     fn header(&self, moov: &Part<[u8; 4]>, hidden: &mut Vec<u64>) -> Result<(), MediaError> {
@@ -153,10 +179,16 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
             match &atom.kind {
                 b"trak" => tracks.push(self.track(&atom)?),
                 // The keys of a protected film are how it is recognized.
-                b"mvhd" | b"mvex" | b"pssh" => {}
+                b"mvhd" | b"pssh" => {}
+                b"mvex" => self.atoms(atom.body, atom.end, &mut |atom| {
+                    if atom.kind != *b"trex" {
+                        hidden.push(name(&atom));
+                    }
+                    Ok(true)
+                })?,
                 // Packed, as some old films are. It could unpack to any claim.
                 b"cmov" => return Err(MediaError::Unsupported),
-                _ => hidden.push(atom.at),
+                _ => hidden.push(name(&atom)),
             }
             Ok(true)
         })?;
@@ -173,17 +205,17 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
             };
         };
         let film = tracks.swap_remove(shown);
-        if film.claims_too_much {
-            return Err(MediaError::Corrupt);
+        if let Some(problem) = film.problem {
+            return Err(problem);
         }
-        hidden.extend(film.extras);
-        hidden.extend(tracks.iter().map(|track| track.at));
+        hidden.extend(film.hidden);
+        hidden.extend(tracks.iter().map(|track| track.name));
         Ok(())
     }
 
     fn track(&self, trak: &Part<[u8; 4]>) -> Result<Track, MediaError> {
         let mut track = Track {
-            at: trak.at,
+            name: name(trak),
             ..Track::default()
         };
         self.inside(trak, *b"trak", &mut track)?;
@@ -204,12 +236,16 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
                     let id = if version == 1 { 20 } else { 12 };
                     track.id = self.number(atom.body + id)?;
                 }
-                (b"trak", b"udta" | b"meta") => track.extras.push(atom.at),
                 (b"tref", b"chap") => {
                     let ids = (atom.end - atom.body.min(atom.end)) / 4;
                     for id in 0..ids.min(16) {
                         track.chapters.push(self.number(atom.body + 4 * id)?);
                     }
+                }
+                // Only needed here.
+                (b"trak", b"tref") => {
+                    self.inside(&atom, atom.kind, track)?;
+                    track.hidden.push(name(&atom));
                 }
                 // There is another one in `minf`, about the data.
                 (b"mdia", b"hdlr") => {
@@ -220,15 +256,75 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
                     let each = u64::from(self.number(atom.body + 4)?);
                     let count = self.number(atom.body + 8)?;
                     let is_too_much = count > MAX_EQUAL || each * u64::from(count) > self.size;
-                    track.claims_too_much |= each != 0 && is_too_much;
+                    if each != 0 && is_too_much {
+                        track.problem = Some(MediaError::Corrupt);
+                    }
                 }
-                (b"trak", b"mdia" | b"tref") | (b"mdia", b"minf") | (b"minf", b"stbl") => {
+                (b"stbl", b"stsd") => self.description(&atom, track)?,
+                // With the groups named `sync`, FFmpeg goes back from the time it looks for
+                // in steps of one unit, of which there can be billions. They only say which
+                // frames behind a keyframe need earlier ones.
+                (b"stbl", b"sbgp") if self.bytes(atom.body + 4)?.0 == *b"rap " => {}
+                (b"trak", b"mdia" | b"edts")
+                | (b"mdia", b"minf")
+                | (b"minf", b"stbl" | b"dinf") => {
                     self.inside(&atom, atom.kind, track)?;
                 }
-                _ => {}
+                (b"edts", b"elst")
+                | (b"mdia", b"mdhd")
+                | (b"minf", b"hdlr" | b"vmhd")
+                | (b"dinf", b"dref")
+                | (b"stbl", b"stts" | b"ctts" | b"stss" | b"stps" | b"sdtp")
+                | (b"stbl", b"stsc" | b"stz2" | b"stco" | b"co64")
+                | (b"stbl", b"senc" | b"saiz" | b"saio") => {}
+                _ => track.hidden.push(name(&atom)),
             }
             Ok(true)
         })
+    }
+
+    /// Hides tables in the description of the frames. FFmpeg would take them from there,
+    /// too, but boxes are not easy to find in it, because what is in front of them
+    /// depends on the format. So the names are looked for.
+    fn description(&self, stsd: &Part<[u8; 4]>, track: &mut Track) -> Result<(), MediaError> {
+        /// Tables, a packed header, and what makes FFmpeg lose its place.
+        const NAMES: [&[u8; 4]; 7] = [
+            b"stsz", b"stz2", b"sbgp", b"sgpd", b"cmov", b"trak", b"mdat",
+        ];
+        /// What a video has in front of its boxes.
+        const FIXED: usize = 86;
+        let length = stsd.end - stsd.body.min(stsd.end);
+        if length > MAX_DESCRIPTION {
+            track.problem = Some(MediaError::Unsupported);
+            return Ok(());
+        }
+        let mut bytes = vec![0; length as usize];
+        self.input.read_from(stsd.body, &mut bytes)?;
+        for (at, four) in (stsd.body..).zip(bytes.windows(4)) {
+            if NAMES.iter().any(|name| four == *name) {
+                track.hidden.push(at);
+            }
+        }
+        // FFmpeg would read on behind the box if an entry said so.
+        let whole = |four: &[u8; 4]| u32::from_be_bytes(*four) as usize;
+        let count = bytes[4.min(bytes.len())..].first_chunk().map_or(0, whole);
+        let mut rest = bytes.get(8..).unwrap_or_default();
+        for _ in 0..count {
+            let length = rest.first_chunk().map_or(0, whole);
+            let entry = rest.split_at_checked(length);
+            let Some((entry, others)) = entry.filter(|(entry, _)| entry.len() >= FIXED) else {
+                track.problem = Some(MediaError::Corrupt);
+                break;
+            };
+            // A list of a few colors, which FFmpeg takes from the next entry if this one
+            // is too short for it.
+            let has_colors = matches!(entry[83] & 31, 1 | 2 | 4 | 8) && entry[84..86] == [0; 2];
+            if count > 1 && has_colors {
+                track.problem = Some(MediaError::Unsupported);
+            }
+            rest = others;
+        }
+        Ok(())
     }
 
     /// The element that begins at a place, with its number. One of unknown length
