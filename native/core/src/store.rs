@@ -784,7 +784,8 @@ impl Temporary {
     }
 
     /// The last resort: takes the name with a new file and copies the contents to it.
-    /// Never replaces anything either, but others can see it unfinished.
+    /// Never replaces anything either, but others can see it unfinished, and take its
+    /// name away. That fails like a name that was taken before.
     fn claim(
         &mut self,
         path: &Path,
@@ -807,6 +808,8 @@ impl Temporary {
             sync(&target)
         };
         match fill() {
+            // It has been deleted or replaced meanwhile. What has the name now decides.
+            Ok(_) if !is_same(&target, path) => Err(io::ErrorKind::AlreadyExists.into()),
             Ok(doubt) => {
                 if self.is_in_place() {
                     let _ = fs::remove_file(&self.path);
@@ -1519,7 +1522,48 @@ mod tests {
         }
     }
 
-    /// Without locks either, the last one wins, as always.
+    /// It takes as long as copying does, and nobody else knows of it.
+    #[test]
+    fn a_name_that_is_lost_during_a_claim_is_not_a_success() {
+        let folder = Folder::new();
+        let (path, beside) = (folder.0.join("a.vmanager"), folder.0.join("photo"));
+        let new = document(50, &folder.0);
+        for replace in [Replace::Nothing, Replace::Any] {
+            for deleted in [true, false] {
+                let mut claims = 0;
+                let result = save_observed(&new, &path, replace, |at| {
+                    if at == Step::Fill {
+                        claims += 1;
+                        if claims == 1 {
+                            fs::remove_file(&path)?;
+                            if !deleted {
+                                fs::write(&beside, "a photo")?;
+                                fs::rename(&beside, &path)?;
+                            }
+                        }
+                    }
+                    only_plain_files(at)
+                });
+                match (deleted, replace) {
+                    (true, _) => {
+                        let saved = result.unwrap();
+                        assert_eq!(saved.revision, read(&path).unwrap().revision);
+                        assert_eq!((load(&path), claims), (new.clone(), 2));
+                    }
+                    (false, Replace::Nothing) => assert!(matches!(result, Err(SaveError::Exists))),
+                    (false, _) => assert!(matches!(result, Err(SaveError::NotAWorkspace))),
+                }
+                if !deleted {
+                    assert_eq!(fs::read(&path).unwrap(), b"a photo");
+                }
+                assert_eq!(folder.names(), ["a.vmanager"]);
+                fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    /// Without locks either, the last one wins, as always. That is the first one here,
+    /// which ends later and may replace any workspace.
     #[test]
     fn a_save_during_a_claim_leaves_one_whole_file() {
         let folder = Folder::new();
@@ -1536,7 +1580,7 @@ mod tests {
             only_plain_files(at)
         })
         .unwrap();
-        assert_eq!(load(&path), second);
+        assert_eq!(load(&path), first);
         assert_eq!(folder.names(), ["a.vmanager"]);
     }
 
