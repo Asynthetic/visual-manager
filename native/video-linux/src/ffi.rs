@@ -450,18 +450,6 @@ impl<C: Deref<Target = AtomicBool>> Drop for Handle<C> {
     }
 }
 
-/// Has the allocator return to the system what this process has freed. It keeps blocks of
-/// the size of a frame otherwise. Threads that allocate wait meanwhile. That is longer the
-/// more free blocks there are: up to 2.3 ms in the app with 2,000 photos and 2,300 blocks,
-/// but 17 ms with 20,000.
-pub fn return_memory() {
-    // SAFETY: may be called at any time, and touches only free memory.
-    #[cfg(target_env = "gnu")]
-    unsafe {
-        libc::malloc_trim(0);
-    }
-}
-
 /// Whether there was something (0, 3) or not (1, 2). What went wrong while reading
 /// comes first, since FFmpeg takes it for damage.
 fn check<C: Deref<Target = AtomicBool>>(

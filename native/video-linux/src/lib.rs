@@ -20,6 +20,7 @@ mod ffi;
 mod hevc;
 mod input;
 mod matroska;
+pub mod memory;
 mod outline;
 pub mod player;
 mod poster;

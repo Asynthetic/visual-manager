@@ -296,6 +296,8 @@ ImageIO fills in the missing part of a truncated file without reporting it, so t
 
 A panic is caught and becomes a failure of that file. A crash or endless loop inside ImageIO is not contained. That needs a separate process. Six visible files on a volume that does not answer occupy all six jobs until the user scrolls away from them, and twelve occupy every thread.
 
+**Memory of decoders on Linux.** glibc learns from the first large blocks to keep them, and does so for each thread: 1.9 GiB stayed after the still frames of 79 films in 4K. So the app has blocks from 1 MiB on go back to the system when they are freed, except while a film is open (`video-linux/src/memory.rs`). This concerns only its own process. With a limit of 128 KiB, the longest draw rose from 3 to 7 ms, which is why smaller blocks stay as they were.
+
 ### Formats
 
 On macOS: JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. On Linux: JPEG and PNG. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images.
@@ -394,7 +396,7 @@ GPUI draws surfaces only on Apple systems. So every frame is a new image, which 
 
 - **Early frames.** A frame is due 8 ms before its time. The times of a video with 60 frames per second lie exactly on the refreshes of a display with 60 Hz, and the smallest jitter would drop one.
 - **Changes.** A file that is replaced or edited stops its video within about a second, also during a pause, and the bar says **changed on disk**. So does one of which only the permissions changed, and **K** plays it again. A removed one stops as well, is **missing** and has no bar. A renamed one is found again and plays with the next **K**. Until then, the status bar calls it **changed on disk** or **unavailable**, whichever was noticed first. An MP4 file that is shorter than its index says plays to that place and is **damaged** then.
-- **Memory after closing.** glibc keeps freed frames, so the thread of a closed player has them returned to the system. Opening and closing a video 24 times left the process about 50 MiB larger than before, and it stopped growing.
+- **Memory after closing.** While a film is open, glibc keeps freed frames, because a new block for each costs the main thread 2 ms. The thread of a closed player has them returned to the system. Opening and closing a video 24 times left the process about 50 MiB larger than before, and it stopped growing.
 - **Jumps** decode everything from the keyframe before. With a keyframe every 250 frames in 1080p60, that took up to 165 ms for H.264 and 379 ms for HEVC (p95), and a second for HEVC in 4K. In a film without an index, a jump over more than 512 MiB fails.
 - **AV1** is decoded by dav1d. Before 1.5.1, it can wait for itself without end if it works on several frames of a damaged film at once. Ubuntu 24.04 has 1.4.1. These versions get one frame at a time, which halved the speed here: 74 frames per second in 4K on 24 threads.
 - **HEVC** has a tool for recordings of a screen that lets a frame refer to itself. FFmpeg up to at least 9.1 then waits for itself without end if several threads decode. One damaged byte can turn it on, so `hevc.rs` reads the headers first: a film that has it from the start gets one frame at a time, and later packets with it count as damaged.

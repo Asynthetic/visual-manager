@@ -65,7 +65,8 @@ use std::{
 use visual_manager_core::{cache, geometry::Turn};
 
 use crate::{
-    MediaError, Probe, ffi,
+    MediaError, Probe,
+    memory::Kept,
     poster::fit,
     reader::{Reader, Stop, kept_frames, threads_for},
 };
@@ -266,9 +267,9 @@ impl<S: Send + 'static> Player<S> {
         let thread = thread::Builder::new()
             .name("video decoder".into())
             .spawn(move || {
+                let kept = Kept::new();
                 run(&worker, make, open);
-                drop(worker);
-                ffi::return_memory();
+                drop((worker, kept));
             });
         if let Err(error) = &thread {
             shared.lock().failure = Some(MediaError::Unavailable(error.kind()));
