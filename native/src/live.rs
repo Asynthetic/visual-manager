@@ -22,7 +22,10 @@ use visual_manager_core::{
     workspace::Ingestion,
 };
 
-use crate::view::{DISCOVERY_LIMITS, INGEST_INTERVAL, Reading, WorkspaceView, plural};
+use crate::{
+    trace::LiveTrace,
+    view::{DISCOVERY_LIMITS, INGEST_INTERVAL, Reading, WorkspaceView, plural},
+};
 
 /// Interval between questions to the system about what has happened.
 const LISTEN_INTERVAL: Duration = Duration::from_millis(250);
@@ -47,6 +50,7 @@ pub struct Live {
     look_again: bool,
     /// Every look that has not returned has one of these.
     passes: Arc<()>,
+    trace: Option<LiveTrace>,
 }
 
 impl Default for Live {
@@ -62,6 +66,7 @@ impl Default for Live {
             following: None,
             look_again: false,
             passes: Arc::default(),
+            trace: None,
         }
     }
 }
@@ -72,6 +77,7 @@ impl Live {
         self.watcher = None;
         self.following = None;
         self.look_again = false;
+        self.trace = None;
     }
 
     /// What the user has to know about changes that cannot be noticed.
@@ -93,6 +99,7 @@ impl WorkspaceView {
         self.live.watcher = watcher.clone();
         self.live.following = None;
         let Some(watcher) = watcher else { return };
+        self.live.trace = LiveTrace::from_env();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (executor, stop) = (cx.background_executor().clone(), cancelled.clone());
         let task = cx.spawn(async move |view, cx| {
@@ -106,7 +113,11 @@ impl WorkspaceView {
                 };
                 hints = executor.spawn(collecting).await;
                 let question = view.update(cx, |view, _| {
+                    let begun = Instant::now();
                     let question = view.question_about(&mut hints, now);
+                    if let Some(trace) = &mut view.live.trace {
+                        trace.asked(begun, question.is_some());
+                    }
                     question.map(|question| (question, view.live.passes.clone()))
                 });
                 let Ok(question) = question else { break };
@@ -126,7 +137,15 @@ impl WorkspaceView {
                     let after = executor.now();
                     hints.rest(after + 4 * (after - now));
                 }
-                while let Ok(true) = view.update(cx, |view, cx| view.reconcile(&mut seen, cx)) {
+                let mut reconcile = |view: &mut Self, cx: &mut Context<Self>| {
+                    let begun = Instant::now();
+                    let is_more = view.reconcile(&mut seen, cx);
+                    if let Some(trace) = &mut view.live.trace {
+                        trace.reconciled(begun, &seen, is_more);
+                    }
+                    is_more
+                };
+                while let Ok(true) = view.update(cx, &mut reconcile) {
                     executor.timer(INGEST_INTERVAL).await;
                 }
                 match seen.is_done() {
@@ -168,6 +187,9 @@ impl WorkspaceView {
         let mut applied = applied.unwrap_or_default();
         applied.changed.append(&mut seen.named);
         if is_news || !applied.changed.is_empty() {
+            if let Some(trace) = &mut self.live.trace {
+                trace.counted(&applied);
+            }
             self.take_over(applied);
             cx.notify();
         }
@@ -783,6 +805,33 @@ mod tests {
             wait("a file in it", cx, is_there("b"));
             assert_eq!(tiles(&view, cx), 5);
             assert!(!view.read_with(cx, |view, _| view.is_edited()));
+            view.update(cx, |view, cx| view.empty(cx));
+            assert!(status(&view, cx).is_empty());
+        }
+
+        /// Runs another test in a process of its own, and returns what it has printed.
+        fn run_alone(name: &str, variable: &str) -> (String, String) {
+            let test = format!("live::tests::with_the_system::{name}");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args([&*test, "--exact", "--test-threads=1", "--nocapture"]);
+            let output = command.env(variable, "1").output().unwrap();
+            let [out, err] = [output.stdout, output.stderr]
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+            assert!(output.status.success(), "{out}{err}");
+            assert!(out.contains("1 passed"), "{out}");
+            (out, err)
+        }
+
+        #[cfg(feature = "workloads")]
+        #[test]
+        fn the_measurement_counts_looks_and_names_no_files() {
+            let name = "files_and_folders_come_change_move_and_go";
+            let (_, printed) = run_alone(name, "VISUAL_MANAGER_TRACE");
+            let lines: Vec<_> = printed.lines().collect();
+            let count = |start: &str| lines.iter().filter(|it| it.starts_with(start)).count();
+            assert!(count("trace live files=") >= 5, "{printed}");
+            assert!(count("trace live_total ") == 1, "{printed}");
+            assert!(!printed.contains(['/', '\\']), "{printed}");
         }
 
         const ROLE: &str = "VM_LIVE_COUNTS";
@@ -796,13 +845,8 @@ mod tests {
         fn changing_the_folder_leaves_no_threads_and_descriptors(cx: &mut TestAppContext) {
             if std::env::var_os(ROLE).is_none() {
                 let name = "changing_the_folder_leaves_no_threads_and_descriptors";
-                let test = format!("live::tests::with_the_system::{name}");
-                let mut test_again = Command::new(std::env::current_exe().unwrap());
-                test_again.args([&*test, "--exact", "--test-threads=1"]);
-                let output = test_again.env(ROLE, "1").output().unwrap();
-                let text = String::from_utf8_lossy(&output.stdout);
-                assert!(output.status.success(), "{text}");
-                assert!(text.contains("1 passed"), "{text}");
+                let (counts, _) = run_alone(name, ROLE);
+                assert!(counts.contains("descriptors and threads"), "{counts}");
                 return;
             }
             let folders = [Fixture::new(3), Fixture::new(4)];
