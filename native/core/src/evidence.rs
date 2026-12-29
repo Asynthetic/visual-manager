@@ -196,12 +196,15 @@ struct Pair {
 }
 
 /// Decides which files of one disk may be taken for those that are known. A single one
-/// that does not fit was edited. If at least half do not, this is another disk. In
-/// between, the numbers tell an original with several edited files from a copy or a
-/// collection that is only partly the same. Reads up to [`SAMPLE`] files, and returns
-/// `None` if it is cancelled meanwhile.
+/// that does not fit was edited, unless no other fits and several are gone from there,
+/// which is what `gone` counts: then nothing speaks for the disk. If there are more and
+/// at least half do not fit, this is another disk. In between, the numbers tell an
+/// original with several edited files from a copy or a collection that is only partly
+/// the same. Reads up to [`SAMPLE`] files, and returns `None` if it is cancelled
+/// meanwhile.
 pub(crate) fn judge(
     files: &[(Known, Observation)],
+    gone: usize,
     is_cancelled: impl Fn() -> bool,
 ) -> Option<Judgement> {
     let mut pairs: Vec<_> = files
@@ -263,7 +266,8 @@ pub(crate) fn judge(
     let edited = known().filter(|it| !fits(it) && !is_hidden(it)).count();
     let numbered = known().filter(|it| fits(it) && it.has_number).count();
     let numbers_last = known().any(|it| it.has_fine_time);
-    let is_other = is_another_disk || edited > 1 && 2 * fitting <= count;
+    let is_deserted = count > 0 && fitting == 0 && gone > 1;
+    let is_other = is_another_disk || is_deserted || edited > 1 && 2 * fitting <= count;
     let is_original = edited < 2 || numbers_last && 2 * numbered > fitting;
     let is_held = |pair: &Option<Pair>| {
         let Some(pair) = pair else { return false };
@@ -545,7 +549,7 @@ mod tests {
             (known, seen(Some(found)))
         };
         let files: Vec<_> = (0..40).map(pair).collect();
-        let judgement = judge(&files, || false).unwrap();
+        let judgement = judge(&files, 0, || false).unwrap();
         let held = judgement.held.iter().filter(|&&held| held).count();
         (held, judgement.is_other)
     }

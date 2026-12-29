@@ -139,11 +139,34 @@ pub fn compare(
         }
     }
 
+    // A rename keeps all three values. Hard links and copies can share them too,
+    // so the match has to be the only one on both sides.
+    let mut candidates: HashMap<Revision, (Vec<AssetId>, Vec<Locator>)> = HashMap::new();
+    let exact = |revision: &Revision| revision.file.is_some();
+    for asset in &missing {
+        if let Some(revision) = asset.revision.filter(exact) {
+            candidates.entry(revision).or_default().0.push(asset.id);
+        }
+    }
+    // Files that have only got another name speak for their disk as those in place do.
+    let is_like_known =
+        |new: &&Observation| new.revision.is_some_and(|it| candidates.contains_key(&it));
+    let familiar: HashSet<_> = found.values().filter(is_like_known).map(volume).collect();
+    let mut gone: HashMap<_, usize> = HashMap::new();
+    for asset in &missing {
+        *gone.entry(mounts.of(asset.locator.as_path())).or_default() += 1;
+    }
+
     let (mut in_place, mut other) = (HashSet::new(), HashSet::new());
     for (volume, files) in disks {
         in_place.insert(volume);
+        let mount = mounts.of(files[0].1.locator.as_path());
+        let gone = match familiar.contains(&volume) {
+            true => 0,
+            false => gone.get(&mount).copied().unwrap_or(0),
+        };
         let judgement = match scope {
-            Scope::Whole => Some(evidence::judge(&files, &is_cancelled)?),
+            Scope::Whole => Some(evidence::judge(&files, gone, &is_cancelled)?),
             Scope::Part => None,
         };
         if judgement.as_ref().is_some_and(|it| it.is_other) {
@@ -167,15 +190,6 @@ pub fn compare(
         }
     }
 
-    // A rename keeps all three values. Hard links and copies can share them too,
-    // so the match has to be the only one on both sides.
-    let mut candidates: HashMap<Revision, (Vec<AssetId>, Vec<Locator>)> = HashMap::new();
-    let exact = |revision: &Revision| revision.file.is_some();
-    for asset in &missing {
-        if let Some(revision) = asset.revision.filter(exact) {
-            candidates.entry(revision).or_default().0.push(asset.id);
-        }
-    }
     for observation in found.values() {
         if other.contains(&volume(observation)) {
             continue;

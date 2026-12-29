@@ -441,8 +441,8 @@ impl Workspace {
     }
 
     /// Takes the files of [`Self::doubts`] for the right ones from now on, and their
-    /// disks with all that fits there, because the user says so. Takes exactly what the survey has seen, in case the disk is
-    /// changed again meanwhile.
+    /// disks with all that fits there, because the user says so. Takes exactly what the
+    /// survey has seen, in case the disk is changed again meanwhile.
     pub fn accept(&mut self) -> Applied {
         let mut applied = Applied::default();
         if self.doubts().is_none() {

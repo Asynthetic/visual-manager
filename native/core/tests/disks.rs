@@ -652,6 +652,84 @@ fn a_file_that_fits_on_a_disk_in_doubt_teaches_nothing_about_its_contents() {
     assert_eq!(snapshot(&workspace).contents, document.contents);
 }
 
+/// Another card with one name in common. That one says more than none would.
+#[test]
+fn one_colliding_name_does_not_let_another_card_in() {
+    for (hour, with_contents) in [(5, true), (5, false), (0, true)] {
+        let folder = Folder::new();
+        card(&folder.card(), 1, 0);
+        let document = saved(&folder.card(), with_contents);
+        let original = folder.take_out("original");
+        fs::create_dir(folder.card()).unwrap();
+        photo(&folder.card(), 0, 2, hour);
+        for index in COUNT..COUNT + 59 {
+            photo(&folder.card(), index, 2, 5);
+        }
+        let (workspace, applied) = reopen(&document);
+        assert_eq!(applied, Applied::default(), "{hour} {with_contents}");
+        assert_eq!(found_and_held(&workspace), (0, 1));
+        let doubts = workspace.doubts().unwrap();
+        assert_eq!((doubts.files, doubts.new), (1, 59));
+        let after = snapshot(&workspace);
+        assert_eq!(after.assets, document.assets);
+        assert_eq!(after.contents, document.contents);
+        folder.take_out("wrong");
+        folder.put_in(&original);
+        let (workspace, _) = reopen(&after);
+        assert_eq!(
+            (found_and_held(&workspace), workspace.doubts()),
+            ((COUNT, 0), None)
+        );
+    }
+}
+
+#[test]
+fn the_only_edited_photo_is_an_edit_if_anything_speaks_for_its_disk() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let document = saved(&folder.card(), true);
+    write(&folder.card(), 0, 200_000, 9);
+    // One other is as it was, and the rest is gone.
+    for index in 2..COUNT {
+        fs::remove_file(path(&folder.card(), index)).unwrap();
+    }
+    photo(&folder.card(), 100, 1, 0);
+    let (workspace, applied) = reopen(&document);
+    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+    // It has another name now.
+    fs::rename(path(&folder.card(), 1), path(&folder.card(), 101)).unwrap();
+    let (workspace, applied) = reopen(&document);
+    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+    // Nothing is left that does.
+    fs::remove_file(path(&folder.card(), 101)).unwrap();
+    let (workspace, applied) = reopen(&document);
+    assert_eq!(
+        (applied.added.len(), found_and_held(&workspace)),
+        (0, (0, 1))
+    );
+}
+
+/// Nor do files say anything about a disk that they were not on.
+#[cfg(unix)]
+#[test]
+fn photos_that_went_from_another_disk_do_not_make_an_edit_doubtful() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let mut document = saved(&folder.card(), true);
+    for (index, asset) in document.assets.iter_mut().enumerate().skip(1) {
+        fs::remove_file(path(&folder.card(), index)).unwrap();
+        // Always a volume of its own.
+        asset.locator = Locator::new(path(Path::new("/dev"), index));
+    }
+    write(&folder.card(), 0, 200_000, 9);
+    let (workspace, _) = reopen(&document);
+    assert_eq!(workspace.absences(), [(Absence::Missing, COUNT - 1)].into());
+    assert_eq!(
+        (found_and_held(&workspace), workspace.doubts()),
+        ((1, 0), None)
+    );
+}
+
 /// Only the right ones are offered once one of them was located.
 #[test]
 fn moved_files_with_other_contents_are_not_offered() {
