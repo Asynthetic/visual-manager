@@ -1406,6 +1406,12 @@ impl<T, K: Subject> Previews<T, K> {
         self.file(asset)?.source.as_ref()
     }
 
+    /// Whether [`Self::source`] is that of the file as the latest check has found it.
+    pub fn is_checked(&self, asset: K) -> bool {
+        let file = self.file(asset);
+        file.is_some_and(|file| file.source.is_some() && !file.needs_probe(self.check))
+    }
+
     /// Why an asset has no preview, or no newer one.
     pub fn failure(&self, asset: K) -> Option<Failure> {
         self.file(asset)?.failure

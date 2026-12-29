@@ -437,6 +437,86 @@ fn an_asset_that_was_pointed_elsewhere_is_not_accepted_with_the_rest() {
     assert_eq!(*locator, Locator::new(right));
 }
 
+/// Twenty-five photos that fit and fifteen others under the names of the rest.
+fn partly_equal(folder: &Folder) -> Document {
+    card(&folder.card(), 1, 0);
+    let document = saved(&folder.card(), true);
+    folder.take_out("original");
+    card(&folder.card(), 1, 0);
+    for index in 25..COUNT {
+        photo(&folder.card(), index, 2, 5);
+    }
+    document
+}
+
+#[test]
+fn a_fitting_file_that_was_pointed_elsewhere_is_not_accepted_with_its_disk() {
+    let folder = Folder::new();
+    let (mut workspace, _) = reopen(&partly_equal(&folder));
+    assert_eq!(found_and_held(&workspace), (25, 15));
+    let (asset, _) = workspace.catalog().iter().next().unwrap();
+    assert!(workspace.is_unconfirmed(asset));
+    let right = path(&folder.0.join("original"), 0);
+    let found = survey::look(&right).unwrap();
+    let revision = found.revision;
+    assert_ne!(workspace.revision(asset), revision);
+    workspace.relink(asset, found).unwrap();
+    assert!(!workspace.is_unconfirmed(asset));
+    workspace.accept();
+    assert_eq!(workspace.revision(asset), revision);
+    assert_eq!(snapshot(&workspace).assets[0].revision, revision);
+}
+
+#[test]
+fn accepting_brings_nothing_back_that_only_an_earlier_survey_has_found() {
+    let folder = Folder::new();
+    let document = partly_equal(&folder);
+    let (mut workspace, _) = reopen(&document);
+    fs::remove_file(path(&folder.card(), 0)).unwrap();
+    survey(&mut workspace);
+    assert_eq!(found_and_held(&workspace), (24, 15));
+    workspace.accept();
+    let (asset, _) = workspace.catalog().iter().next().unwrap();
+    let missing = Presence::Absent(Absence::Missing);
+    assert_eq!(workspace.presence(asset), Some(missing));
+    let accepted = snapshot(&workspace);
+    assert_eq!(accepted.assets[0].revision, document.assets[0].revision);
+}
+
+#[test]
+fn a_fitting_file_is_unconfirmed_until_nothing_on_its_disk_can_be_in_doubt() {
+    let folder = Folder::new();
+    let document = partly_equal(&folder);
+    let (mut workspace, _) = reopen(&document);
+    let (asset, known) = workspace.catalog().iter().next().unwrap();
+    let found = survey::look(known.locator.as_path()).unwrap();
+    assert!(workspace.is_unconfirmed(asset));
+
+    // The next look has not come to it yet.
+    let mut discovery = Discovery::default();
+    let generation = discovery.start(folder.card(), LIMITS).unwrap();
+    discovery.stop();
+    workspace.resume(generation);
+    assert_eq!(workspace.presence(asset), Some(Presence::Unchecked));
+    // Then it has, and what is in doubt may still follow.
+    let mut look = |findings, end| {
+        let batch = Batch {
+            generation,
+            observations: Vec::new(),
+            progress: Progress::default(),
+            findings,
+            volumes: Vec::new(),
+            flushed_at: Instant::now(),
+            end,
+        };
+        workspace.apply(batch).unwrap();
+        workspace.is_unconfirmed(asset)
+    };
+    assert!(look(vec![Finding::Likely(asset, found)], None));
+    assert!(!look(Vec::new(), Some(ScanEnd::Exhausted)));
+    assert_eq!(workspace.doubts(), None);
+}
+
 #[test]
 fn an_edited_photo_is_no_other_disk() {
     let folder = Folder::new();

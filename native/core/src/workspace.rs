@@ -223,7 +223,10 @@ impl Workspace {
         self.exchanged = 0;
         self.doubtful.clear();
         self.strangers.clear();
-        self.unconfirmed.clear();
+        // Nobody has agreed that these are the right ones.
+        for asset in std::mem::take(&mut self.unconfirmed).into_keys() {
+            self.record_mut(asset).presence = Presence::Unchecked;
+        }
     }
 
     /// Empties the workspace. IDs stay invalid, and every batch is ignored.
@@ -466,6 +469,15 @@ impl Workspace {
     /// How many new files wait for the answer to [`Self::doubts`], at no cost.
     pub fn left_out(&self) -> usize {
         self.strangers.len()
+    }
+
+    /// Whether the file of an asset fits, but it is not certain that its disk is the
+    /// right one: others there are in doubt, or may be until the survey ends.
+    pub fn is_unconfirmed(&self, asset: AssetId) -> bool {
+        let is_open = matches!(self.ingestion, Ingestion::Running(_))
+            || !self.doubtful.is_empty()
+            || !self.strangers.is_empty();
+        is_open && self.unconfirmed.contains_key(&asset)
     }
 
     /// Whether a known file was found in a folder.
