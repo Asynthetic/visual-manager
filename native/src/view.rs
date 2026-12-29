@@ -111,6 +111,8 @@ pub struct WorkspaceView {
     _ingesting: Option<Task<()>>,
     /// Looks for more previews to load when none has returned for a while.
     retry: Option<Task<()>>,
+    /// Looks again at files that keep changing, and when.
+    nap: Option<(Instant, Task<()>)>,
     /// Running batches of several jobs.
     batches: Vec<Arc<Batch>>,
     /// Waits to take back what a slow batch has not begun.
@@ -155,6 +157,7 @@ impl WorkspaceView {
             focus,
             _ingesting: None,
             retry: None,
+            nap: None,
             batches: Vec::new(),
             overdue: None,
             _subscriptions: [
@@ -217,6 +220,7 @@ impl WorkspaceView {
         self.inspector.reset();
         self.any_turned = false;
         self.retry = None;
+        self.nap = None;
         self.overdue = None;
     }
 
@@ -373,15 +377,25 @@ impl WorkspaceView {
         for asset in &changed {
             self.images.remove(asset);
         }
+        self.previews.recheck_files(changed.iter().copied());
+        self.inspector.recheck_of(&changed);
         self.collect_images(changed);
-        self.previews.recheck();
-        self.inspector.recheck();
     }
 
     /// Whether an asset may have a preview.
     fn has_picture(&self, asset: AssetId) -> bool {
         self.images.contains(&asset)
             && !matches!(self.workspace.presence(asset), Some(Presence::Absent(_)))
+    }
+
+    /// What to paint for an object of this size on screen, if there is anything. That
+    /// of a file that went away stays in memory, but showing it would hide the loss.
+    pub fn picture(&mut self, object: ObjectId, pixels: f64) -> Option<Image> {
+        let shown = self.shown(object)?;
+        if let Some(Presence::Absent(_)) = self.workspace.presence(shown.asset) {
+            return None;
+        }
+        self.previews.paint(shown, pixels).cloned()
     }
 
     /// Asks for previews of what a frame shows, then for what lies around it.
@@ -556,6 +570,31 @@ impl WorkspaceView {
                 });
             }));
         }
+        self.sleep(cx);
+    }
+
+    /// Wakes up when the first of the files that keep changing is due.
+    fn sleep(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.previews.wakes_at() else {
+            return;
+        };
+        if self.nap.as_ref().is_some_and(|(until, _)| *until <= at) {
+            return;
+        }
+        let rest = at.saturating_duration_since(Instant::now());
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(rest).await;
+            let _ = view.update(cx, |view, cx| view.wake(at, cx));
+        });
+        self.nap = Some((at, task));
+    }
+
+    /// Looks again at the files that were due `at` a moment that has come, and at those
+    /// that have become due since. One at a time, many files would take long.
+    fn wake(&mut self, at: Instant, cx: &mut Context<Self>) {
+        self.nap = None;
+        self.previews.wake(at.max(Instant::now()));
+        self.load_previews(cx);
     }
 
     fn finish_batch(&mut self, batch: &Batch, cx: &mut Context<Self>) {
@@ -1985,6 +2024,125 @@ pub mod tests {
             view.remark(view.workspace.scene().objects()[0].id)
         });
         assert_eq!(failure, Some("unavailable"));
+    }
+
+    #[gpui::test]
+    fn a_file_that_was_being_written_is_looked_at_again_by_itself(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let remark = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.remark(view.workspace.scene().objects()[0].id)
+            })
+        };
+        view.update(cx, |view, cx| {
+            view.previews.clear();
+            view.previews.want([Demand {
+                asset: view.workspace.scene().objects()[0].payload.shown(),
+                pixels: 100.0,
+                distance: 0.0,
+                selected: false,
+                visible: true,
+            }]);
+            while let Some(job) = view.previews.dispatch() {
+                let failed = Outcome::Failed(Failure::Changing);
+                view.previews.complete(job.id, failed);
+            }
+            view.load_previews(cx);
+        });
+        settle(&view, cx);
+        assert_eq!(remark(cx), Some("being written"));
+        assert_eq!(held(&view, 0, cx), [0; 0]);
+
+        // The window stays active, and nobody asks.
+        cx.executor().advance_clock(Duration::from_millis(500));
+        settle(&view, cx);
+        assert_eq!(remark(cx), None);
+        assert!(!held(&view, 0, cx).is_empty());
+        view.read_with(cx, |view, _| assert!(view.nap.is_none()));
+    }
+
+    /// Each time costs a look at everything that is wanted.
+    #[gpui::test]
+    fn all_files_that_are_due_are_looked_at_together(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            while let Some(job) = view.previews.dispatch() {
+                let failed = Outcome::Failed(Failure::Changing);
+                view.previews.complete(job.id, failed);
+            }
+            let first = view.previews.wakes_at().expect("all of them rest");
+            // Rests are measured with the real clock. The last has begun by now.
+            let last = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < last {
+                std::thread::sleep(last.saturating_duration_since(Instant::now()));
+            }
+            view.wake(first, cx);
+            assert_eq!(view.previews.wakes_at(), None);
+        });
+        settle(&view, cx);
+        for index in 0..3 {
+            assert!(!held(&view, index, cx).is_empty());
+        }
+    }
+
+    #[gpui::test]
+    fn one_changed_file_probes_one_file(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let probes =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.previews.stats().probes);
+        let before = probes(cx);
+        view.update(cx, |view, cx| {
+            let changed = view.workspace.scene().objects()[1].payload.asset;
+            view.recheck([changed]);
+            cx.notify();
+        });
+        settle(&view, cx);
+        assert_eq!(probes(cx), before + 1);
+    }
+
+    #[gpui::test]
+    fn the_picture_of_a_file_that_went_away_is_not_shown(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        fixture.image("b.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        let state = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                let objects = view.workspace.scene().objects();
+                let ids = [objects[0].id, objects[1].id];
+                ids.map(|id| (view.picture(id, 100.).is_some(), view.remark(id)))
+            })
+        };
+        assert_eq!(state(cx), [(true, None); 2]);
+
+        let path = fixture.0.join("a.png");
+        let other = Fixture::new(0);
+        let elsewhere = other.0.join("a.png");
+        fs::rename(&path, &elsewhere).unwrap();
+        cx.dispatch_action(CheckFiles);
+        settle(&view, cx);
+        assert_eq!(state(cx), [(false, Some("missing")), (true, None)]);
+
+        fs::rename(&elsewhere, &path).unwrap();
+        cx.dispatch_action(CheckFiles);
+        settle(&view, cx);
+        assert_eq!(state(cx), [(true, None); 2]);
     }
 
     #[gpui::test]
