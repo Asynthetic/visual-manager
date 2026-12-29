@@ -42,7 +42,7 @@ use std::{
 use crate::{
     discovery,
     document::{self, Document, DocumentError, MAX_BYTES, VERSION},
-    evidence::{Evidence, SAMPLE},
+    evidence::{self, Evidence, SAMPLE},
     identity::{FileKey, Revision},
 };
 
@@ -135,17 +135,26 @@ pub fn open(contents: &Contents) -> Result<Document, LoadError> {
         return Ok(stored.resolve(None));
     }
     let sample: Vec<_> = stored.sample(SAMPLE).collect();
+    let contents: Vec<_> = stored.contents(SAMPLE).collect();
     // The saved folder needs no proof. Another one does: without it, the files
     // count as missing, and the user can point to them.
-    let last = roots.last().map(|root| Evidence::gather(root, &sample));
-    let last = last.filter(Evidence::is_proof).unwrap_or_default();
+    let prove = |root: &PathBuf| {
+        let found = Evidence::gather(root, &sample);
+        let is_proof = found.is_proof() && !evidence::is_another_disk(root, &contents);
+        is_proof.then_some(found)
+    };
+    let last = roots.last().and_then(|root| Some((root, prove(root)?)));
     let others = &roots[..roots.len() - 1];
     let moved = others.iter().find(|root| {
-        let found = Evidence::gather(root, &sample);
-        found.is_proof() && found.rank() >= last.rank()
+        // If both would do, only equal contents make it the same which one is used.
+        prove(root).is_some_and(|found| {
+            (last.as_ref()).is_none_or(|(saved, last)| {
+                found.rank() >= last.rank() && evidence::have_same_contents(root, saved, &sample)
+            })
+        })
     });
     let moved = moved.cloned();
-    drop(sample);
+    drop((sample, contents));
     // The path that was saved may lead to the same folder through a link. It is
     // the one that the user knows.
     let saved = roots.last().and_then(|root| root.canonicalize().ok());

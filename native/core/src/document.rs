@@ -34,7 +34,7 @@ use serde::{
 use serde_json::{Map, Value};
 
 use crate::{
-    evidence::Content,
+    evidence::{self, Content},
     geometry::{Point, Rect, Turn},
     identity::{Locator, Revision},
     weigh::{self, Shape},
@@ -737,6 +737,19 @@ impl Stored {
         below()
             .step_by(step)
             .map(|(path, asset)| (path.as_path(), asset.revision))
+    }
+
+    /// Some of the files below the root whose contents are known, spread over all of
+    /// them.
+    pub fn contents(&self, count: usize) -> impl Iterator<Item = (&Path, Content)> {
+        let files = self.paths.iter().zip(&self.document.assets);
+        let known = files.filter(|(path, _)| path.is_relative());
+        let known = known.filter_map(|(path, asset)| {
+            let content = self.document.contents.get(&asset.key)?;
+            Some((path.as_path(), *content))
+        });
+        let known: Vec<_> = known.collect();
+        evidence::spread(known.len(), count).map(move |index| known[index])
     }
 
     /// Completes the paths with the folder that they start from. `None` keeps

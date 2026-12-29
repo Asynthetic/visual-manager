@@ -12,6 +12,7 @@ use std::{
 use visual_manager_core::{
     discovery::{Discovery, Limits, Poll},
     document::{Asset, Document, Key, Root},
+    evidence::Content,
     identity::Locator,
     store::{self, Replace},
     survey,
@@ -189,6 +190,108 @@ fn the_very_files_win_over_ones_that_only_have_their_size() {
     assert_eq!(both(5), "project/DCIM");
     // An exact copy beside the workspace belongs to it.
     assert_eq!(both(0), "desk/DCIM");
+}
+
+/// Uncompressed photos with something in them, always with the same times.
+fn pictures(folder: &Path, who: u8) {
+    photos(folder, |_| 300_000, 0);
+    for index in 0..COUNT {
+        picture(folder, index, who);
+    }
+}
+
+fn picture(folder: &Path, index: u64, who: u8) {
+    let path = folder.join(format!("DSCF{index:04}.RAF"));
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, [who, index as u8].repeat(150_000)).unwrap();
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+/// Adds what the files contain now to a workspace that was saved.
+fn save_contents(path: &Path) {
+    let mut document = store::open(&store::read(path).unwrap()).unwrap();
+    for asset in &document.assets {
+        let revision = asset.revision.unwrap();
+        let content = Content::read(asset.locator.as_path(), &revision, || false);
+        document.contents.insert(asset.key, content.unwrap());
+    }
+    store::save(&document, path, Replace::Any).unwrap();
+}
+
+/// Two folders with photos that only their contents tell apart, one beside the
+/// workspace and one where it was. Returns the one that is used.
+fn between(beside: u8, saved: Option<u8>, with_contents: bool, rated: bool) -> String {
+    moved(|folder| {
+        pictures(&folder.at("project/DCIM"), 1);
+        save(folder);
+        if with_contents {
+            save_contents(&folder.at("project/a.vmanager"));
+        }
+        pictures(&folder.at("desk/DCIM"), beside);
+        if rated {
+            picture(&folder.at("desk/DCIM"), 0, 9);
+        }
+        match saved {
+            Some(who) => pictures(&folder.at("project/DCIM"), who),
+            None => fs::remove_dir_all(folder.at("project/DCIM")).unwrap(),
+        }
+    })
+}
+
+#[test]
+fn two_folders_that_only_their_contents_tell_apart_leave_the_saved_one() {
+    for with_contents in [true, false] {
+        let found = between(2, Some(1), with_contents, false);
+        assert_eq!(found, "project/DCIM", "{with_contents}");
+        let found = between(1, Some(1), with_contents, false);
+        assert_eq!(found, "desk/DCIM", "{with_contents}, an exact copy");
+    }
+    assert_eq!(
+        between(1, Some(2), true, false),
+        "desk/DCIM",
+        "the right one"
+    );
+}
+
+#[test]
+fn a_moved_folder_with_other_contents_is_not_used() {
+    assert_eq!(between(2, None, true, false), "project/DCIM");
+    assert_eq!(between(1, None, true, false), "desk/DCIM");
+    // As tools leave it that write a rating and keep the time.
+    assert_eq!(between(1, None, true, true), "desk/DCIM");
+    // Nothing is known about the contents.
+    assert_eq!(between(2, None, false, false), "desk/DCIM");
+}
+
+/// The media was copied to FAT or exFAT together with the workspace.
+#[test]
+fn a_moved_folder_with_other_numbers_and_rounded_times_is_used() {
+    for step in [2_000_000_000, 10_000_000] {
+        for (who, expected) in [(1, "desk/DCIM"), (2, "project/DCIM")] {
+            let found = moved(|folder| {
+                let (saved, copy) = (folder.at("project/DCIM"), folder.at("desk/DCIM"));
+                let path = folder.at("project/a.vmanager");
+                pictures(&saved, 1);
+                pictures(&copy, who);
+                for index in 0..COUNT {
+                    let name = format!("DSCF{index:04}.RAF");
+                    let taken = Duration::new(1_600_000_001 + 2 * index, 987_654_300);
+                    let rounded = taken.as_nanos() as u64 / step * step;
+                    for (folder, time) in [(&saved, taken), (&copy, Duration::from_nanos(rounded))]
+                    {
+                        let file = File::options().write(true).open(folder.join(&name));
+                        let time = SystemTime::UNIX_EPOCH + time;
+                        file.unwrap().set_modified(time).unwrap();
+                    }
+                }
+                save(folder);
+                save_contents(&path);
+                fs::remove_dir_all(saved).unwrap();
+            });
+            assert_eq!(found, expected, "{step}");
+        }
+    }
 }
 
 /// Opens a workspace and looks for its files.

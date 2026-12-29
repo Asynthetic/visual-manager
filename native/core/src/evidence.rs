@@ -25,7 +25,7 @@ use crate::{
     cache::checksum,
     discovery,
     identity::{AssetId, Observation, Revision},
-    survey::Known,
+    survey::{self, Known},
 };
 
 /// Paths that are tried to find out where the media is now.
@@ -272,6 +272,39 @@ pub(crate) fn judge(
     Some(Judgement {
         held: pairs.iter().map(is_held).collect(),
         is_other,
+    })
+}
+
+/// Whether the files in a folder have other contents than those that were saved.
+pub(crate) fn is_another_disk(root: &Path, contents: &[(&Path, Content)]) -> bool {
+    let mut tally = Tally::default();
+    for (path, content) in contents {
+        let path = root.join(path);
+        let found = survey::look(&path).ok().and_then(|found| found.revision);
+        if let Some(agrees) = found.and_then(|found| content.agrees(&path, &found, || false)) {
+            tally.add(agrees);
+        }
+    }
+    tally.is_another_disk()
+}
+
+/// Compares some files of equal size in two folders. Without any, nothing speaks
+/// against it.
+pub(crate) fn have_same_contents(
+    one: &Path,
+    other: &Path,
+    sample: &[(&Path, Option<Revision>)],
+) -> bool {
+    /// Another card differs in every photo.
+    const FEW: usize = 4;
+    let read = |path: PathBuf| {
+        let revision = survey::look(&path).ok()?.revision?;
+        Content::read(&path, &revision, || false)
+    };
+    let mut files = spread(sample.len(), FEW).map(|index| sample[index].0);
+    files.all(|path| {
+        let both = read(one.join(path)).zip(read(other.join(path)));
+        both.is_none_or(|(one, other)| one.size != other.size || one.sum == other.sum)
     })
 }
 
