@@ -21,7 +21,7 @@ use crate::{
         Asset, AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision,
     },
     layout,
-    live::{self, MOST_HOLDS, Pass, Question, Seen, Stamp},
+    live::{self, Entry, MOST_HOLDS, Pass, Question, Seen, Stamp},
     previews::Shown,
     scene::{Object, ObjectId, Scene, Selection},
     survey::{Absence, Finding, Known, Scope},
@@ -577,6 +577,28 @@ impl Workspace {
         if pass.entries.is_empty() && pass.folders.is_empty() && !pass.everything {
             return None;
         }
+        // What was written through one name of a file is reported for that one only, which
+        // can be gone by now.
+        let mut files = BTreeMap::new();
+        for entry in &pass.entries {
+            let asset = id(&entry.path).and_then(|id| self.catalog.get(id));
+            if let Some(key) = asset.and_then(|asset| asset.file_key) {
+                let since = files.entry(key).or_insert(entry.since);
+                *since = entry.since.min(*since);
+            }
+        }
+        for (key, since) in files {
+            let names = self.catalog.assets_for_file(key);
+            let names = names.filter_map(|id| self.catalog.get(id));
+            pass.entries.extend(names.map(|asset| Entry {
+                path: asset.locator.as_path().into(),
+                holds: 0,
+                since,
+            }));
+        }
+        // Of each, the one that was left for later the most often stays.
+        (pass.entries).sort_unstable_by(|a, b| (&a.path, b.holds).cmp(&(&b.path, a.holds)));
+        pass.entries.dedup_by(|a, b| a.path == b.path);
         // Some files say nothing about their disk, so nothing on one that is in doubt can
         // be taken for the right one without looking at all of it.
         pass.everything |= self.is_in_doubt();
@@ -690,6 +712,9 @@ impl Workspace {
         }
         counted += arrived.len() as isize;
         self.admit(arrived, &mut applied);
+        if is_part {
+            self.look_at_other_names(&applied, seen);
+        }
         if !seen.is_all_read
             && let Ingestion::Ended(progress, _) = &mut self.ingestion
         {
@@ -697,6 +722,33 @@ impl Workspace {
             progress.directories = seen.folders.unwrap_or(progress.directories);
         }
         is_news.then_some(applied)
+    }
+
+    /// Leaves files for later that are the same as one of these under another name, if that
+    /// was not known when [`Self::question`] was asked or the file was written meanwhile.
+    /// Until all names agree, they are looked at together, though not without end.
+    fn look_at_other_names(&self, applied: &Applied, seen: &mut Seen) {
+        let assets = applied.changed.iter().chain(&applied.added);
+        let file = |&id| Some((self.catalog.get(id)?.file_key?, id));
+        for (key, id) in assets.filter_map(file).collect::<BTreeMap<_, _>>() {
+            let is_behind = |other: &AssetId| {
+                self.presence(*other) == Some(Presence::Found)
+                    && self.revision(*other) != self.revision(id)
+            };
+            let mut names: Vec<_> = (self.catalog.assets_for_file(key))
+                .filter(is_behind)
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            names.push(id);
+            let paths = names.iter().filter_map(|&id| self.catalog.get(id));
+            let paths: Vec<_> = paths.map(|asset| asset.locator.as_path()).collect();
+            let holds = paths.iter().map(|path| seen.holds(path)).max();
+            if let Some(holds) = holds.filter(|&holds| holds < MOST_HOLDS) {
+                paths.iter().for_each(|path| seen.hold(path, holds));
+            }
+        }
     }
 
     /// Whether [`Progress::files`] contains the file of an asset.

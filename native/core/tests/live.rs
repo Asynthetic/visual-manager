@@ -2,6 +2,7 @@
 //! report is made up here, so nothing depends on when it does.
 
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     ffi::OsStr,
     fs,
@@ -642,6 +643,97 @@ fn a_folder_around_the_root_hides_nothing_inside_it() {
     let applied = follow(&mut workspace, reported(&[], &[outer, folder.root()]));
     assert_eq!(applied.added.len(), 1);
     assert_eq!(counts(&workspace), (5, 2));
+}
+
+/// Looks as often as something is left for later, and returns how often that was.
+#[cfg(unix)]
+fn follow_all(workspace: &mut Workspace, pass: Pass) -> usize {
+    let (mut hints, mut pass) = (Hints::default(), Some(pass));
+    let later = Instant::now() + Duration::from_secs(3600);
+    for count in 0..10 {
+        let Some(next) = pass else { return count };
+        let mut seen = look(ask(workspace, next).unwrap());
+        reconcile(workspace, &mut seen);
+        hints.again(seen.unfinished, Instant::now());
+        pass = hints.take(later);
+    }
+    panic!("this never ends");
+}
+
+/// A system reports the name that was used and none of the others.
+#[cfg(unix)]
+#[test]
+fn a_file_that_was_written_under_one_name_has_changed_under_all_of_them() {
+    let folder = Folder::new(&["a", "sub/b", "other"]);
+    fs::hard_link(folder.at("a"), folder.at("c")).unwrap();
+    let mut workspace = open(&folder.root());
+    let is_right = |workspace: &Workspace| {
+        for (id, asset) in workspace.catalog().iter() {
+            let path = asset.locator.as_path();
+            let found = survey::look(path).unwrap();
+            assert_eq!(workspace.revision(id), found.revision, "{}", path.display());
+        }
+    };
+    folder.write("a", "longer than before");
+    assert_eq!(follow_all(&mut workspace, files(&folder, &["a"])), 1);
+    is_right(&workspace);
+    // Even if that name is gone, or that of another file.
+    folder.write("a", "edited and removed");
+    fs::remove_file(folder.at("a")).unwrap();
+    follow_all(&mut workspace, files(&folder, &["a"]));
+    assert_eq!(known(&workspace, &folder)[0], ("a".into(), false));
+    fs::hard_link(folder.at("c"), folder.at("a")).unwrap();
+    follow_all(&mut workspace, files(&folder, &["a"]));
+    is_right(&workspace);
+    // Under a name that is new, too.
+    fs::hard_link(folder.at("a"), folder.at("z")).unwrap();
+    folder.write("z", "something else");
+    follow_all(&mut workspace, files(&folder, &["z"]));
+    is_right(&workspace);
+    // And if only its folder was reported.
+    fs::hard_link(folder.at("sub/b"), folder.at("y")).unwrap();
+    follow_all(&mut workspace, files(&folder, &["y"]));
+    folder.write("sub/b", "once more");
+    follow_all(&mut workspace, folders(&folder, &["sub"]));
+    is_right(&workspace);
+    assert_eq!(workspace.catalog().len(), 6);
+    // Nothing else is ever looked at twice.
+    folder.write("other", "longer than before");
+    assert_eq!(follow_all(&mut workspace, files(&folder, &["other"])), 1);
+}
+
+/// It is written between the looks at two of its names, each time.
+#[cfg(unix)]
+#[test]
+fn names_of_a_file_that_never_agree_are_left_alone_after_a_while() {
+    let folder = Folder::new(&["a"]);
+    fs::hard_link(folder.at("a"), folder.at("b")).unwrap();
+    let mut workspace = open(&folder.root());
+    let later = Instant::now() + Duration::from_secs(3600);
+    let (mut hints, size) = (Hints::default(), Cell::new(1));
+    let (mut pass, mut looks) = (Some(files(&folder, &["a"])), 0);
+    while let Some(next) = pass {
+        looks += 1;
+        assert!(looks < 20, "this never ends");
+        let question = ask(&workspace, next).unwrap();
+        let write = || {
+            size.set(size.get() + 1);
+            folder.write("a", &"x".repeat(size.get()));
+            false
+        };
+        let mut seen = live::look(question, None, write).unwrap();
+        reconcile(&mut workspace, &mut seen);
+        hints.again(seen.unfinished, Instant::now());
+        pass = hints.take(later);
+    }
+    assert_eq!(looks, 6);
+    // Its writer closes it.
+    follow_all(&mut workspace, files(&folder, &["b"]));
+    let sizes = ["a", "b"].map(|name| {
+        let revision = workspace.revision(asset(&workspace, &folder.at(name)));
+        revision.unwrap().size
+    });
+    assert_eq!(sizes, [size.get() as u64; 2]);
 }
 
 #[test]
