@@ -436,7 +436,7 @@ fn publish(
     let failed = |error| SaveError::Io("replace the file", error);
     for _ in 0..ROUNDS {
         reached(Step::Check).map_err(|error| SaveError::Io("check the existing file", error))?;
-        let turn = take_turn(path, reached)
+        let turn = take_turn(path, is_fat, reached)
             .map_err(|error| SaveError::Io("lock the existing file", error))?;
         reached(Step::Turn).map_err(failed)?;
         let exists = check_target(path, replace)?.is_some();
@@ -510,11 +510,12 @@ fn is_taken(error: &io::Error) -> bool {
 
 /// The right to replace the file that has the name.
 struct Turn {
-    /// None without permission to read it. Not locked then, nor if the file has been
-    /// replaced while its lock was waited for, nor on a volume without
+    /// Holds the lock. None without permission to read it, nor on a volume without
     /// locks, where two apps that save at the same instant can overwrite each other.
-    /// Open all the same, because FAT under Linux gives away the space of a replaced
-    /// file that nobody has open, which may be before the disk knows the new one.
+    /// FAT under Linux is the exception: it gives away the space of a replaced file that
+    /// nobody has open, which may be before the disk knows the new one. NFS on the other
+    /// hand moves a file away that this computer has open and only then renames the new
+    /// one, so the name is free for a moment, and nobody has it if the app ends there.
     _file: Option<File>,
     key: Option<FileKey>,
 }
@@ -530,6 +531,7 @@ impl Turn {
 /// dropped. None if no file has the name.
 fn take_turn(
     path: &Path,
+    is_fat: bool,
     reached: &mut impl FnMut(Step) -> io::Result<()>,
 ) -> io::Result<Option<Turn>> {
     let metadata = match fs::symlink_metadata(path) {
@@ -559,7 +561,12 @@ fn take_turn(
             .and_then(|()| file.try_lock());
         match locked {
             Ok(()) => {}
-            Err(TryLockError::Error(error)) if has_no_locks(&error) => {}
+            Err(TryLockError::Error(error)) if has_no_locks(&error) => {
+                return Ok(Some(Turn {
+                    _file: is_fat.then_some(file),
+                    key,
+                }));
+            }
             Err(TryLockError::Error(error)) if !is_in_use(&error) => return Err(error),
             // It has been replaced, so its lock is worth nothing, and SMB may go on
             // denying it. The caller sees that this is not the turn it needs.
@@ -1715,6 +1722,38 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(load(&path), first);
         assert_eq!(folder.names(), ["a.vmanager"]);
+    }
+
+    /// NFS would first give a file that is open another name, and so leave none for an
+    /// instant. Only FAT needs it open without a lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_locks_the_old_file_is_not_open_when_it_is_replaced() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        save(&document(1, &folder.0), &path, Replace::Nothing).unwrap();
+        let is_open = || {
+            let files = fs::read_dir("/proc/self/fd").unwrap().flatten();
+            let mut paths = files.filter_map(|file| fs::read_link(file.path()).ok());
+            paths.any(|open| open == path)
+        };
+        let is_really_fat = is_fat(&File::open(&path).unwrap());
+        for code in [libc::EBADF, libc::ENOLCK, libc::EOPNOTSUPP] {
+            for counts_as_fat in [false, true] {
+                let mut was_open = None;
+                save_observed(&document(2, &folder.0), &path, Replace::Any, |at| {
+                    match at {
+                        Step::Volume if counts_as_fat => return Err(fail()),
+                        Step::Lock => return Err(io::Error::from_raw_os_error(code)),
+                        Step::Rename => was_open = Some(is_open()),
+                        _ => {}
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(was_open, Some(counts_as_fat || is_really_fat), "{code}");
+            }
+        }
     }
 
     /// Until the new file is safe under its name, FAT under Linux needs the old one.
