@@ -2396,7 +2396,11 @@ pub mod tests {
                     "RAW image=3968 × 2648",
                     "Shown at most=600 × 400, a JPEG embedded in the file. The RAW is not",
                     "Camera=Maker Model 1",
-                    "Color=sRGB IEC61966-2.1",
+                    // The preview is gray, and ImageIO has a name for that.
+                    match cfg!(target_os = "macos") {
+                        true => "Color=Generic Gray Gamma 2.2 Profile",
+                        false => "Color=sRGB IEC61966-2.1",
+                    },
                     "Loaded preview=",
                 ][..],
             ),
