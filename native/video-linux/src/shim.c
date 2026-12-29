@@ -94,6 +94,11 @@ typedef struct VmVideo {
 
 // Most packets that one handle reads. Tiny ones cost neither reads nor frames.
 #define MAX_PACKETS 20000
+// Keyframes that `vm_open` tries if the first packet is of no use.
+#define MORE_STARTS 4
+// Most bytes that it reads to find them where there is no index yet, half of what a
+// probe may read.
+#define MAX_SKIPPED ((int64_t)32 << 20)
 // Far more than the largest frame takes. Without this, a few bytes in a file can
 // ask for an index of 2 GiB.
 #define MAX_BLOCK ((size_t)256 << 20)
@@ -248,6 +253,23 @@ static int next(VmVideo *v) {
     }
 }
 
+static int is_matroska(const VmVideo *v) {
+    return !strncmp(v->format->iformat->name, "matroska", 8);
+}
+
+// Goes on to the next keyframe, if it begins before `end`.
+static int next_key(VmVideo *v, int64_t end) {
+    int result;
+    // That of MP4 leaves the others out without reading them. That of Matroska has
+    // to read them, and would not come back before it has a keyframe.
+    v->stream->discard = is_matroska(v) ? AVDISCARD_DEFAULT : AVDISCARD_NONKEY;
+    do
+        result = next(v);
+    while (!result && !(v->packet->flags & AV_PKT_FLAG_KEY) && v->io->pos < end);
+    v->stream->discard = AVDISCARD_DEFAULT;
+    return result ? result : v->packet->flags & AV_PKT_FLAG_KEY ? VM_OK : VM_END;
+}
+
 static int is_known(const AVCodecContext *decoder) {
     return decoder->pix_fmt != AV_PIX_FMT_NONE && decoder->width > 0 &&
            decoder->height > 0;
@@ -323,7 +345,7 @@ static void describe(VmVideo *v, VmInfo *info) {
 #if LIBAVFORMAT_VERSION_INT < AV_VERSION_INT(61, 7, 100)
     // Before FFmpeg 7.1, pixels are also square in a Matroska file that says nothing.
     if (shape.num == shape.den && decoder->sample_aspect_ratio.num > 0 &&
-        !strncmp(v->format->iformat->name, "matroska", 8))
+        is_matroska(v))
         is_said = 0;
 #endif
     if (!is_said)
@@ -474,6 +496,14 @@ static int start(VmVideo *v, const char *name, int64_t max_pixels, int threads,
         return VM_UNSUPPORTED;
     v->is_first = 1;
     result = look(v, codecs[codec].can_skip);
+    // A film can begin between two keyframes, and damage at its start does not spoil
+    // the rest. It is described from a later keyframe on then.
+    int64_t end = v->io->pos + MAX_SKIPPED;
+    for (int more = 0; result == VM_CORRUPT && more < MORE_STARTS; more++) {
+        if (next_key(v, end))
+            break;
+        result = look(v, codecs[codec].can_skip);
+    }
     if (result)
         return result == VM_END ? VM_CORRUPT : result;
     describe(v, info);
@@ -512,10 +542,9 @@ int vm_seek(VmVideo *v, int64_t after_ns) {
     // Behind the last entry of its index, the demuxer of Matroska reads all of the
     // film to go on. That of MP4 has every frame in its index, or finds the part of
     // the film by a list and then has the frames of that part.
-    int is_matroska = !strncmp(v->format->iformat->name, "matroska", 8);
     int result = VM_OK;
     v->is_first = 0;
-    if (!is_matroska)
+    if (!is_matroska(v))
         result = code(p_av_seek_frame(v->format, index, time,
                                       AVSEEK_FLAG_BACKWARD));
     else if (!v->is_indexed)
@@ -528,7 +557,7 @@ int vm_seek(VmVideo *v, int64_t after_ns) {
         return result;
     if (!last || last->timestamp <= time)
         return VM_NO_INDEX;
-    if (is_matroska)
+    if (is_matroska(v))
         result = code(p_av_seek_frame(v->format, index, time,
                                       AVSEEK_FLAG_BACKWARD));
     return result;

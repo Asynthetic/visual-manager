@@ -21,4 +21,8 @@ ff -i $from/h264.mp4 -c copy -encryption_scheme cenc-aes-ctr \
 # Four quarters in RGB, large enough for the matrix of high definition.
 ff -f lavfi -i "color=0xC02020:s=640x360:r=5:d=0.2[a];color=0x20A040:s=640x360:r=5:d=0.2[b];color=0x2040C0:s=640x360:r=5:d=0.2[c];color=0x808080:s=640x360:r=5:d=0.2[d];[a][b]hstack[t];[c][d]hstack[u];[t][u]vstack,format=gbrp" \
   -c:v libx264rgb -qp 0 -threads 1 -flags +bitexact rgb-wide.mp4
+# Begins between two keyframes, as a recorder does that joins a running stream.
+ff -i $from/h264.mp4 -c:v libvpx-vp9 -b:v 0 -crf 40 -g 12 -keyint_min 12 -flags +bitexact whole.webm
+ff -i whole.webm -ss 0.25 -copyinkf -c copy between-keys.webm
+rm whole.webm
 ls -l

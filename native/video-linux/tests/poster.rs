@@ -124,6 +124,27 @@ fn rgb_in_high_definition_keeps_its_colors() {
 }
 
 #[test]
+fn a_film_that_begins_between_two_keyframes_has_a_poster() {
+    let picture = poster(&fixture("between-keys.webm"), 4000).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 3, "between-keys.webm");
+    assert_eq!(probe("between-keys.webm").unwrap().codec, Codec::Vp9);
+}
+
+#[test]
+fn damage_in_the_first_frame_does_not_spoil_the_others() {
+    let mut bytes = fs::read(fixture("h264.mp4")).unwrap();
+    let (at, _) = find_box(&bytes, b"mdat");
+    // The first frame has 750 bytes. There are three more keyframes.
+    for byte in &mut bytes[at + 8..at + 8 + 750] {
+        *byte = !*byte;
+    }
+    let copy = Copy::with("damaged-start.mp4", &bytes);
+    assert!(video::probe(&copy.0, &AtomicBool::new(false)).is_ok());
+    let picture = poster(&copy.0, 4000).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 3, "damaged-start.mp4");
+}
+
+#[test]
 fn a_good_keyframe_is_the_only_one_that_is_decoded() {
     for name in ["count-hevc-1080p60.mov", "count-h264-1080p30.mp4"] {
         let cancelled = AtomicBool::new(false);
