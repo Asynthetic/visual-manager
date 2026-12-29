@@ -327,18 +327,18 @@ fn save_observed(
     })?;
     let doubt = publish(&mut temporary, path, replace, volume, &mut reached)?.or(doubt);
 
-    let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder, volume));
     // From the open file, since the path may already lead to another. Only its number,
     // which some volumes change when they rename it. Another size or time is not ours.
     let now = revision(&temporary.file).ok().flatten();
-    let revision = match volume {
-        // Its client shows a time of its own until then, whatever the file was given.
-        Volume::Nfs => now.or(temporary.finished),
-        _ => temporary.finished.map(|finished| Revision {
+    let revision = temporary.finished.map(|finished| match now {
+        // Its client shows a time of its own until the rename, whatever the file was given.
+        Some(now) if volume == Volume::Nfs && now.size == finished.size => now,
+        _ => Revision {
             file: now.map_or(finished.file, |now| now.file),
             ..finished
-        }),
-    };
+        },
+    });
+    let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder, volume));
     // SMB under Linux goes on showing a time of its own for a while, which the next save
     // would take for a change, unless the file is opened again.
     if is_same(&temporary.file, path) {
@@ -390,7 +390,7 @@ fn sync(file: &File) -> io::Result<Option<io::Error>> {
 /// Nothing ever replaces a file that appears where there was none, whoever makes
 /// it. An existing one is replaced under its lock, so that running apps take turns
 /// and each sees what the one before it has saved. Other programs do not know
-/// about that lock.
+/// about that lock, and it is let go too early for that on [network volumes](Turn).
 fn publish(
     temporary: &mut Temporary,
     path: &Path,
@@ -1809,6 +1809,25 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     const SMB: [u32; 2] = [0xFF53_4D42, 0xFE53_4D42];
 
+    /// NFS version 4 refuses to lock a file that is open for reading only.
+    #[test]
+    fn files_are_opened_for_writing_to_lock_them_if_that_is_allowed() {
+        let folder = Folder::new();
+        let path = folder.0.join("lock");
+        fs::write(&path, "unchanged").unwrap();
+        let write = || open_to_lock(&path).unwrap().write(b"U");
+        assert_eq!(write().unwrap(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Unchanged");
+
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        // Some volumes have no permissions, and root needs none.
+        if File::options().write(true).open(&path).is_err() {
+            assert!(write().is_err());
+        }
+    }
+
     /// For [`Step::Volume`].
     #[cfg(target_os = "linux")]
     fn counts_as(magic: u32) -> io::Error {
@@ -1855,10 +1874,15 @@ pub(crate) mod tests {
             let saved = save_observed(&document(1, &folder.0), &path, Replace::Any, |at| {
                 match at {
                     Step::Volume => return Err(counts_as(magic)),
-                    Step::SyncFolder => File::options()
-                        .write(true)
-                        .open(&path)?
-                        .set_modified(later)?,
+                    // The last moment before the rename.
+                    Step::Rename => {
+                        let mut files = fs::read_dir(&folder.0)?.flatten();
+                        let temporary =
+                            files.find(|it| it.path().extension() == Some("tmp".as_ref()));
+                        let temporary = temporary.unwrap().path();
+                        let file = File::options().write(true).open(temporary)?;
+                        file.set_modified(later)?;
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -1867,6 +1891,22 @@ pub(crate) mod tests {
             let known = Replace::Known(saved.revision.unwrap());
             assert_eq!(check_target(&path, known).is_ok(), counts, "{magic:x}");
         }
+
+        // What someone else does after that is never taken for ours.
+        let saved = save_observed(&document(1, &folder.0), &path, Replace::Any, |at| {
+            match at {
+                Step::Volume => return Err(counts_as(NFS)),
+                Step::SyncFolder => {
+                    let mut file = File::options().append(true).open(&path)?;
+                    file.write_all(b" ")?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        let known = Replace::Known(saved.revision.unwrap());
+        assert!(check_target(&path, known).is_err());
     }
 
     /// Until the new file is safe under its name, FAT under Linux needs the old one.
