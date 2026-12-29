@@ -1,0 +1,219 @@
+//! Hides from FFmpeg what a picture does not need of a Matroska file.
+//!
+//! Its demuxer reads all fonts into memory, and goes through all chapters for each of
+//! them, when nothing can stop it. Nobody can say in front where it finds them. After
+//! any error in the headers, or if the segment does not come first, it goes back and
+//! looks at every byte up to the frames for a name that it knows, also within other
+//! elements. So the names are changed in what it reads, wherever they are, and it
+//! passes elements that it does not know.
+
+use std::collections::BTreeSet;
+
+use visual_manager_core::media::MediaError;
+
+const ATTACHMENTS: u32 = 0x1941_A469;
+const CHAPTERS: u32 = 0x1043_A770;
+const TAGS: u32 = 0x1254_C367;
+const INDEX: u32 = 0x1C53_BB6B;
+const INFO: u32 = 0x1549_A966;
+const TRACKS: u32 = 0x1654_AE6B;
+const SEEK_HEAD: u32 = 0x114D_9B74;
+
+/// Most bytes that describe a film and its tracks, and say what is where. In memory they
+/// can take thirty times as much. Usual are a few thousand, and fonts are somewhere else.
+const MAX_DESCRIBED: u64 = 4 << 20;
+/// Most bytes of its index, which can take twelve times as much. That of ten hours with a
+/// keyframe every second takes one MiB. FFmpeg moves all entries for each one that belongs in
+/// front of them, and does not ask meanwhile whether to stop.
+const MAX_INDEX: u64 = 2 << 20;
+/// What each element counts at least, since empty ones cost something as well.
+const LEAST: u64 = 64;
+
+/// The names in the headers that one handle has read.
+#[derive(Default)]
+pub struct Names {
+    /// The last four bytes, and where the next read goes on.
+    last: u32,
+    end: u64,
+    /// Where the elements begin that were counted. FFmpeg often reads some again.
+    seen: BTreeSet<u64>,
+    described: u64,
+    index: u64,
+    /// An element that describes something does not say how long it is. All that is read
+    /// after it can belong to it.
+    is_open: bool,
+}
+
+impl Names {
+    /// Looks through `bytes`, which were read at `start`. `next` returns the eight bytes at
+    /// a place of the file, which has this `size`.
+    pub fn look(
+        &mut self,
+        start: u64,
+        bytes: &mut [u8],
+        size: u64,
+        next: impl Fn(u64) -> Result<[u8; 8], MediaError>,
+    ) -> Result<(), MediaError> {
+        if self.end != start {
+            self.last = 0;
+        }
+        self.end = start + bytes.len() as u64;
+        if self.is_open {
+            self.described += bytes.len() as u64;
+        }
+        for (after, byte) in (start + 1..).zip(&mut *bytes) {
+            self.last = self.last << 8 | u32::from(*byte);
+            // FFmpeg can have the first bytes of a name already, but the last one is enough.
+            // It does not know the name that this makes.
+            let mut hide = || *byte ^= 1;
+            match self.last {
+                ATTACHMENTS | CHAPTERS | TAGS => hide(),
+                INDEX if !self.seen.contains(&after) => {
+                    // One that does not say its length could be any. A film can do without.
+                    if self.index <= MAX_INDEX {
+                        let length = length(next(after)?).unwrap_or(u64::MAX);
+                        self.index = self.index.saturating_add(length.min(size).max(LEAST));
+                    }
+                    match self.index > MAX_INDEX {
+                        true => hide(),
+                        false => drop(self.seen.insert(after)),
+                    }
+                }
+                INFO | TRACKS | SEEK_HEAD if self.seen.insert(after) => {
+                    let length = length(next(after)?);
+                    self.is_open |= length.is_none();
+                    self.described += length.unwrap_or(0).min(size).max(LEAST);
+                }
+                _ => {}
+            }
+            if self.described > MAX_DESCRIBED {
+                return Err(MediaError::Unsupported);
+            }
+        }
+        Ok(())
+    }
+
+    /// The headers were read, and what follows does not belong to them.
+    pub fn close(&mut self) {
+        self.is_open = false;
+    }
+}
+
+/// The length of an element by the bytes behind its name, if it says one.
+fn length(bytes: [u8; 8]) -> Option<u64> {
+    // The zeros in front of the first one say how many bytes follow.
+    let zeros = bytes[0].leading_zeros();
+    if zeros == 8 {
+        // FFmpeg passes this name.
+        return Some(0);
+    }
+    let bits = 7 * (zeros + 1);
+    let most = (1 << bits) - 1;
+    let length = u64::from_be_bytes(bytes) >> (56 - 8 * zeros) & most;
+    (length != most).then_some(length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads all of it in pieces of this length. Returns what FFmpeg sees.
+    fn seen(names: &mut Names, film: &[u8], piece: usize) -> Result<Vec<u8>, MediaError> {
+        let mut seen = film.to_vec();
+        for (number, bytes) in seen.chunks_mut(piece).enumerate() {
+            let next = |at: u64| {
+                let rest = film.get(at as usize..).unwrap_or_default();
+                let mut next = [0; 8];
+                next.iter_mut().zip(rest).for_each(|(to, from)| *to = *from);
+                Ok(next)
+            };
+            names.look((number * piece) as u64, bytes, 1 << 30, next)?;
+        }
+        Ok(seen)
+    }
+
+    fn element(name: u32, length: u32) -> Vec<u8> {
+        let length = 1 << 28 | length;
+        [name.to_be_bytes(), length.to_be_bytes()].concat()
+    }
+
+    #[test]
+    fn a_name_is_hidden_wherever_it_is_and_the_reads_begin() {
+        let film = [
+            &element(INFO, 9)[..],
+            &[0, 0x19, 0x41],
+            &element(ATTACHMENTS, 3),
+            &[0xEC, 0x10, 0x43, 0xA7],
+            &element(CHAPTERS, 3),
+            &element(TAGS, 3),
+            &element(INDEX, 3),
+        ]
+        .concat();
+        let mut expected = film.clone();
+        for at in [14, 26, 34] {
+            expected[at] ^= 1;
+        }
+        for piece in 1..=film.len() {
+            let mut names = Names::default();
+            for _ in 0..2 {
+                assert_eq!(seen(&mut names, &film, piece).unwrap(), expected, "{piece}");
+            }
+        }
+    }
+
+    #[test]
+    fn descriptions_and_indexes_count_together_and_once() {
+        const HALF: u32 = MAX_DESCRIBED as u32 / 2;
+        let two = |last| [element(INFO, HALF), element(TRACKS, last)].concat();
+        let three = [two(HALF - 64), element(SEEK_HEAD, 0)].concat();
+        let open = [&TRACKS.to_be_bytes()[..], &[0xFF], &[0; 100]].concat();
+        for piece in [1, 5, 1000] {
+            let mut names = Names::default();
+            assert!(seen(&mut names, &three, piece).is_ok());
+            assert!(seen(&mut names, &three, piece).is_ok(), "read again");
+            let too_long = Some(MediaError::Unsupported);
+            assert_eq!(
+                seen(&mut Names::default(), &two(HALF + 1), piece).err(),
+                too_long
+            );
+            // Everything that follows can belong to it.
+            let mut names = Names::default();
+            assert!(seen(&mut names, &open, piece).is_ok());
+            let more = vec![0; MAX_DESCRIBED as usize];
+            assert_eq!(seen(&mut names, &more, more.len()).err(), too_long);
+            let mut names = Names::default();
+            assert!(seen(&mut names, &open, piece).is_ok());
+            names.close();
+            assert!(seen(&mut names, &more, more.len()).is_ok());
+
+            let all = MAX_INDEX as u32;
+            let film = [
+                element(INDEX, all - 64),
+                element(INDEX, 0),
+                element(INDEX, 0),
+            ]
+            .concat();
+            let mut names = Names::default();
+            for _ in 0..2 {
+                let seen = seen(&mut names, &film, piece).unwrap();
+                assert_eq!(seen[..16], film[..16]);
+                assert_eq!(seen[19], film[19] ^ 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_length_has_up_to_eight_bytes() {
+        for (bytes, expected) in [
+            ([0x81, 9, 9, 9, 9, 9, 9, 9], Some(1)),
+            ([0xFF, 9, 9, 9, 9, 9, 9, 9], None),
+            ([0x40, 0x7F, 9, 9, 9, 9, 9, 9], Some(127)),
+            ([0x7F, 0xFF, 9, 9, 9, 9, 9, 9], None),
+            ([1, 0, 0, 0, 0, 0, 2, 3], Some(515)),
+            ([1, 255, 255, 255, 255, 255, 255, 255], None),
+            ([0, 1, 1, 1, 1, 1, 1, 1], Some(0)),
+        ] {
+            assert_eq!(length(bytes), expected, "{bytes:?}");
+        }
+    }
+}

@@ -175,6 +175,10 @@ fn explain(error: MediaError, path: &Path) -> &'static str {
             "This RAW file has no embedded preview that can be shown, and RAW images are \
              not developed."
         }
+        MediaError::Unsupported if pictures::is_video(path) && cfg!(target_os = "linux") => {
+            "No picture can be shown for this video. Its format may not be supported, or \
+             the FFmpeg libraries are missing."
+        }
         MediaError::Unsupported => "No picture can be shown for this kind of file.",
         MediaError::Corrupt => "The file is damaged or not complete.",
         MediaError::TooLarge => "The picture is too large to be shown.",
@@ -361,6 +365,16 @@ mod tests {
         details::{Origin, Shot},
         identity::{Catalog, Locator, Observation, Reconciled},
     };
+
+    #[test]
+    fn a_video_without_a_picture_says_what_may_be_missing() {
+        let explain = |name: &str| explain(MediaError::Unsupported, name.as_ref());
+        let general = "No picture can be shown for this kind of file.";
+        assert_eq!(explain("a.png"), general);
+        // Apple's frameworks are always there.
+        let is_named = explain("a.mp4").contains("FFmpeg");
+        assert_eq!(is_named, cfg!(target_os = "linux"));
+    }
 
     fn assets(count: usize) -> Vec<AssetId> {
         let mut catalog = Catalog::default();
