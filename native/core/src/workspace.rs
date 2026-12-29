@@ -100,7 +100,8 @@ pub enum Filter {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Applied {
     pub added: Vec<AssetId>,
-    /// Now have another file or another path, so previews have to be checked.
+    /// Now have another file, another path or other contents, or are there again, so
+    /// previews have to be checked.
     pub changed: Vec<AssetId>,
 }
 
@@ -622,7 +623,7 @@ impl Workspace {
         match finding {
             Finding::Present(id, observation) => {
                 let revision = observation.revision;
-                if let Reconciled::Replaced(id) = self.catalog.observe(observation) {
+                if self.is_changed_by(id, observation) {
                     applied.changed.push(id);
                 }
                 let before = self.see(id, revision);
@@ -631,7 +632,7 @@ impl Workspace {
             // The original may come back, and only what was saved recognizes it then.
             Finding::Likely(id, observation) => {
                 let revision = observation.revision;
-                if let Reconciled::Replaced(id) = self.catalog.observe(observation) {
+                if self.is_changed_by(id, observation) {
                     applied.changed.push(id);
                 }
                 let record = self.record_mut(id);
@@ -654,10 +655,23 @@ impl Workspace {
                 // Fails if the user pointed another asset to this file meanwhile.
                 if self.catalog.relocate(id, locator).is_ok() {
                     self.note(Finding::Present(id, observation), applied);
-                    applied.changed.push(id);
+                    if applied.changed.last() != Some(&id) {
+                        applied.changed.push(id);
+                    }
                 }
             }
         }
+    }
+
+    /// Takes note of which file is there, and returns whether it was absent, is another
+    /// one or was written again.
+    fn is_changed_by(&mut self, asset: AssetId, observation: Observation) -> bool {
+        let revisions = self.revision(asset).zip(observation.revision);
+        let was_absent = matches!(self.presence(asset), Some(Presence::Absent(_)));
+        let reconciled = self.catalog.observe(observation);
+        was_absent
+            || matches!(reconciled, Reconciled::Replaced(_))
+            || revisions.is_some_and(|(before, now)| before != now)
     }
 
     /// Counts a file that has nothing in common with the one before it.

@@ -804,7 +804,8 @@ fn a_file_that_every_card_has_does_not_let_another_one_in() {
             photo(&folder.card(), index, 2, 500);
         }
         let (workspace, applied) = reopen(&document);
-        assert_eq!(applied, Applied::default(), "{common} {colliding}");
+        assert_eq!(applied.added, [], "{common} {colliding}");
+        assert_eq!(applied.changed.len(), common, "of which another is there");
         assert_eq!(found_and_held(&workspace), (common, colliding));
         let doubts = workspace.doubts().unwrap();
         assert_eq!((doubts.files, doubts.new), (colliding, 61));
@@ -849,7 +850,7 @@ fn a_card_with_nothing_but_a_common_file_is_not_taken_for_the_right_one() {
         photo(&folder.card(), index, 2, 501);
     }
     let (workspace, applied) = reopen(&after);
-    assert_eq!(applied, Applied::default());
+    assert_eq!((applied.added.len(), applied.changed.len()), (0, 1));
     assert_eq!(workspace.doubts().unwrap().new, 5);
 }
 
@@ -1101,7 +1102,8 @@ fn a_volume_that_numbers_anew_and_rounds_times_is_still_the_same_disk() {
             let (mut workspace, applied) = reopen(&document);
             assert_eq!(found_and_held(&workspace), (COUNT, 0));
             assert_eq!((workspace.doubts(), workspace.exchanged()), (None, 0));
-            assert_eq!(applied, Applied::default());
+            // Nothing tells such a number from that of another file, so all are read again.
+            assert_eq!((applied.added.len(), applied.changed.len()), (0, COUNT));
             // What is known about contents stays valid.
             let again = snapshot(&workspace);
             assert_eq!(again.contents.len(), document.contents.len());
