@@ -84,6 +84,14 @@ mod linux {
         files: HashSet<OsString>,
     }
 
+    impl Place {
+        fn hint_files(&self, hints: &mut Hints, now: Instant) {
+            for name in &self.files {
+                hints.file(self.path.join(name), now);
+            }
+        }
+    }
+
     impl Inotify {
         pub fn new() -> Self {
             Self::with_limit(MOST_WATCHED)
@@ -160,7 +168,9 @@ mod linux {
         fn watch_files(&self, folder: &Path, names: &[&OsStr]) {
             self.check_disk(folder);
             let names = names.iter().map(|&name| name.to_owned());
-            self.add(folder, ALL, |it| it.files.extend(names));
+            // Without its parent, nothing else tells that they went away with the folder.
+            let mask = ALL | libc::IN_MOVE_SELF;
+            self.add(folder, mask, |it| it.files.extend(names));
         }
 
         /// Returns at once if a folder is just being added, which can take long on a disk
@@ -243,6 +253,8 @@ mod linux {
                 // About the folder itself.
                 if place.is_whole {
                     hints.folder(place.path.clone(), now);
+                } else {
+                    place.hint_files(hints, now);
                 }
                 return;
             }
@@ -255,14 +267,28 @@ mod linux {
             } else if place.is_whole || place.files.contains(name) {
                 hints.file(path.clone(), now);
             }
+            if is_folder && is(libc::IN_MOVED_FROM | libc::IN_MOVED_TO) {
+                self.hint_files(&path, hints, now);
+            }
             if is_folder && is(libc::IN_MOVED_FROM) {
                 self.forget(&path, queue);
             }
         }
 
+        /// The known files at any depth of a folder that is not read are somewhere else, or
+        /// are back.
+        fn hint_files(&self, folder: &Path, hints: &mut Hints, now: Instant) {
+            let places = self.places.values().filter(|it| !it.is_whole);
+            for place in places.filter(|it| it.path.starts_with(folder)) {
+                place.hint_files(hints, now);
+            }
+        }
+
         /// What was in this folder is somewhere else, and is watched there once it is read.
         fn forget(&mut self, folder: &Path, queue: &File) {
-            let is_inside = |_: &c_int, place: &mut Place| place.path.starts_with(folder);
+            // Known files are still expected where they were, and may come back there.
+            let is_inside =
+                |_: &c_int, place: &mut Place| place.is_whole && place.path.starts_with(folder);
             for (number, _) in self.places.extract_if(is_inside) {
                 unwatch(queue, number);
             }
@@ -533,6 +559,38 @@ mod linux {
             fs::rename(folder.0.join("x"), folder.0.join("b")).unwrap();
             assert_eq!(names(&watcher, &folder), files(&["a", "b"]));
             assert_eq!(watcher.folders(), Some(0));
+        }
+
+        /// Their folder is not read, so its own move is all that is reported.
+        #[test]
+        fn known_files_elsewhere_are_reported_when_their_folder_moves() {
+            let _quiet = nothing_starts();
+            let folder = Fixture::new(0);
+            let (place, away) = (folder.0.join("place"), folder.0.join("away"));
+            fs::create_dir(&place).unwrap();
+            for name in ["a", "b", "x"] {
+                fs::write(place.join(name), "").unwrap();
+            }
+            let watcher = Inotify::new();
+            watcher.watch_files(&place, &[OsStr::new("a"), OsStr::new("b")]);
+            fs::rename(&place, &away).unwrap();
+            assert_eq!(names(&watcher, &folder), files(&["place/a", "place/b"]));
+            fs::rename(&away, &place).unwrap();
+            assert_eq!(names(&watcher, &folder), files(&["place/a", "place/b"]));
+            fs::write(place.join("a"), "edited").unwrap();
+            assert_eq!(names(&watcher, &folder), files(&["place/a"]));
+
+            // The folder around it can be that of the root, or have known files itself.
+            fs::create_dir(place.join("deep")).unwrap();
+            watcher.watch_files(&place.join("deep"), &[OsStr::new("c")]);
+            watcher.watch_root(&folder.0.join("root"));
+            let all = files(&["place/a", "place/b", "place/deep/c"]);
+            for (from, to) in [(&place, &away), (&away, &place)] {
+                fs::rename(from, to).unwrap();
+                assert_eq!(names(&watcher, &folder), all);
+            }
+            fs::write(place.join("deep/c"), "").unwrap();
+            assert_eq!(names(&watcher, &folder), files(&["place/deep/c"]));
         }
 
         /// As bytes, because a queue that all of the machine shares is not to be flooded.
