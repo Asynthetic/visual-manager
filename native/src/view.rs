@@ -111,7 +111,7 @@ pub struct WorkspaceView {
     /// Reads what some files contain, to recognize their disk the next time.
     pub sampling: Option<Reading>,
     /// The survey that has just ended found files that the user has to decide about.
-    unsure: bool,
+    pub unsure: bool,
     pub previews: Previews<Image, Shown>,
     /// Something was shown turned since the workspace was opened.
     any_turned: bool,

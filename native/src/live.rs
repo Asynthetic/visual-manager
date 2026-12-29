@@ -164,20 +164,29 @@ impl WorkspaceView {
         if std::mem::take(&mut self.live.look_again) {
             hints.everything(now);
         }
-        // Nothing may change about what the user is just asked to agree to.
-        let is_deciding = self.is_asking() && self.workspace.is_in_doubt();
         let is_reading = matches!(self.workspace.ingestion(), Ingestion::Running(_));
         // The view has one itself.
         let is_stuck = Arc::strong_count(&self.live.passes) > MOST_PASSES;
-        if is_deciding || is_reading || is_stuck {
+        if self.is_deciding() || is_reading || is_stuck {
             return None;
         }
         self.workspace.question(hints.take(now)?, DISCOVERY_LIMITS)
     }
 
+    /// The user is asked to agree to what the last survey has found, or will be as soon as
+    /// the window is drawn. Nothing may change about it until there is an answer.
+    fn is_deciding(&self) -> bool {
+        (self.unsure || self.is_asking()) && self.workspace.is_in_doubt()
+    }
+
     /// Takes over a part of what was seen, and returns whether there is more. None of it
     /// is an edit, and a gesture goes on.
     fn reconcile(&mut self, seen: &mut Seen, cx: &mut Context<Self>) -> bool {
+        // It may have been on its way before. What has begun is not left half done, and
+        // does not outlast a survey.
+        if !seen.has_begun() && self.is_deciding() {
+            return false;
+        }
         let applied = self.workspace.reconcile(seen, MOST_AT_ONCE);
         let is_news = applied.is_some();
         if !is_news && !seen.is_done() {
@@ -734,6 +743,41 @@ mod tests {
         assert!(view.read_with(cx, |view, _| view.workspace.absences().is_empty()));
         pass(LONG, cx);
         assert_eq!(tiles(&view, cx), 5, "nothing is in doubt any more");
+    }
+
+    /// It may be on its way already when the survey ends.
+    #[gpui::test]
+    fn a_look_from_before_the_question_changes_nothing_about_it(cx: &mut TestAppContext) {
+        let (_place, media, view, cx) = on_another_disk(cx);
+        cx.simulate_prompt_answer("Not Now");
+        cx.run_until_parked();
+        fs::write(media.join("new.txt"), "x").unwrap();
+        let (mut hints, now) = (Hints::default(), Instant::now());
+        hints.file(media.join("new.txt"), now);
+        let later = now + Duration::from_secs(1);
+        let ask = |hints: &mut Hints, cx: &mut VisualTestContext| {
+            let question = view.update(cx, |view, _| view.question_about(hints, later));
+            question.map(|mut question| {
+                question.calm = Duration::ZERO;
+                question
+            })
+        };
+        // After the survey, and before the window is drawn again.
+        view.update(cx, |view, _| view.unsure = true);
+        assert!(ask(&mut hints, cx).is_none());
+        view.update(cx, |view, _| view.unsure = false);
+        let mut seen = look(ask(&mut hints, cx).unwrap(), None, || false).unwrap();
+        view.update_in(cx, |view, window, cx| view.question_files(window, cx));
+        assert!(cx.has_pending_prompt());
+        assert!(!view.update(cx, |view, cx| view.reconcile(&mut seen, cx)));
+        assert!(!seen.is_done(), "so it is asked about again");
+        let doubts = view.read_with(cx, |view, _| view.workspace.doubts().unwrap());
+        assert_eq!((doubts.files, doubts.new), (4, 0));
+        cx.simulate_prompt_answer("Use These Files");
+        cx.run_until_parked();
+        assert_eq!(tiles(&view, cx), 4);
+        assert!(!view.update(cx, |view, cx| view.reconcile(&mut seen, cx)));
+        assert_eq!(tiles(&view, cx), 4);
     }
 
     #[cfg(target_os = "linux")]

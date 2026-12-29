@@ -366,6 +366,11 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Whether some of it was taken over.
+    pub fn has_begun(&self) -> bool {
+        self.begun
+    }
+
     /// Whether everything was taken over.
     pub fn is_done(&self) -> bool {
         self.begun && self.findings.is_empty() && self.new.is_empty()
