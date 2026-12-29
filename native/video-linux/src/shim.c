@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
@@ -178,6 +179,19 @@ typedef struct VmVideo {
 #define DECLARE(library, name) static __typeof__(name) *p_##name;
 FUNCTIONS(DECLARE)
 
+// Before 1.5.1, dav1d can wait for itself for ever if it works on several frames at once
+// and one is damaged. Ubuntu 24.04 has 1.4.1.
+static int can_dav1d_hang = 1;
+
+static void look_at_dav1d(void *codec) {
+    // libavcodec depends on it, so its functions are found there as well.
+    const char *(*version)(void) =
+        (const char *(*)(void))dlsym(codec, "dav1d_version");
+    int by[3] = {0};
+    if (version && sscanf(version(), "%d.%d.%d", &by[0], &by[1], &by[2]) == 3)
+        can_dav1d_hang = by[0] * 10000 + by[1] * 100 + by[2] < 10501;
+}
+
 // Call it once. Returns NULL, or the name of the library that is missing or not
 // the one of the headers.
 const char *vm_load(void) {
@@ -207,6 +221,7 @@ const char *vm_load(void) {
     // Messages can quote what is in a file.
     p_av_log_set_level(AV_LOG_QUIET);
     p_av_max_alloc(MAX_BLOCK);
+    look_at_dav1d(codec);
     return NULL;
 }
 
@@ -520,6 +535,9 @@ static int start(VmVideo *v, const char *name, int64_t max_pixels, int threads,
     // with their one thread, neither need nor have the memory for.
     if (threads > 1 && is->codec_id == AV_CODEC_ID_H264)
         v->decoder->strict_std_compliance = FF_COMPLIANCE_STRICT;
+    // Its threads share one frame then, which takes up to twice as long.
+    if (is->codec_id == AV_CODEC_ID_AV1 && can_dav1d_hang)
+        v->decoder->flags |= AV_CODEC_FLAG_LOW_DELAY;
     // An encrypted film has nothing that a decoder could open.
     if (is_protected(v))
         return VM_UNSUPPORTED;
