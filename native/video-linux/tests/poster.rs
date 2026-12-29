@@ -966,6 +966,30 @@ fn a_film_with_many_edits_is_refused_only_if_they_take_long() {
 }
 
 #[test]
+fn an_edit_that_only_waits_does_not_count() {
+    // Ten hours with 60 frames per second, whose picture begins after the sound.
+    const WAIT: [u32; 3] = [100, u32::MAX, 0x10000];
+    const SHOW: [u32; 3] = [2_000, 0x530, 0x10000];
+    let film = with_cut_frames(2_160_000);
+    let with = |edits: &[[u32; 3]]| {
+        let mut film = film.clone();
+        let (at, _) = find_box(&film, b"edts");
+        film[at + 4..at + 8].copy_from_slice(b"skip");
+        let list = numbers(&[&[0, edits.len() as u32], edits.as_flattened()].concat());
+        let list = boxed(b"edts", &boxed(b"elst", &list));
+        grow_boxes(&mut film, &[b"moov", b"trak"], &list);
+        poster(&Copy::with("late-picture.mp4", &film).0, 4000)
+    };
+    let picture = with(&[WAIT, SHOW]).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 3, "late-picture.mp4");
+    // These could have all frames twice in the index. In FFmpeg 8.0, that is also so for
+    // an edit that waits behind another one.
+    for edits in [[SHOW, SHOW], [SHOW, WAIT]] {
+        assert_eq!(with(&edits).err(), Some(MediaError::Unsupported));
+    }
+}
+
+#[test]
 fn edits_count_only_at_their_place() {
     let mut film = fs::read(fixture("h264.mp4")).unwrap();
     let (at, _) = find_box(&film, b"edts");

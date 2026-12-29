@@ -31,8 +31,9 @@ const MAX_EQUAL: u32 = 1 << 20;
 /// the file has to be as large as a list of their sizes would be. It need not have the
 /// frames themselves, because it can be the start of a film.
 const FREE_EQUAL: u32 = 20_000;
-/// Most entries that the index of a film may get, enough for 19 hours with 60 frames per
-/// second. They take up to 300 MiB.
+/// Most entries that the index of a film may get. They take up to 300 MiB. It is enough for
+/// 19 hours with 60 frames per second if one edit shows them. Each further one that shows
+/// something counts as if it showed all of them again, because only the index can tell.
 const MAX_ENTRIES: u64 = 1 << 22;
 /// Most edits. FFmpeg can go through all frames for each of them, and nothing can stop
 /// it. With this many and the frames that [`MAX_ENTRIES`] leaves, it takes 0.3 seconds.
@@ -123,6 +124,9 @@ struct Track {
     chapters: Vec<u32>,
     frames: u64,
     edits: u64,
+    /// Without those at the start that only wait, as for a picture that begins after the
+    /// sound.
+    showing: u64,
     /// Why FFmpeg must not see this track.
     problem: Option<MediaError>,
     /// Places of names to hide: of covers, which would be streams of their own, and of
@@ -415,7 +419,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
             ..Track::default()
         };
         self.inside(trak, *b"trak", &mut track)?;
-        let entries = track.frames * track.edits.clamp(1, MAX_REPEATS);
+        let entries = track.frames * track.showing.clamp(1, MAX_REPEATS);
         if track.edits > MAX_EDITS || entries > MAX_ENTRIES {
             track.problem.get_or_insert(MediaError::Unsupported);
         }
@@ -461,8 +465,10 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
                     // FFmpeg goes by the length of the box, not by the number in it.
                     let ([version], _) = self.bytes(atom.body)?;
                     let each = if version == 1 { 20 } else { 12 };
-                    let length = atom.end.saturating_sub(atom.body + 8);
-                    track.edits = track.edits.max(length / each);
+                    let edits = atom.end.saturating_sub(atom.body + 8) / each;
+                    let waiting = self.waiting(atom.body + 8, each, edits.min(MAX_EDITS))?;
+                    track.edits = track.edits.max(edits);
+                    track.showing = track.showing.max(edits - waiting);
                 }
                 (b"stbl", b"stsd") => self.description(&atom, track)?,
                 // With the groups named `sync`, FFmpeg goes back from the time it looks for
@@ -484,6 +490,20 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
             }
             Ok(true)
         })
+    }
+
+    /// How many edits at the start show nothing. They begin at `at`, and each has `each`
+    /// bytes. FFmpeg 8.0 and older ones add frames for such an edit behind any other.
+    fn waiting(&self, at: u64, each: u64, edits: u64) -> Result<u64, MediaError> {
+        for edit in 0..edits {
+            // Behind the duration, as long as this. The rate has four bytes more.
+            let length = (each - 4) / 2;
+            let time = self.bytes::<8>(at + edit * each + length)?.0;
+            if time[..length as usize].iter().any(|byte| *byte != 0xFF) {
+                return Ok(edit);
+            }
+        }
+        Ok(edits)
     }
 
     /// Hides tables in the description of the frames. FFmpeg would take them from there,
