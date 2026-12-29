@@ -187,7 +187,7 @@ impl Recovery {
         if session == self.session {
             return false;
         }
-        match File::open(self.folder.join(session).with_extension(LOCK)) {
+        match store::open_to_lock(&self.folder.join(session).with_extension(LOCK)) {
             Ok(lock) => lock.try_lock().is_ok(),
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         }
