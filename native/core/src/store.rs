@@ -38,7 +38,7 @@ use std::{
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -353,7 +353,9 @@ fn save_observed(
         let bytes = output.get_ref().1;
         drop(output);
         reached(Step::Sync)?;
-        Ok((bytes, sync(&temporary.file)?))
+        let (finished, doubt) = finish(&temporary.file)?;
+        temporary.finished = finished;
+        Ok((bytes, doubt))
     };
     let (bytes, doubt) = write(&mut temporary).map_err(|error: io::Error| {
         let reason = error.get_ref().and_then(|reason| reason.downcast_ref());
@@ -365,12 +367,46 @@ fn save_observed(
     let doubt = publish(&mut temporary, path, replace, is_fat, &mut reached)?.or(doubt);
 
     let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder, is_fat));
+    // From the open file, since the path may already lead to another. Only its number,
+    // which some volumes change when they rename it. Another size or time is not ours.
+    let now = revision(&temporary.file).ok().flatten();
+    let revision = temporary.finished.map(|finished| Revision {
+        file: now.map_or(finished.file, |now| now.file),
+        ..finished
+    });
+    // SMB under Linux goes on showing a time of its own for a while, which the next save
+    // would take for a change, unless the file is opened again.
+    if is_same(&temporary.file, path) {
+        drop(temporary);
+        let _ = File::open(path);
+    }
     Ok(Saved {
-        // From the open file, since the path may already lead to another.
-        revision: revision(&temporary.file).ok().flatten(),
+        revision,
         bytes,
         doubt: doubt.or(synced.err()),
     })
+}
+
+/// Makes a file that has been written outlast a power failure, or says why it might not.
+/// Also returns the version that it is.
+fn finish(file: &File) -> io::Result<(Option<Revision>, Option<io::Error>)> {
+    date(file);
+    let doubt = sync(file)?;
+    Ok((revision(file)?, doubt))
+}
+
+/// Gives a file the present time. An SMB server would otherwise choose one when the file
+/// is closed, and nobody would learn which. Servers keep steps of 100 ns.
+fn date(file: &File) {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.ok().and_then(|now| {
+        let steps = Duration::new(now.as_secs(), now.subsec_micros() * 1000);
+        SystemTime::UNIX_EPOCH.checked_add(steps)
+    });
+    if let Some(now) = now {
+        // It only saves a question later.
+        let _ = file.set_modified(now);
+    }
 }
 
 /// Makes a file outlast a power failure, or says why it might not.
@@ -724,6 +760,8 @@ impl Write for Bounded<'_> {
 struct Temporary {
     path: PathBuf,
     file: File,
+    /// The version that was written completely.
+    finished: Option<Revision>,
     renamed: bool,
 }
 
@@ -748,6 +786,7 @@ impl Temporary {
                     return Ok(Self {
                         path,
                         file,
+                        finished: None,
                         renamed: false,
                     });
                 }
@@ -809,15 +848,16 @@ impl Temporary {
             target.write_all(&head)?;
             reached(Step::Fill)?;
             io::copy(&mut source, &mut target)?;
-            sync(&target)
+            finish(&target)
         };
         match fill() {
             // It has been deleted or replaced meanwhile. What has the name now decides.
             Ok(_) if !is_same(&target, path) => Err(io::ErrorKind::AlreadyExists.into()),
-            Ok(doubt) => {
+            Ok((finished, doubt)) => {
                 if self.is_in_place() {
                     let _ = fs::remove_file(&self.path);
                 }
+                self.finished = finished;
                 self.file = target;
                 Ok(doubt)
             }
@@ -1092,6 +1132,44 @@ mod tests {
         fs::remove_file(&path).unwrap();
         save(&new, &path, known).unwrap();
         assert_eq!(load(&path), new);
+    }
+
+    /// After the rename, SMB shows another time for a while. A test cannot mount it, but
+    /// can change the time. It stands for another program as well, whose change must not
+    /// be taken for ours.
+    #[test]
+    fn the_time_of_a_saved_file_is_the_one_that_it_was_given() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let other = std::time::SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 0);
+        for (replace, has_renames) in [
+            (Replace::Nothing, true),
+            (Replace::Any, true),
+            (Replace::Nothing, false),
+        ] {
+            if matches!(replace, Replace::Nothing) {
+                let _ = fs::remove_file(&path);
+            }
+            let mut given = None;
+            let saved = save_observed(&document(1, &folder.0), &path, replace, |at| {
+                if at == Step::SyncFolder {
+                    given = read(&path).unwrap().revision;
+                    File::options()
+                        .write(true)
+                        .open(&path)?
+                        .set_modified(other)?;
+                }
+                match has_renames {
+                    true => Ok(()),
+                    false => only_plain_files(at),
+                }
+            })
+            .unwrap();
+            assert!(saved.revision.is_some());
+            assert_eq!(saved.revision, given);
+            // Servers keep a time in steps of 100 ns.
+            assert_eq!(saved.revision.unwrap().modified_ns % 1000, 0);
+        }
     }
 
     #[test]
