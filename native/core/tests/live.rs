@@ -1090,6 +1090,8 @@ fn a_disk_that_others_can_exchange_is_judged_each_time() {
     for name in CARD {
         fs::remove_file(folder.at(name)).unwrap();
     }
+    // While it is open, no new file gets its number.
+    let _gone = fs::File::open(folder.at("gone")).unwrap();
     fs::remove_file(folder.at("gone")).unwrap();
     follow_with(&watcher, &mut workspace, files(&folder, &CARD));
     for name in CARD {
@@ -1103,6 +1105,21 @@ fn a_disk_that_others_can_exchange_is_judged_each_time() {
     }
     follow_with(&watcher, &mut workspace, everything());
     assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+}
+
+/// It looks like another name of that file until both are looked at.
+#[test]
+fn a_new_file_can_get_the_number_of_one_that_is_gone() {
+    let folder = Folder::new(&["1", "gone"]);
+    let watcher = Arc::new(Fake::default());
+    let mut workspace = open_with(&watcher, &folder.root());
+    fs::remove_file(folder.at("1")).unwrap();
+    follow_with(&watcher, &mut workspace, files(&folder, &["1"]));
+    folder.rename("gone", "1");
+    folder.write("1", "written anew");
+    let looks = follow_with(&watcher, &mut workspace, files(&folder, &["1"]));
+    assert_eq!((looks, workspace.is_in_doubt()), (2, false));
+    assert_eq!(sizes(&workspace, &folder.root()), [12, 4]);
 }
 
 /// Connecting it is reported as a folder that is new, and nothing in it is.
