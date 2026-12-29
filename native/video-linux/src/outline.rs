@@ -62,6 +62,8 @@ pub struct Shown {
     pub patches: Vec<Patch>,
     /// It is only the beginning of the film, so nobody knows how long that is.
     pub is_beginning: bool,
+    /// How many edits show something.
+    pub edits: u64,
 }
 
 /// What to read instead, so that FFmpeg sees one video and nothing that a picture does
@@ -74,6 +76,7 @@ pub fn shown<C: Deref<Target = AtomicBool>>(
         input,
         size,
         left: Cell::new(MAX_PARTS),
+        edits: Cell::new(0),
     };
     outline.movie()
 }
@@ -82,6 +85,8 @@ struct Outline<'a, C> {
     input: &'a Input<C>,
     size: u64,
     left: Cell<u32>,
+    /// Of the film, once its header was read.
+    edits: Cell<u64>,
 }
 
 /// A box.
@@ -258,6 +263,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         Ok(Shown {
             patches,
             is_beginning: rest.is_some(),
+            edits: self.edits.get(),
         })
     }
 
@@ -417,6 +423,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         if let Some(problem) = film.problem {
             return Err(problem);
         }
+        self.edits.set(film.showing);
         hidden.extend(film.hidden);
         hidden.extend(tracks.iter().map(|track| track.name));
         Ok(Some(film.id))

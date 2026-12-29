@@ -1,4 +1,4 @@
-// The part of FFmpeg that makes a poster: one demuxer, one decoder and a scaler.
+// The part of FFmpeg that shows a video: one demuxer, one decoder and a scaler.
 //
 // Only this file knows the layout of FFmpeg's structs, from the headers it is
 // compiled with. The libraries are opened by name when the first video is read,
@@ -22,6 +22,7 @@
 #include <libavutil/log.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
@@ -31,6 +32,8 @@ enum {
     VM_END = 1,
     // Going there would mean to read everything in front of it.
     VM_NO_INDEX = 2,
+    // There may be keyframes behind this one that nobody has seen yet.
+    VM_LAST = 3,
     VM_CORRUPT = -1,
     VM_UNSUPPORTED = -2,
     VM_TOO_LARGE = -3,
@@ -48,6 +51,8 @@ typedef struct VmInput {
 typedef struct VmInfo {
     // Zero or less when the file does not say.
     int64_t duration_ns;
+    // The time of the first frame, or zero.
+    int64_t start_ns;
     double frame_rate;
     // Memory of one decoded frame.
     int64_t frame_bytes;
@@ -63,12 +68,17 @@ typedef struct VmInfo {
     // Numbers of ISO/IEC 23091-2, where 2 stands for unknown.
     int32_t primaries, transfer, colors;
     int32_t full_range;
-    // Most frames that a later one may refer to. Only H.264 says so.
+    // Most frames that a later one may refer to. Only H.264 says so, and only if it is
+    // decoded by one thread.
     int32_t references;
+    // Whether an edit hides frames.
+    int32_t is_cut;
 } VmInfo;
 
 typedef struct VmPacket {
     int64_t time_ns;
+    // The time to decode it, by which an MP4 file is searched.
+    int64_t order_ns;
     int32_t is_key;
     // Cut away by an edit. The decoder needs it and does not give it back.
     int32_t is_hidden;
@@ -88,13 +98,17 @@ typedef struct VmVideo {
     int from_width, from_height, from_format;
     // Left, top, right and bottom of what the container crops.
     int crop[4];
+    // How many more may be read.
     int packets;
+    // Most of a later frame, if there are several threads.
+    int64_t pixels;
     // The packet that `vm_open` read has not been handed out yet.
     int is_first;
     int is_indexed;
 } VmVideo;
 
-// Most packets that one handle reads. Tiny ones cost neither reads nor frames.
+// Most packets that one handle reads, until `vm_allow`. Tiny ones cost neither reads nor
+// frames.
 #define MAX_PACKETS 20000
 // Keyframes that `vm_open` tries if the first packet is of no use.
 #define MORE_STARTS 4
@@ -105,6 +119,9 @@ typedef struct VmVideo {
 // all of them again for each of them, and nobody can stop it meanwhile. Usual are those
 // up to the next keyframe or two. Where so many follow, there is no keyframe near.
 #define MAX_CUT 10000
+// The number of threads fits the size of the first frame. A film can go on with larger
+// ones, up to 4K, but not with some for which it would have got fewer.
+#define MAX_LATER_PIXELS ((int64_t)4096 * 2304)
 // Far more than the largest frame takes. Without this, a few bytes in a file can
 // ask for an index of 2 GiB.
 #define MAX_BLOCK ((size_t)256 << 20)
@@ -124,6 +141,7 @@ typedef struct VmVideo {
     X(util, av_malloc)                                                         \
     X(util, av_mallocz)                                                        \
     X(util, av_max_alloc)                                                      \
+    X(util, av_opt_set_int)                                                    \
     X(util, av_pix_fmt_desc_get)                                               \
     X(util, av_rescale_q)                                                      \
     X(codec, av_packet_alloc)                                                  \
@@ -138,7 +156,9 @@ typedef struct VmVideo {
     X(codec, avcodec_parameters_to_context)                                    \
     X(codec, avcodec_receive_frame)                                            \
     X(codec, avcodec_send_packet)                                              \
+    X(format, av_add_index_entry)                                              \
     X(format, av_find_input_format)                                            \
+    X(format, av_index_search_timestamp)                                       \
     X(format, av_read_frame)                                                   \
     X(format, av_seek_frame)                                                   \
     X(format, avformat_alloc_context)                                          \
@@ -148,10 +168,11 @@ typedef struct VmVideo {
     X(format, avformat_open_input)                                             \
     X(format, avio_alloc_context)                                              \
     X(format, avio_context_free)                                               \
+    X(scale, sws_alloc_context)                                                \
     X(scale, sws_freeContext)                                                  \
     X(scale, sws_getCoefficients)                                              \
-    X(scale, sws_getContext)                                                   \
-    X(scale, sws_scale)                                                        \
+    X(scale, sws_init_context)                                                 \
+    X(scale, sws_scale_frame)                                                  \
     X(scale, sws_setColorspaceDetails)
 
 #define DECLARE(library, name) static __typeof__(name) *p_##name;
@@ -250,7 +271,7 @@ static int next(VmVideo *v) {
         int read = p_av_read_frame(v->format, v->packet);
         if (read < 0)
             return code(read);
-        if (++v->packets > MAX_PACKETS)
+        if (--v->packets < 0)
             return VM_TOO_LARGE;
         // An empty one would tell the decoder that the film is over.
         if (v->packet->stream_index != v->stream->index || !v->packet->size)
@@ -331,7 +352,9 @@ static void describe(VmVideo *v, VmInfo *info) {
     info->coded_width = FFMAX(decoder->coded_width, decoder->width);
     info->coded_height = FFMAX(decoder->coded_height, decoder->height);
     info->frame_bytes = frame_bytes(decoder);
-    info->references = decoder->codec_id == AV_CODEC_ID_H264 ? decoder->refs : 0;
+    v->pixels = FFMAX((int64_t)info->coded_width * info->coded_height, MAX_LATER_PIXELS);
+    if (decoder->codec_id == AV_CODEC_ID_H264 && decoder->thread_count == 1)
+        info->references = decoder->refs;
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 10, 100)
     const AVPacketSideData *crop = side_data(v, AV_PKT_DATA_FRAME_CROPPING);
     if (crop && crop->size >= 4 * sizeof(uint32_t)) {
@@ -393,6 +416,13 @@ static void describe(VmVideo *v, VmInfo *info) {
     else if (v->format->duration != AV_NOPTS_VALUE)
         info->duration_ns =
             nanoseconds(v->format->duration, (AVRational){1, AV_TIME_BASE});
+    if (stream->start_time != AV_NOPTS_VALUE)
+        info->start_ns = nanoseconds(stream->start_time, stream->time_base);
+    int entries = p_avformat_index_get_entries_count(stream);
+    for (int i = 0; i < entries && !info->is_cut; i++) {
+        const AVIndexEntry *entry = p_avformat_index_get_entry(v->stream, i);
+        info->is_cut = entry && entry->flags & AVINDEX_DISCARD_FRAME;
+    }
     AVRational rate = stream->avg_frame_rate;
     if (rate.num <= 0 || rate.den <= 0)
         rate = stream->r_frame_rate;
@@ -534,6 +564,7 @@ int vm_open(const VmInput *in, const char *format, int64_t max_pixels,
     if (!v)
         return VM_TOO_LARGE;
     v->in = *in;
+    v->packets = MAX_PACKETS;
     int result = start(v, format, max_pixels, threads, keep_cut, info);
     if (result) {
         vm_close(v);
@@ -555,6 +586,18 @@ static int is_searchable(AVStream *stream) {
     return 1;
 }
 
+// Goes to the last keyframe at this time or before. FFmpeg calls that of an MP4 file, or
+// of the part of it that it has in memory, the first one if all are later.
+static int go(VmVideo *v, int64_t time) {
+    if (!is_matroska(v)) {
+        // This may read a part of the film and search in it at once. input.rs has to see
+        // all of that part first, so nothing may be left from earlier reads.
+        v->io->buf_ptr = v->io->buf_end = v->io->buffer;
+    }
+    return code(p_av_seek_frame(v->format, v->stream->index, time,
+                                AVSEEK_FLAG_BACKWARD));
+}
+
 // Makes the next packet the last keyframe at this time after the start, or before.
 int vm_seek(VmVideo *v, int64_t after_ns) {
     AVStream *stream = v->stream;
@@ -570,13 +613,9 @@ int vm_seek(VmVideo *v, int64_t after_ns) {
     v->is_first = 0;
     if (!is_searchable(stream))
         return VM_NO_INDEX;
-    if (!is_matroska(v)) {
-        // This may read a part of the film and search in it at once. input.rs has to see
-        // all of that part first, so nothing may be left from earlier reads.
-        v->io->buf_ptr = v->io->buf_end = v->io->buffer;
-        result = code(p_av_seek_frame(v->format, index, time,
-                                      AVSEEK_FLAG_BACKWARD));
-    } else if (!v->is_indexed)
+    if (!is_matroska(v))
+        result = go(v, time);
+    else if (!v->is_indexed)
         // Reads the index, which may be at the end of the file.
         p_av_seek_frame(v->format, index, begin, AVSEEK_FLAG_BACKWARD);
     v->is_indexed = 1;
@@ -587,10 +626,42 @@ int vm_seek(VmVideo *v, int64_t after_ns) {
     if (!last || last->timestamp <= time)
         return VM_NO_INDEX;
     if (is_matroska(v))
-        result = code(p_av_seek_frame(v->format, index, time,
-                                      AVSEEK_FLAG_BACKWARD));
+        result = go(v, time);
     return result;
 }
+
+// Makes the next packet the last known keyframe at this time or before, or the first one,
+// and empties the decoder. The time is that of a packet, not one after the start. Not for
+// a handle that `vm_seek` was used with.
+int vm_go(VmVideo *v, int64_t time_ns) {
+    AVStream *stream = v->stream;
+    int64_t time =
+        p_av_rescale_q(time_ns, (AVRational){1, 1000000000}, stream->time_base);
+    p_avcodec_flush_buffers(v->decoder);
+    v->is_first = 0;
+    if (!is_searchable(stream))
+        return VM_NO_INDEX;
+    if (!is_matroska(v))
+        return go(v, time);
+    if (!v->is_indexed) {
+        // Without any keyframe yet, this reads the index, or on to the next one.
+        if (!p_avformat_index_get_entries_count(stream))
+            go(v, 0);
+        // From the last entry of its index, the demuxer of Matroska reads all of the film
+        // to find another one. So the last one is this, where nobody ever goes.
+        p_av_add_index_entry(stream, 0, INT64_MAX, 0, 0, AVINDEX_KEYFRAME);
+        v->is_indexed = 1;
+    }
+    int result = p_avformat_index_get_entries_count(stream) > 1 ? go(v, time)
+                                                                : VM_NO_INDEX;
+    if (result)
+        return result;
+    int at = p_av_index_search_timestamp(stream, time, AVSEEK_FLAG_BACKWARD);
+    return at == p_avformat_index_get_entries_count(stream) - 2 ? VM_LAST : VM_OK;
+}
+
+// Lets the handle read so many packets from now on.
+void vm_allow(VmVideo *v, int packets) { v->packets = packets; }
 
 // Goes on to the next packet of the video in the order of the file.
 int vm_packet(VmVideo *v, int only_keys, VmPacket *out) {
@@ -604,6 +675,9 @@ int vm_packet(VmVideo *v, int only_keys, VmPacket *out) {
     out->time_ns = time == AV_NOPTS_VALUE
                        ? INT64_MIN
                        : nanoseconds(time, v->stream->time_base);
+    out->order_ns = packet->dts == AV_NOPTS_VALUE
+                        ? out->time_ns
+                        : nanoseconds(packet->dts, v->stream->time_base);
     out->is_key = !!(packet->flags & AV_PKT_FLAG_KEY);
     out->is_hidden = !!(packet->flags & AV_PKT_FLAG_DISCARD);
     return VM_OK;
@@ -648,6 +722,9 @@ int vm_frame(VmVideo *v, int64_t *time_ns) {
         return code(got);
     if (frame->decode_error_flags || frame->flags & AV_FRAME_FLAG_CORRUPT)
         return VM_CORRUPT;
+    if (v->decoder->thread_count > 1 &&
+        (int64_t)frame->width * frame->height > v->pixels)
+        return VM_TOO_LARGE;
     // Some streams say so only in front of a picture.
     if (frame->color_trc == AVCOL_TRC_SMPTE2084 ||
         frame->color_trc == AVCOL_TRC_ARIB_STD_B67)
@@ -658,6 +735,18 @@ int vm_frame(VmVideo *v, int64_t *time_ns) {
                                  v->stream->time_base);
     return crop(v, frame);
 }
+
+// Hands out the frame of the last `vm_frame`, for `vm_picture` and `vm_drop`. It stays
+// good without the handle. NULL if there is no memory.
+AVFrame *vm_take(VmVideo *v) {
+    AVFrame *next = p_av_frame_alloc(), *frame = v->frame;
+    if (!next)
+        return NULL;
+    v->frame = next;
+    return frame;
+}
+
+void vm_drop(AVFrame *frame) { p_av_frame_free(&frame); }
 
 static enum AVPixelFormat plain(enum AVPixelFormat format) {
     // The range is said elsewhere.
@@ -675,12 +764,51 @@ static enum AVPixelFormat plain(enum AVPixelFormat format) {
     }
 }
 
-// Scales the frame of the last `vm_frame` to `width` x `height`, which must be
-// the same in every call, as BGRA in the primaries and with the curve of the
-// video. The rows belong to the handle until the next call.
-int vm_picture(VmVideo *v, int width, int height, int colors, int full_range,
-               const uint8_t **rows, int *stride) {
-    AVFrame *from = v->frame, *to = v->scaled;
+// The same as `sws_getContext`, but with several threads if the decoder has them. They
+// share the rows of a frame, and the result is the same.
+static struct SwsContext *scaler(const VmVideo *v, const AVFrame *from,
+                                 const AVFrame *to) {
+    enum { MOST_THREADS = 4 };
+    struct SwsContext *scaler = p_sws_alloc_context();
+    if (!scaler)
+        return NULL;
+    const struct {
+        const char *name;
+        int value;
+    } options[] = {
+        {"srcw", from->width},
+        {"srch", from->height},
+        {"src_format", plain(from->format)},
+        {"dstw", to->width},
+        {"dsth", to->height},
+        {"dst_format", to->format},
+        {"sws_flags", SWS_AREA | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT},
+        {"threads", FFMIN(v->decoder->thread_count, MOST_THREADS)},
+    };
+    int result = 0;
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(options) && result >= 0; i++)
+        result = p_av_opt_set_int(scaler, options[i].name, options[i].value, 0);
+    if (result < 0 || p_sws_init_context(scaler, NULL, NULL) < 0) {
+        p_sws_freeContext(scaler);
+        return NULL;
+    }
+    return scaler;
+}
+
+// Scales a frame, or that of the last `vm_frame` for NULL, to `width` x `height` as BGRA
+// in the primaries and with the curve of the video. The rows belong to the handle until
+// the next call.
+int vm_picture(VmVideo *v, const AVFrame *from, int width, int height, int colors,
+               int full_range, const uint8_t **rows, int *stride) {
+    AVFrame *to = v->scaled;
+    if (!from)
+        from = v->frame;
+    if (to && (to->width != width || to->height != height)) {
+        p_av_frame_free(&v->scaled);
+        p_sws_freeContext(v->scaler);
+        v->scaler = NULL;
+        to = NULL;
+    }
     if (!to) {
         to = v->scaled = p_av_frame_alloc();
         if (!to)
@@ -695,18 +823,13 @@ int vm_picture(VmVideo *v, int width, int height, int colors, int full_range,
             return code(made);
         }
     }
-    if (to->width != width || to->height != height)
-        return VM_UNSUPPORTED;
     if (!v->scaler || v->from_width != from->width ||
         v->from_height != from->height || v->from_format != from->format) {
         p_sws_freeContext(v->scaler);
         v->from_width = from->width;
         v->from_height = from->height;
         v->from_format = from->format;
-        v->scaler = p_sws_getContext(
-            from->width, from->height, plain(from->format), width, height,
-            AV_PIX_FMT_BGRA,
-            SWS_AREA | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, NULL, NULL, NULL);
+        v->scaler = scaler(v, from, to);
         if (!v->scaler)
             return VM_UNSUPPORTED;
         // The scaler turns RGB into YUV and back. This would set the matrix of the way
@@ -717,9 +840,7 @@ int vm_picture(VmVideo *v, int width, int height, int colors, int full_range,
                 v->scaler, p_sws_getCoefficients(colors), full_range,
                 p_sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
     }
-    int made = p_sws_scale(v->scaler, (const uint8_t *const *)from->data,
-                           from->linesize, 0, from->height, to->data,
-                           to->linesize);
+    int made = p_sws_scale_frame(v->scaler, to, from);
     if (made < 0)
         return code(made);
     *rows = to->data[0];
