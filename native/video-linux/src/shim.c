@@ -515,6 +515,11 @@ static int start(VmVideo *v, const char *name, int64_t max_pixels, int threads,
     v->decoder->thread_count = threads;
     v->decoder->max_pixels = max_pixels;
     v->decoder->pkt_timebase = v->stream->time_base;
+    // Without this, a stream that does not say how far it reorders loses frames until
+    // FFmpeg has found out. With it, the first frame may take 16 packets, which posters,
+    // with their one thread, neither need nor have the memory for.
+    if (threads > 1 && is->codec_id == AV_CODEC_ID_H264)
+        v->decoder->strict_std_compliance = FF_COMPLIANCE_STRICT;
     // An encrypted film has nothing that a decoder could open.
     if (is_protected(v))
         return VM_UNSUPPORTED;

@@ -135,6 +135,19 @@ fn every_frame_is_shown_once_and_in_order() {
     }
 }
 
+/// Matroska does not say it either.
+#[test]
+fn a_stream_that_does_not_say_how_far_it_reorders_shows_every_frame() {
+    let mut bytes = fs::read(fixture("h264.mkv")).unwrap();
+    // The last flag of its parameters and the numbers behind it, which are optional.
+    let said = [0x1E, 0x2C, 0x5B, 0x08, 0xC0];
+    let at = bytes.windows(5).position(|five| five == said).unwrap();
+    bytes[at..at + 5].copy_from_slice(&[0x08, 0, 0, 0, 0]);
+    let copy = Copy::with("silent.mkv", &bytes);
+    let mut player = start(&copy.0, Options::default());
+    assert_eq!(play_through(&mut player, Instant::now()).len(), 48);
+}
+
 #[test]
 fn every_counter_is_shown_in_order() {
     for (name, count) in [
