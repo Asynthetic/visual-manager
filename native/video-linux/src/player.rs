@@ -42,6 +42,9 @@
 //!   closed player stays until it does.
 //! - Of a film with several edits, the first frame after each cut is shown a little early
 //!   if it does not begin with the cut.
+//! - Times are taken as they are. If damage puts some frames far ahead, the picture stands
+//!   still from there until the clock gets to them, and the good frames behind them
+//!   are left out. A seek past the damage plays on. The player of macOS has the same rule.
 //! - HDR is [`MediaError::Unsupported`], as for posters.
 
 use std::{
