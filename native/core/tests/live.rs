@@ -1164,6 +1164,28 @@ fn a_survey_makes_the_folders_known_that_it_has_read_and_no_others() {
     assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
 }
 
+/// A folder was moved to another disk, with a link in its place.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disk_behind_a_link_is_judged() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let folder = Folder::new(&["photos/1", "photos/2", "photos/3", "photos/4", "gone"]);
+    let disk = PathBuf::from(format!("/dev/shm/vm-live-link-{}", std::process::id()));
+    let device = |path: &Path| fs::metadata(path).unwrap().dev();
+    assert_ne!(device(Path::new("/dev/shm")), device(&folder.0));
+    let watcher = Arc::new(Fake::default());
+    let mut workspace = open_with(&watcher, &folder.root());
+    fs::remove_dir_all(folder.at("photos")).unwrap();
+    symlink(&disk, folder.at("photos")).unwrap();
+    exchange_card(&watcher, &disk);
+    watcher.exchange(&folder.at("photos"));
+    follow_with(&watcher, &mut workspace, everything());
+    let doubts = workspace.doubts().map(|it| it.files);
+    let saved = sizes(&workspace, &folder.at("photos"));
+    fs::remove_dir_all(&disk).unwrap();
+    assert_eq!((doubts, saved), (Some(4), vec![8; 4]));
+}
+
 /// Files that are being written, or were deleted and written anew, are not reported yet
 /// when something else asks for a look at everything.
 #[test]

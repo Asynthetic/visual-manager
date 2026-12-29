@@ -469,11 +469,11 @@ impl Places<'_> {
             return otherwise;
         };
         // One that was made since, or is gone, is on the disk of the one around it, unless
-        // another disk is mounted there.
+        // another disk is mounted there or a link leads to one.
         let mut inside = folder;
         while inside != root
             && let Some(around) = inside.parent()
-            && !survey::is_mount_point(inside).unwrap_or(false)
+            && !survey::is_other_disk(inside, around)
         {
             if is_known(watcher.number(around)) {
                 return Some(true);

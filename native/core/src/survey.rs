@@ -413,7 +413,7 @@ impl Mounts {
 
 /// Whether a folder is on another disk than the one that contains it.
 #[cfg(unix)]
-pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
+fn is_mount_point(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let device = |path| fs::symlink_metadata(path).map(|metadata| metadata.dev());
     match path.parent() {
@@ -423,8 +423,24 @@ pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
+fn is_mount_point(path: &Path) -> io::Result<bool> {
     Ok(path.parent().is_none())
+}
+
+/// Whether two folders, or those that they lead to as links, are on different disks. False
+/// if one of them is gone.
+#[cfg(unix)]
+pub(crate) fn is_other_disk(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path| fs::metadata(path).ok().map(|metadata| metadata.dev());
+    device(one)
+        .zip(device(other))
+        .is_some_and(|(one, other)| one != other)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_other_disk(_: &Path, _: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
