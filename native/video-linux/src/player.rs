@@ -45,6 +45,9 @@
 //! - Times are taken as they are. If damage puts some frames far ahead, the picture stands
 //!   still from there until the clock gets to them, and the good frames behind them
 //!   are left out. A seek past the damage plays on. The player of macOS has the same rule.
+//! - With FFmpeg 6.1, a seek to the end of an H.264 film can show a frame up to 16 too
+//!   early. That FFmpeg keeps back the last ones if they are few and follow a keyframe
+//!   that is no IDR picture. 9.1 does not, and playing up to there shows them all.
 //! - HDR is [`MediaError::Unsupported`], as for posters.
 
 use std::{
