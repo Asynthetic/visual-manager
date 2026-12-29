@@ -29,10 +29,14 @@ use visual_manager_core::{
     recovery::{self, Abandoned, Origin, Recovery},
     store::{self, LoadError, Replace, SaveError, Saved},
     survey::{self, Known},
-    workspace::{Presence, Workspace},
+    workspace::{Doubts, Presence, Workspace},
 };
 
-use crate::{pictures, platform::TOO_SOON, view::WorkspaceView};
+use crate::{
+    pictures,
+    platform::TOO_SOON,
+    view::{WorkspaceView, plural},
+};
 
 /// Unsaved work is copied this long after the first change that has no copy.
 pub const BACKUP_DELAY: Duration = Duration::from_secs(5);
@@ -1210,7 +1214,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match self.workspace.relink(asset, found) {
-            Ok(()) => self.recheck([asset]),
+            Ok(()) => {
+                self.recheck([asset]);
+                self.sample_contents(cx);
+            }
             Err(RelocateError::LocatorInUse(_)) => {
                 let why = "Two different files cannot become one.";
                 return self.explain("That file is on the canvas already", why, window, cx);
@@ -1256,6 +1263,7 @@ impl WorkspaceView {
                     }
                 }
                 view.recheck(relinked);
+                view.sample_contents(cx);
                 if let Some(rest) = root.as_deref().and_then(|r| r.strip_prefix(&from).ok()) {
                     let root = if rest.as_os_str().is_empty() {
                         to
@@ -1268,6 +1276,67 @@ impl WorkspaceView {
             },
         );
     }
+
+    /// Asks about files that were held back because another disk seems to be there.
+    /// Nothing happens to them without an answer.
+    pub fn question_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What the last survey has found says nothing about a later one.
+        let asked = (self.files.workspace, self.workspace.generation());
+        let is_current =
+            move |view: &Self| (view.files.workspace, view.workspace.generation()) == asked;
+        let ask = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            let Some(doubts) = view.workspace.doubts().filter(|_| is_current(view)) else {
+                return;
+            };
+            let (question, detail, yes) = describe(&doubts);
+            // A reflex must not bind the workspace to the wrong files.
+            let answers = ["Not Now", yes];
+            view.ask(
+                &question,
+                &detail,
+                &answers,
+                window,
+                cx,
+                move |view, answer, _, cx| {
+                    if answer == 1 && is_current(view) {
+                        view.use_files(cx);
+                    }
+                },
+            );
+        };
+        self.when_free(Box::new(ask), window, cx);
+    }
+}
+
+/// The question about files that were held back, its details and the answer that takes
+/// them.
+fn describe(doubts: &Doubts) -> (String, String, &'static str) {
+    let place = doubts.place.display();
+    if doubts.files == 0 {
+        let detail = format!(
+            "It has {}. Another disk may be connected there. If you do not add them, the \
+             canvas stays as it was saved.",
+            plural(doubts.new, "other file")
+        );
+        let question = format!("None of the saved files are in {place}");
+        return (question, detail, "Add Them");
+    }
+    let question = match doubts.files {
+        1 => "1 file is not the one that was saved".into(),
+        count => format!("{count} files are not the ones that were saved"),
+    };
+    let mut detail = format!(
+        "{place} has files with the same names but other contents, sizes or times. Another \
+         disk may be connected there, or another program has changed them. If you do not use \
+         them, the canvas keeps their places, and what is saved about the files stays as it \
+         was."
+    );
+    match doubts.new {
+        0 => {}
+        1 => detail.push_str(" 1 new file was left out as well."),
+        count => detail.push_str(&format!(" {count} new files were left out as well.")),
+    }
+    (question, detail, "Use These Files")
 }
 
 /// Adds the extension if it is missing. The panel has asked before replacing
@@ -2013,6 +2082,170 @@ mod tests {
             "root {root:?}, shows {shown:?}"
         );
         assert_eq!(root, media);
+    }
+
+    /// Replaces the files of a folder with others of the same names, taken later. The
+    /// first has something else in it as well.
+    fn swap_disk(media: &Path) {
+        for entry in fs::read_dir(media).unwrap() {
+            let path = entry.unwrap().path();
+            let later = fs::metadata(&path).unwrap().modified().unwrap();
+            let later = later + Duration::from_secs(3600);
+            fs::write(&path, "another card in the same reader").unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(later).unwrap();
+        }
+    }
+
+    /// A workspace with four files, whose folder then holds others.
+    fn on_another_disk(place: &Fixture, cx: &mut TestAppContext) -> (PathBuf, PathBuf) {
+        let (media, file) = (place.0.join("media"), place.0.join("a.vmanager"));
+        fs::create_dir(&media).unwrap();
+        for index in 0..4 {
+            fs::write(media.join(format!("{index}.txt")), "x".repeat(index + 1)).unwrap();
+        }
+        let (_view, cx) = open(media.clone(), cx);
+        save_to(&file, cx);
+        swap_disk(&media);
+        (media, file)
+    }
+
+    fn assets(file: &Path) -> serde_json::Value {
+        let text = fs::read(file).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        saved["assets"].clone()
+    }
+
+    #[gpui::test]
+    fn a_saved_workspace_knows_what_its_files_contain(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let (_, file) = on_another_disk(&place, cx);
+        let assets = assets(&file);
+        let assets = assets.as_array().unwrap();
+        assert_eq!(assets.len(), 4);
+        assert!(
+            assets
+                .iter()
+                .all(|asset| asset["content"]["sum"].is_string())
+        );
+    }
+
+    #[gpui::test]
+    fn another_disk_is_asked_about_and_not_now_changes_nothing(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let (media, file) = on_another_disk(&place, cx);
+        fs::write(media.join("new.txt"), "x").unwrap();
+        let before = assets(&file);
+        let (view, cx) = open(file.clone(), cx);
+        let (text, detail) = cx.pending_prompt().expect("a question");
+        assert_eq!(text, "4 files are not the ones that were saved");
+        assert!(detail.contains(&*media.to_string_lossy()), "{detail}");
+        assert!(detail.contains("1 new file was left out"), "{detail}");
+        answer("Not Now", cx);
+
+        assert!(!edited(&view, cx));
+        assert_eq!(tiles(&view, cx), 4);
+        view.read_with(cx, |view, _| {
+            let object = view.workspace.scene().objects()[0].id;
+            assert_eq!(view.remark(object), Some("another file"));
+            let status = view.status();
+            assert!(status.ends_with(" · 4 replaced by other files · 1 new file left out"));
+        });
+        // Other work can be saved meanwhile.
+        move_object(&view, 1, (300., 200.), cx);
+        cx.simulate_keystrokes("secondary-s");
+        cx.run_until_parked();
+        assert!(!edited(&view, cx));
+        assert_eq!(assets(&file), before);
+
+        // Asked once for each look.
+        assert!(!cx.has_pending_prompt());
+        cx.simulate_keystrokes("secondary-r");
+        settle(&view, cx);
+        assert_eq!(question(cx), "4 files are not the ones that were saved");
+    }
+
+    #[gpui::test]
+    fn using_the_files_of_another_disk_is_an_edit(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let (_, file) = on_another_disk(&place, cx);
+        let before = assets(&file);
+        let (view, cx) = open(file.clone(), cx);
+        answer("Use These Files", cx);
+        assert!(edited(&view, cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.workspace.doubts(), None);
+            assert!(!view.status().contains("replaced"));
+        });
+        cx.simulate_keystrokes("secondary-s");
+        cx.run_until_parked();
+        let after = assets(&file);
+        assert_ne!(after, before);
+        assert!(
+            after[0]["content"].is_object(),
+            "of the files that were agreed to"
+        );
+        let (view, cx) = open(file, cx);
+        assert!(!cx.has_pending_prompt());
+        assert!(view.read_with(cx, |view, _| view.workspace.absences().is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_disk_without_any_of_the_files_adds_nothing_unasked(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let (media, file) = on_another_disk(&place, cx);
+        for index in 0..4 {
+            let to = media.join(format!("other-{index}.txt"));
+            fs::rename(media.join(format!("{index}.txt")), to).unwrap();
+        }
+        let (view, cx) = open(file, cx);
+        let (text, detail) = cx.pending_prompt().expect("a question");
+        assert_eq!(
+            text,
+            format!("None of the saved files are in {}", media.display())
+        );
+        assert!(detail.starts_with("It has 4 other files. "), "{detail}");
+        assert_eq!(tiles(&view, cx), 4);
+        answer("Add Them", cx);
+        assert_eq!(tiles(&view, cx), 8);
+        assert!(edited(&view, cx));
+    }
+
+    #[gpui::test]
+    fn the_question_about_another_disk_waits_for_one_on_screen(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let (_, file) = on_another_disk(&place, cx);
+        let (view, cx) = open(file, cx);
+        answer("Not Now", cx);
+        view.update_in(cx, |view, window, cx| {
+            view.explain("Something else", "It came first.", window, cx);
+        });
+        cx.run_until_parked();
+        for _ in 0..2 {
+            view.update(cx, |view, cx| view.survey(view.workspace.known(), cx));
+            settle(&view, cx);
+        }
+        assert_eq!(question(cx), "Something else");
+        answer("OK", cx);
+        // The first of the two looks is out of date.
+        assert_eq!(question(cx), "4 files are not the ones that were saved");
+        answer("Not Now", cx);
+        assert!(!cx.has_pending_prompt());
+    }
+
+    #[gpui::test]
+    fn an_answer_about_an_earlier_look_does_nothing(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let (_, file) = on_another_disk(&place, cx);
+        let (view, cx) = open(file, cx);
+        assert_eq!(question(cx), "4 files are not the ones that were saved");
+        view.update(cx, |view, cx| view.survey(view.workspace.known(), cx));
+        settle(&view, cx);
+        answer("Use These Files", cx);
+        assert!(!edited(&view, cx));
+        assert_eq!(question(cx), "4 files are not the ones that were saved");
+        answer("Use These Files", cx);
+        assert!(edited(&view, cx));
     }
 
     /// Opening the file that is being edited, and saving when asked.
