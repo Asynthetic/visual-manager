@@ -6,6 +6,7 @@
 use std::{ffi::OsString, path::Path, sync::atomic::AtomicBool};
 
 use objc2::rc::autoreleasepool;
+pub use visual_manager_core::raw::Capture;
 
 use crate::{
     HEADER_BYTES, MediaError, Source, has_extension, is_raw, movie, open, proceed, raw, read,
@@ -29,17 +30,6 @@ enum Kind {
     Image,
     Raw,
     Movie,
-}
-
-/// When and with what a picture was taken.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Capture {
-    /// As in EXIF, in the local time of the camera.
-    pub time: Option<String>,
-    pub fraction: Option<String>,
-    pub make: Option<String>,
-    pub model: Option<String>,
-    pub content_identifier: Option<String>,
 }
 
 /// What one file says about itself. It has no `Debug`, because it is private.
@@ -87,7 +77,7 @@ pub fn evidence(path: &Path, cancelled: &AtomicBool) -> Result<Evidence, MediaEr
                 let source = Source::new(start)?;
                 let size = source.header().ok();
                 let size = size.map(|header| (header.width, header.height));
-                Ok((size, source.capture()))
+                Ok::<_, MediaError>((size, source.capture()))
             })?
         }
     };

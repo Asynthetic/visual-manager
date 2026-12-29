@@ -5,9 +5,11 @@
 //! be wrong, so all of them go through [`Tiff::bytes`], which bounds each read and
 //! their sum.
 
-use std::{fs::File, io, os::unix::fs::FileExt};
+use std::io;
+#[cfg(unix)]
+use std::{fs::File, os::unix::fs::FileExt};
 
-use crate::MediaError;
+use crate::media::MediaError;
 
 /// Largest single read. A directory of a RAW file takes about 1 KiB.
 const MAX_READ: usize = 64 * 1024;
@@ -20,6 +22,7 @@ pub trait ReadAt {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize>;
 }
 
+#[cfg(unix)]
 impl ReadAt for File {
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
         FileExt::read_at(self, buffer, offset)
@@ -107,7 +110,7 @@ impl<'a> Tiff<'a> {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {
                         self.window.clear();
-                        return Err(crate::unavailable(error));
+                        return Err(error.into());
                     }
                 }
             }

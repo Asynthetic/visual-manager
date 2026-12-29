@@ -13,10 +13,16 @@ const MAX_SCANS: u32 = 100;
 pub struct Header {
     pub width: u32,
     pub height: u32,
-    pub progressive: bool,
+    /// The decoder keeps the coefficients of all pixels: the file is progressive, or
+    /// its first scan has only some of the components.
+    pub kept_whole: bool,
+    /// Four components, as for CMYK, instead of at most three.
+    pub has_inks: bool,
     pub orientation: Orientation,
     /// The ICC profile, unless parts of it are missing.
     pub profile: Option<Vec<u8>>,
+    /// Whether there is one, whole or not.
+    pub has_profile: bool,
 }
 
 /// Reads the segments up to the first scan. [`MediaError::Corrupt`] when
@@ -25,20 +31,21 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
     let mut frame = None;
     let mut orientation = Orientation::NoTransforms;
     let mut parts: Vec<(u8, u8, &[u8])> = Vec::new();
+    let mut has_profile = false;
     let mut at = 2;
-    loop {
+    let first_scan = loop {
         let (marker, segment, next) = segment(bytes, at).ok_or(MediaError::Corrupt)?;
         match marker {
             // Start of scan or end of image.
-            0xda | 0xd9 => break,
+            0xda | 0xd9 => break segment.first(),
             // Every start of frame, but not the tables in the same range.
             0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
-                let &[_, h1, h0, w1, w0, ..] = segment else {
+                let &[_, h1, h0, w1, w0, components, ..] = segment else {
                     return Err(MediaError::Corrupt);
                 };
                 let size = |high, low| u32::from(u16::from_be_bytes([high, low]));
                 let progressive = matches!(marker, 0xc2 | 0xc6 | 0xca | 0xce);
-                frame = Some((size(w1, w0), size(h1, h0), progressive));
+                frame = Some((size(w1, w0), size(h1, h0), progressive, components));
             }
             0xe1 => {
                 if let Some(exif) = segment.strip_prefix(b"Exif\0\0")
@@ -48,20 +55,24 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
                 }
             }
             0xe2 => {
-                if let Some([index, count, part @ ..]) = segment.strip_prefix(b"ICC_PROFILE\0") {
+                let profile = segment.strip_prefix(b"ICC_PROFILE\0");
+                has_profile |= profile.is_some();
+                if let Some([index, count, part @ ..]) = profile {
                     parts.push((*index, *count, part));
                 }
             }
             _ => {}
         }
         at = next;
-    }
+    };
     // A height of zero is allowed by the standard and used by nobody.
-    let (width, height, progressive) = frame
-        .filter(|(width, height, _)| *width > 0 && *height > 0)
+    let (width, height, progressive, components) = frame
+        .filter(|(width, height, ..)| *width > 0 && *height > 0)
         .ok_or(MediaError::Corrupt)?;
     parts.sort_by_key(|(index, ..)| *index);
-    let expected = parts.iter().zip(1..).all(|((index, ..), at)| *index == at);
+    // With an end, because an open range counts on past the last of 255 parts.
+    let mut numbered = parts.iter().zip(1..=u8::MAX);
+    let expected = numbered.all(|((index, ..), at)| *index == at);
     let whole = expected
         && parts
             .first()
@@ -69,9 +80,11 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
     Ok(Header {
         width,
         height,
-        progressive,
+        kept_whole: progressive || first_scan.is_some_and(|count| *count < components),
+        has_inks: components == 4,
         orientation,
         profile: whole.then(|| parts.iter().flat_map(|(.., part)| *part).copied().collect()),
+        has_profile,
     })
 }
 

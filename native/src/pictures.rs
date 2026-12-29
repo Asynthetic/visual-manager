@@ -35,15 +35,8 @@ pub fn is_video(_: &Path) -> bool {
 }
 
 /// Whether [`probe`] and [`decode`] show the preview in a RAW file, if any.
-#[cfg(target_os = "macos")]
 pub fn is_raw(path: &Path) -> bool {
     media::is_raw(path)
-}
-
-/// RAW files are not read on this platform yet.
-#[cfg(not(target_os = "macos"))]
-pub fn is_raw(_: &Path) -> bool {
-    false
 }
 
 /// Reads what there is to tell about a file, without decoding it. A panic of a

@@ -180,6 +180,95 @@ pub fn exif_entries() -> Vec<Entry> {
     ]
 }
 
+/// A gray baseline JPEG, written by hand because core has no encoder. Every block
+/// has the same two bits: no difference in brightness, and nothing else.
+pub fn jpeg(width: u32, height: u32) -> Vec<u8> {
+    let side = |length: u32| u16::try_from(length).unwrap().to_be_bytes();
+    let ([top, bottom], [left, right]) = (side(height), side(width));
+    let mut bytes = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+    bytes.extend([1; 64]);
+    bytes.extend([
+        0xff, 0xc0, 0, 11, 8, top, bottom, left, right, 1, 1, 0x11, 0,
+    ]);
+    // One table for the brightness and one for the rest. In both, a single zero
+    // bit stands for symbol 0.
+    for table in [0x00, 0x10] {
+        bytes.extend([0xff, 0xc4, 0, 20, table, 1]);
+        bytes.extend([0; 15 + 1]);
+    }
+    bytes.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0]);
+    let bits = 2 * width.div_ceil(8) as usize * height.div_ceil(8) as usize;
+    bytes.resize(bytes.len() + bits / 8, 0);
+    if !bits.is_multiple_of(8) {
+        bytes.push(0xff >> (bits % 8));
+    }
+    bytes.extend([0xff, 0xd9]);
+    bytes
+}
+
+/// Turns the gray JPEG from above into one in color, with a scan of its own for each
+/// component. A decoder can only put the pixels together after the last one.
+pub fn in_scans(gray: &[u8]) -> Vec<u8> {
+    let find = |marker| gray.windows(2).position(|at| at == [0xff, marker]).unwrap();
+    let (frame, tables, scan) = (find(0xc0), find(0xc4), find(0xda));
+    let mut bytes = gray[..frame].to_vec();
+    bytes.extend([0xff, 0xc0, 0, 17]);
+    bytes.extend(&gray[frame + 4..frame + 9]);
+    bytes.push(3);
+    bytes.extend([1, 2, 3].map(|component| [component, 0x11, 0]).concat());
+    bytes.extend(&gray[tables..scan]);
+    for component in [1, 2, 3] {
+        let start = bytes.len();
+        bytes.extend(&gray[scan..gray.len() - 2]);
+        bytes[start + 5] = component;
+    }
+    bytes.extend([0xff, 0xd9]);
+    bytes
+}
+
+/// Puts a marker without a length in front of everything else in a JPEG. Whoever
+/// takes the next marker for its length finds a size of 300 by 200 in the notes.
+pub fn misleading(jpeg: &[u8], marker: u8) -> Vec<u8> {
+    let mut start = vec![0xff, 0xd8, 0xff, marker, 0xff, 0xe3, 0xff, 0xff];
+    start.resize(4 + 2 + 0xffff, 0);
+    let at = 2 + 2 + 0xffe3;
+    start[at..at + 10].copy_from_slice(&[0xff, 0xc0, 0, 17, 8, 0, 200, 1, 44, 3]);
+    [&start, &jpeg[2..]].concat()
+}
+
+/// Directories that name parts of the same data as previews, by offset and length.
+pub fn sharing(data: &[u8], parts: &[(usize, usize)]) -> Vec<u8> {
+    let mut tiff = Tiff::new(false);
+    let start = tiff.data(data);
+    let directories = parts.iter().map(|&(offset, length)| {
+        let place = [start + offset as u32, length as u32];
+        tiff.directory(
+            &[
+                (259, SHORT, vec![7]),
+                (262, SHORT, vec![6]),
+                (273, LONG, vec![place[0]]),
+                (279, LONG, vec![place[1]]),
+            ],
+            0,
+        )
+    });
+    let directories = directories.collect();
+    let first = tiff.directory(&[(259, SHORT, vec![1]), (330, LONG, directories)], 0);
+    tiff.finish(first)
+}
+
+/// Puts a start and notes in front of a JPEG, again and again. Each start is that
+/// of a JPEG that ends with the same pixels.
+pub fn nested(jpeg: &[u8], times: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for left in (0..times).rev() {
+        let length = (2 + 6 * left as u16).to_be_bytes();
+        bytes.extend([0xff, 0xd8, 0xff, 0xe3, length[0], length[1]]);
+    }
+    bytes.extend(&jpeg[2..]);
+    bytes
+}
+
 /// With the terminating zero.
 pub fn text(value: &str) -> Vec<u32> {
     value.bytes().chain([0]).map(u32::from).collect()

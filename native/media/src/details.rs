@@ -40,24 +40,8 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
     let size = fingerprint.size;
     let result = proceed(cancelled).and_then(|()| {
         if let Some(raw) = previews(path, &file, size)? {
-            let (width, height) = raw.shown();
-            let turned = |(width, height)| match raw.orientation {
-                5..=8 => (height, width),
-                _ => (width, height),
-            };
-            let sensor = Some(raw.image).filter(|image| image.0 > 0 && image.1 > 0);
-            return Ok(Details {
-                fingerprint,
-                format: raw_name(path),
-                width,
-                height,
-                origin: Origin::Embedded {
-                    raw: sensor.map(turned),
-                },
-                profile: preview_profile(&mut file, &raw, cancelled)?,
-                shot: shot(&file, size)?,
-                video: None,
-            });
+            let profile = preview_profile(&mut file, &raw, cancelled)?;
+            return raw::describe(&raw, path, &file, fingerprint, profile);
         }
         let mut found = Err(MediaError::Corrupt);
         for limit in [HEADER_BYTES, SHARED_BYTES] {
@@ -118,11 +102,6 @@ fn name(format: Format) -> &'static str {
     }
 }
 
-fn raw_name(path: &Path) -> String {
-    let kind = path.extension().unwrap_or_default().to_string_lossy();
-    format!("{} RAW", kind.to_uppercase())
-}
-
 /// The name of the profile that the colors of the largest preview are converted from.
 /// It comes from the same place as in [`crate::decode`], but only the start of the
 /// preview is read.
@@ -154,6 +133,9 @@ fn preview_profile(
                     name.map(|name| format!("{name} (embedded profile not usable)"))
                 }
                 Some(_) => Some(name.unwrap_or_else(|| "Embedded, without a name".into())),
+                None if preview.prophoto_rgb => {
+                    name.map(|name| format!("{name} (the file says ProPhoto RGB)"))
+                }
                 None => name,
             })
         });
@@ -163,25 +145,6 @@ fn preview_profile(
         }
     }
     Ok(None)
-}
-
-/// The camera's notes in a RAW or TIFF file.
-fn shot(file: &dyn ReadAt, size: u64) -> Result<Shot, MediaError> {
-    let Some((mut tiff, _)) = Tiff::open(file, size)? else {
-        return Ok(Shot::default());
-    };
-    let mut failed = None;
-    let shot = Shot::read(&mut |at, length| match tiff.bytes(at, length) {
-        Ok(bytes) => Some(bytes.to_vec()),
-        Err(error) => {
-            // What is damaged is left out, but a disk that fails is no gap.
-            if error != MediaError::Corrupt {
-                failed.get_or_insert(error);
-            }
-            None
-        }
-    });
-    failed.map_or(Ok(shot), Err)
 }
 
 type Tagged = (u32, u32, Option<String>, Shot);

@@ -317,6 +317,12 @@ pub fn describe(failure: Failure) -> &'static str {
     }
 }
 
+// A path inside of `tests` would be looked for in a folder of that name.
+#[cfg(test)]
+#[path = "../core/tests/support/raw.rs"]
+#[allow(dead_code)]
+pub mod raw_files;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +407,9 @@ mod tests {
         let path = directory.0.join("a.png");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures");
         fs::copy(fixture.join("mock-image.png"), &path).unwrap();
+        let raw = directory.0.join("b.arw");
+        let (preview, thumbnail) = (raw_files::jpeg(600, 400), raw_files::jpeg(160, 120));
+        fs::write(&raw, raw_files::arw(8, &preview, &thumbnail)).unwrap();
         let folder = directory.0.join("previews");
         let session = || Cache::open(folder.clone(), REPRESENTATION, CACHE_LIMITS);
 
@@ -429,6 +438,20 @@ mod tests {
             assert!((pixels..pixels * 2.5).contains(&side.into()), "{side}");
         }
         assert_eq!(cache.stats().written, 0);
+
+        // The preview in a RAW file is stored in the same way.
+        let kept = directory.0.join("raw previews");
+        let session = || Cache::open(kept.clone(), REPRESENTATION, CACHE_LIMITS);
+        let raw_cache = session();
+        let (work, first_raw) = show(&raw, &raw_cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(512)]);
+        let size = first_raw.size(0);
+        assert_eq!((size.width.0, size.height.0), (341, 512));
+        written(&raw_cache, 2);
+        drop(raw_cache);
+        let (work, again) = show(&raw, &session(), 500.0);
+        assert_eq!(work, [Work::Probe, Work::Load(512)]);
+        assert_eq!(bytes(&again), bytes(&first_raw));
 
         // Damaged entries cost a decode and are replaced.
         for entry in fs::read_dir(&folder).unwrap() {
