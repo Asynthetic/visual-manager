@@ -538,6 +538,21 @@ fn a_recording_that_ends_in_zeros_or_within_a_frame_plays_to_its_end() {
 }
 
 #[test]
+fn a_film_with_less_than_its_index_says_plays_and_is_damaged() {
+    let whole = fs::read(fixture("count-h264-1080p30.mp4")).unwrap();
+    // The index is in front.
+    let copy = Copy::with("half.mp4", &whole[..whole.len() / 2]);
+    let mut player = start(&copy.0, Options::default());
+    let start = Instant::now();
+    let frames = play_through(&mut player, start);
+    assert!((10..50).contains(&frames.len()), "{}", frames.len());
+    assert_eq!(player.failure(), Some(MediaError::Corrupt));
+    player.seek(200 * MS);
+    assert_eq!(player.failure(), None);
+    assert!(near(first(&mut player, start).time, 200));
+}
+
+#[test]
 fn damage_in_the_middle_shows_what_is_before_and_a_seek_goes_on() {
     let mut bytes = fs::read(fixture("h264.mkv")).unwrap();
     // No element starts like this.

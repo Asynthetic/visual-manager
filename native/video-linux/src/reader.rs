@@ -29,7 +29,7 @@ use visual_manager_core::{cache::Picture, geometry::Turn};
 
 use crate::{
     Film, MediaError, Probe,
-    ffi::{Cut, Frame, Handle, Packet, Place},
+    ffi::{Cut, Demuxer, Frame, Handle, Packet, Place},
     media,
     player::Source,
     poster::Finisher,
@@ -276,6 +276,12 @@ impl Source for Reader {
                     self.failures = 0;
                     self.handle()?.send(false)?;
                     continue;
+                }
+                // The index of an MP4 file says that there is another frame, so the file
+                // was cut short. A Matroska file that ends like this is an unfinished
+                // recording, of which nothing else is missing.
+                Ok(None) if self.failures > 0 && self.film.demuxer == Demuxer::Movie => {
+                    self.failure = Some(MediaError::Corrupt);
                 }
                 Ok(None) => {}
                 Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
