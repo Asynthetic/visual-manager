@@ -185,7 +185,10 @@ impl Reader {
             // an earlier keyframe does as well.
             let late = first.time_ns.saturating_sub(target);
             let before = first.order_ns.min(time);
-            time = time.saturating_sub(late.max(0)).min(before) - step;
+            time = time
+                .saturating_sub(late.max(0))
+                .min(before)
+                .saturating_sub(step);
             step *= 4;
             if late <= 0 && !first.is_hidden {
                 let is_last = first.time_ns <= self.first_ns || step == STEP_END_NS;

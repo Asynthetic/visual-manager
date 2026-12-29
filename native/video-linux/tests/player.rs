@@ -555,6 +555,25 @@ fn a_film_with_less_than_its_index_says_plays_and_is_damaged() {
     assert!(near(first(&mut player, start).time, 200));
 }
 
+/// Development builds check for overflow, and the player could not be used again.
+#[test]
+fn times_that_no_clock_has_do_not_end_the_player() {
+    let mut bytes = fs::read(fixture("fragmented.mp4")).unwrap();
+    let starts = bytes.windows(4).enumerate();
+    let mut starts = starts.filter(|(_, kind)| kind == b"tfdt");
+    // Where the second part begins, behind the version.
+    let at = starts.nth(1).unwrap().0 + 8;
+    bytes[at..at + 8].copy_from_slice(&(i64::MIN / 2).to_be_bytes());
+    let copy = Copy::with("times.mp4", &bytes);
+    let mut player = start(&copy.0, Options::default());
+    let now = Instant::now();
+    first(&mut player, now);
+    player.seek(1_000 * MS);
+    wait("an answer", || player.queued() > 0 || player.has_ended());
+    player.seek(200 * MS);
+    assert!(near(first(&mut player, now).time, 166));
+}
+
 #[test]
 fn damage_in_the_middle_shows_what_is_before_and_a_seek_goes_on() {
     let mut bytes = fs::read(fixture("h264.mkv")).unwrap();
