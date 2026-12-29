@@ -548,11 +548,41 @@ impl Workspace {
         for (asset, revision) in agreed {
             self.see(asset, Some(revision));
         }
+        for (asset, found) in self.take_renamed() {
+            let locator = self.catalog.get(asset).expect("known").locator.clone();
+            self.note(Finding::Renamed(asset, locator, found), &mut applied);
+        }
         let strangers = std::mem::take(&mut self.strangers);
         self.admit(strangers, &mut applied);
         self.exchanged = 0;
         self.history.record_permanent();
         applied
+    }
+
+    /// Takes those of the new files that were held back which are missing ones under
+    /// another name. The survey does not look for them on a disk in doubt. As there, all
+    /// three values have to be the same, and the match the only one on both sides.
+    fn take_renamed(&mut self) -> Vec<(AssetId, Observation)> {
+        let mut candidates: HashMap<Revision, (Vec<AssetId>, usize)> = HashMap::new();
+        for ((asset, _), record) in self.catalog.iter().zip(&self.records) {
+            let is_missing = record.presence == Presence::Absent(Absence::Missing);
+            if let Some(revision) = record.revision.filter(|it| is_missing && it.file.is_some()) {
+                candidates.entry(revision).or_default().0.push(asset);
+            }
+        }
+        for revision in self.strangers.iter().filter_map(|new| new.revision) {
+            if let Some((_, count)) = candidates.get_mut(&revision) {
+                *count += 1;
+            }
+        }
+        let asset = |new: &Observation| match candidates.get(&new.revision?)? {
+            (assets, 1) if assets.len() == 1 => Some(assets[0]),
+            _ => None,
+        };
+        let renamed = self.strangers.extract_if(.., |new| asset(new).is_some());
+        let renamed: Vec<_> = renamed.collect();
+        let pair = |new: Observation| Some((asset(&new)?, new));
+        renamed.into_iter().filter_map(pair).collect()
     }
 
     /// Appends one object per newly observed locator, and takes note of what a
