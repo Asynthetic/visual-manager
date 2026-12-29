@@ -393,7 +393,7 @@ GPUI draws surfaces only on Apple systems. So every frame is a new image, which 
 | Reading | 64 MiB to open a film, 512 MiB for a jump, 256 MiB up to the next frame |
 
 - **Early frames.** A frame is due 8 ms before its time. The times of a video with 60 frames per second lie exactly on the refreshes of a display with 60 Hz, and the smallest jitter would drop one.
-- **Changes.** A file that is replaced, edited or removed stops its video within about a second, also during a pause, and the bar says **changed on disk**. An MP4 file that is shorter than its index says plays to that place and is **damaged** then.
+- **Changes.** A file that is replaced or edited stops its video within about a second, also during a pause, and the bar says **changed on disk**. A removed one stops as well, is **missing** and has no bar. A renamed one is found again and plays with the next **K**. Until then, the status bar calls it **changed on disk** or **unavailable**, whichever was noticed first. An MP4 file that is shorter than its index says plays to that place and is **damaged** then.
 - **Memory after closing.** glibc keeps freed frames, so the thread of a closed player has them returned to the system. Opening and closing a video 24 times left the process about 50 MiB larger than before, and it stopped growing.
 - **Jumps** decode everything from the keyframe before. With a keyframe every 250 frames in 1080p60, that took up to 165 ms for H.264 and 379 ms for HEVC (p95), and a second for HEVC in 4K. In a film without an index, a jump over more than 512 MiB fails.
 - **HDR** (PQ and HLG) has no still frame, so it does not play either.
