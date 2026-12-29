@@ -1313,20 +1313,40 @@ impl WorkspaceView {
 fn describe(doubts: &Doubts) -> (String, String, &'static str) {
     let place = doubts.place.display();
     if doubts.files == 0 {
+        let (question, fact) = if doubts.is_all_new {
+            let question = format!("None of the saved files are in {place}");
+            let fact = format!("It has {}.", plural(doubts.new, "other file"));
+            (question, fact)
+        } else {
+            let (new, verb) = match doubts.new {
+                1 => ("1 new file is".into(), "It is"),
+                count => (format!("{count} new files are"), "They are"),
+            };
+            let others = if doubts.is_split {
+                " and in other places"
+            } else {
+                ""
+            };
+            let question = format!("{new} on a disk without any of the saved ones");
+            (question, format!("{verb} in {place}{others}."))
+        };
         let detail = format!(
-            "It has {}. Another disk may be connected there. If you do not add them, the \
-             canvas stays as it was saved.",
-            plural(doubts.new, "other file")
+            "{fact} Another disk may be connected there. If you do not add them, the \
+             canvas stays as it was saved."
         );
-        let question = format!("None of the saved files are in {place}");
         return (question, detail, "Add Them");
     }
     let question = match doubts.files {
         1 => "1 file is not the one that was saved".into(),
         count => format!("{count} files are not the ones that were saved"),
     };
+    let verb = if doubts.is_split {
+        "and other places have"
+    } else {
+        "has"
+    };
     let mut detail = format!(
-        "{place} has files with the same names but other contents, sizes or times. Another \
+        "{place} {verb} files with the same names but other contents, sizes or times. Another \
          disk may be connected there, or another program has changed them. If you do not use \
          them, the canvas keeps their places, and what is saved about the files stays as it \
          was."
@@ -2209,6 +2229,34 @@ mod tests {
         answer("Add Them", cx);
         assert_eq!(tiles(&view, cx), 8);
         assert!(edited(&view, cx));
+    }
+
+    #[test]
+    fn the_question_about_other_files_says_no_more_than_is_known() {
+        let doubts = |files, new, is_split, is_all_new| Doubts {
+            files,
+            new,
+            place: "/card".into(),
+            is_split,
+            is_all_new,
+        };
+        let says = |doubts, question: &str, detail: &str| {
+            let (asked, details, _) = describe(&doubts);
+            assert_eq!(asked, question);
+            assert!(details.starts_with(detail), "{details}");
+        };
+        let held = "21 files are not the ones that were saved";
+        says(doubts(21, 0, false, false), held, "/card has files with");
+        let everywhere = "/card and other places have files with";
+        says(doubts(21, 0, true, false), held, everywhere);
+        let none = "None of the saved files are in /card";
+        says(doubts(0, 5, false, true), none, "It has 5 other files. ");
+        let some = "5 new files are on a disk without any of the saved ones";
+        says(doubts(0, 5, false, false), some, "They are in /card. ");
+        let everywhere = "They are in /card and in other places. ";
+        says(doubts(0, 5, true, false), some, everywhere);
+        let one = "1 new file is on a disk without any of the saved ones";
+        says(doubts(0, 1, false, false), one, "It is in /card. ");
     }
 
     #[gpui::test]

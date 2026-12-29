@@ -11,11 +11,11 @@ use std::{
 
 use visual_manager_core::{
     canvas::Canvas,
-    discovery::{Discovery, Limits, Poll},
+    discovery::{Batch, Discovery, Limits, Poll, Progress, ScanEnd},
     document::{self, Document},
     evidence,
     geometry::Turn,
-    identity::{AssetId, Locator},
+    identity::{AssetId, FileKey, Locator, Observation},
     scene::Selection,
     survey::{self, Absence, Finding, Scope},
     workspace::{Applied, Doubts, Ingestion, Presence, Workspace},
@@ -217,6 +217,8 @@ fn a_card_with_equal_names_sizes_and_times_is_held() {
             files: COUNT,
             new: 0,
             place: folder.card(),
+            is_split: false,
+            is_all_new: false,
         };
         assert_eq!(workspace.doubts(), Some(doubts));
     }
@@ -295,6 +297,8 @@ fn a_card_with_other_names_adds_nothing_until_the_user_agrees() {
         files: 0,
         new: 59,
         place: folder.card(),
+        is_split: false,
+        is_all_new: true,
     };
     assert_eq!(workspace.doubts(), Some(doubts));
     assert_eq!(snapshot(&workspace).assets, document.assets);
@@ -773,6 +777,78 @@ fn new_files_need_no_question_because_one_or_two_photos_changed_or_went() {
     photo(&folder.card(), 100, 1, 0);
     let (workspace, applied) = reopen(&document);
     assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+}
+
+/// What [`Workspace::doubts`] says if a survey finds nothing but these files, which
+/// need not exist: known ones that are held, others that fit and strangers, each with
+/// its folder and disk.
+fn doubts_of(held: &[(&str, u64)], fitting: &[(&str, u64)], new: &[(&str, u64)]) -> Doubts {
+    let mut discovery = Discovery::default();
+    let mut workspace = Workspace::default();
+    let generation = discovery.start("/none".into(), LIMITS).unwrap();
+    discovery.stop();
+    workspace.begin(generation, "/none".into());
+    let mut next = 0;
+    let mut files = |places: &[(&str, u64)]| -> Vec<_> {
+        let file = |&(folder, volume): &(&str, u64)| {
+            next += 1;
+            Observation {
+                locator: Locator::new(path(Path::new(folder), next)),
+                file_key: Some(FileKey {
+                    volume,
+                    file: next as u64,
+                }),
+                revision: None,
+            }
+        };
+        places.iter().map(file).collect()
+    };
+    let (held, fitting, new) = (files(held), files(fitting), files(new));
+    let batch = |observations, findings, end| Batch {
+        generation,
+        observations,
+        progress: Progress::default(),
+        findings,
+        volumes: Vec::new(),
+        flushed_at: Instant::now(),
+        end,
+    };
+    let known = held.iter().chain(&fitting).cloned().collect();
+    let ids = workspace.apply(batch(known, Vec::new(), None)).unwrap();
+    let doubtful = ids.added.into_iter().zip(held);
+    let doubtful = doubtful.map(|(id, found)| Finding::Doubtful(id, found));
+    let findings = doubtful.chain(new.into_iter().map(Finding::Stranger));
+    let end = Some(ScanEnd::Exhausted);
+    workspace.apply(batch(Vec::new(), findings.collect(), end));
+    workspace.doubts().unwrap()
+}
+
+#[test]
+fn doubts_name_the_disk_that_holds_the_most_and_say_if_there_are_others() {
+    let place = |doubts: Doubts| (doubts.place, doubts.is_split, doubts.is_all_new);
+    let (one, two) = (("/none/one", 7), ("/none/two", 3));
+    let named = |name: &str, is_split| (PathBuf::from(name), is_split, false);
+    let found = doubts_of(&[two, one, one], &[], &[]);
+    assert_eq!(place(found), named("/none/one", true));
+    let found = doubts_of(&[one, two, two], &[], &[]);
+    assert_eq!(place(found), named("/none/two", true));
+    // New files elsewhere do not matter as long as known ones are held.
+    let found = doubts_of(&[one], &[two], &[two, two]);
+    assert_eq!(place(found), named("/none/one", false));
+}
+
+/// A disk inside the folder, for example. The rest of the folder is as it was.
+#[test]
+fn new_files_on_a_disk_of_their_own_are_not_said_to_be_all_there_is() {
+    let place = |doubts: Doubts| (doubts.place, doubts.is_split, doubts.is_all_new);
+    let (one, two) = (("/none/one", 7), ("/none/two", 3));
+    let found = doubts_of(&[], &[("/none", 1)], &[one, one]);
+    assert_eq!(place(found), ("/none/one".into(), false, false));
+    let found = doubts_of(&[], &[("/none", 1)], &[two, one, one]);
+    assert_eq!(place(found), ("/none/one".into(), true, false));
+    // Then the folder says it all. What is found outside of it does not count.
+    let found = doubts_of(&[], &[("/other", 1)], &[two, one]);
+    assert_eq!(place(found), ("/none".into(), false, true));
 }
 
 /// Only the right ones are offered once one of them was located.

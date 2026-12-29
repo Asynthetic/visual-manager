@@ -7,7 +7,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use crate::{
@@ -112,8 +112,25 @@ pub struct Doubts {
     pub files: usize,
     /// New files on such a disk.
     pub new: usize,
-    /// A folder that shows which disk is meant.
+    /// A folder that shows which disk is meant: the one that holds the most of the
+    /// known files, or of the new ones if there are no others.
     pub place: PathBuf,
+    /// Other disks hold some of them, too.
+    pub is_split: bool,
+    /// Nothing that was saved is in the folder that was opened, which is `place` then.
+    pub is_all_new: bool,
+}
+
+/// A folder on the disk that holds the most of these files, and whether there are others.
+fn main_folder<'a>(files: impl Iterator<Item = &'a Observation>) -> Option<(&'a Path, bool)> {
+    let mut disks: BTreeMap<_, (usize, &Observation)> = BTreeMap::new();
+    for file in files {
+        let volume = file.file_key.map(|key| key.volume);
+        disks.entry(volume).or_insert((0, file)).0 += 1;
+    }
+    let is_split = disks.len() > 1;
+    let (_, first) = disks.into_values().max_by_key(|(count, _)| *count)?;
+    Some((first.locator.as_path().parent()?, is_split))
 }
 
 /// The scene, the assets placed in it and the discovery that feeds them.
@@ -419,7 +436,7 @@ impl Workspace {
     }
 
     /// Files that were held back and that the user has not pointed elsewhere since.
-    fn doubtful(&self) -> impl Iterator<Item = &(AssetId, Observation)> {
+    fn doubtful(&self) -> impl Iterator<Item = &(AssetId, Observation)> + Clone {
         let held = Some(Presence::Absent(Absence::Replaced));
         let is_held = move |it: &&(AssetId, Observation)| self.presence(it.0) == held;
         self.doubtful.iter().filter(is_held)
@@ -429,15 +446,29 @@ impl Workspace {
     /// then, what was saved about the files stays as it is, whatever is saved
     /// meanwhile.
     pub fn doubts(&self) -> Option<Doubts> {
-        let first = self.doubtful().next().map(|(_, found)| &found.locator);
-        let folder = first.and_then(|locator| locator.as_path().parent());
+        let held = self.doubtful().map(|(_, found)| found);
+        let (files, new) = (held.clone().count(), self.strangers.len());
+        let (place, is_split) = match files {
+            0 => main_folder(self.strangers.iter()),
+            _ => main_folder(held),
+        }?;
         let root = self.root.as_ref().map(|root| root.path.as_path());
-        let doubts = Doubts {
-            files: self.doubtful().count(),
-            new: self.strangers.len(),
-            place: folder.or(root).map(Into::into).unwrap_or_default(),
-        };
-        (doubts.files + doubts.new > 0).then_some(doubts)
+        let root = root.filter(|root| files == 0 && !self.has_files_in(root));
+        Some(Doubts {
+            files,
+            new,
+            place: root.unwrap_or(place).into(),
+            is_split: is_split && root.is_none(),
+            is_all_new: root.is_some(),
+        })
+    }
+
+    /// Whether a known file was found in a folder.
+    fn has_files_in(&self, folder: &Path) -> bool {
+        let mut assets = self.catalog.iter().zip(&self.records);
+        assets.any(|((_, asset), record)| {
+            record.presence == Presence::Found && asset.locator.as_path().starts_with(folder)
+        })
     }
 
     /// Takes the files of [`Self::doubts`] for the right ones from now on, and their
