@@ -1473,7 +1473,9 @@ fn files_that_go_while_they_are_listed_do_not_vouch_for_their_disk() {
         let delete = || {
             calls.set(calls.get() + 1);
             if calls.get() == moment {
-                CARD.map(|name| fs::remove_file(root.join(name)).unwrap());
+                for name in CARD {
+                    fs::remove_file(root.join(name)).unwrap();
+                }
             }
             false
         };
