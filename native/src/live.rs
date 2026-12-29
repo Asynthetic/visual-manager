@@ -133,9 +133,8 @@ impl WorkspaceView {
                     break;
                 };
                 if seen.pass.everything {
-                    // A folder in which much happens must not keep the disk busy.
                     let after = executor.now();
-                    hints.rest(after + 4 * (after - now));
+                    hints.rest(after - now, after);
                 }
                 let mut reconcile = |view: &mut Self, cx: &mut Context<Self>| {
                     let begun = Instant::now();

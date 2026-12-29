@@ -154,9 +154,11 @@ impl Hints {
         }
     }
 
-    /// Gives out nothing until then, because the last pass was a long one.
-    pub fn rest(&mut self, until: Instant) {
-        self.rest = Some(until);
+    /// Gives out nothing for a while, because the last pass has taken this long: a folder
+    /// in which much happens must not keep the disk busy. No longer than a single name may
+    /// have to wait, or a disk that was slow once would hide all changes.
+    pub fn rest(&mut self, took: Duration, now: Instant) {
+        self.rest = Some(now + took.saturating_mul(4).min(LONGEST_PAUSE));
     }
 
     /// What is due, if anything is.
@@ -713,11 +715,21 @@ mod tests {
     #[test]
     fn a_pass_makes_room_for_others() {
         let (mut hints, now) = (Hints::default(), Instant::now());
-        hints.rest(now + ms(3_000));
+        hints.rest(ms(750), now);
         hints.file("/a".into(), now);
         hints.everything(now);
         assert_eq!(hints.take(now + ms(2_999)), None);
         assert!(hints.take(now + ms(3_000)).is_some());
+    }
+
+    /// A disk that is slow once must not hide changes for minutes.
+    #[test]
+    fn a_pass_that_took_minutes_is_no_reason_to_rest_for_longer_than_any_name() {
+        let (mut hints, now) = (Hints::default(), Instant::now());
+        hints.rest(Duration::from_secs(300), now);
+        hints.file("/a".into(), now);
+        assert_eq!(hints.take(now + LONGEST_PAUSE - ms(1)), None);
+        assert!(hints.take(now + LONGEST_PAUSE).is_some());
     }
 
     #[test]
