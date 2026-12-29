@@ -70,8 +70,9 @@ pub struct Probe {
     pub format: Format,
     /// The encoding has an alpha channel, which may still be opaque throughout.
     pub has_alpha: bool,
-    /// An interlaced PNG or a progressive JPEG, which has to be in memory as a
-    /// whole while it is decoded. For a RAW file, any of its previews.
+    /// An interlaced PNG, or a JPEG that is progressive or has its colors in scans of
+    /// their own. Either has to be in memory as a whole while it is decoded. For a RAW
+    /// file, any of its previews.
     pub interlaced: bool,
     /// The largest preview in a RAW file.
     pub embedded: Option<Embedded>,
@@ -151,7 +152,7 @@ fn probe_open(
             height,
             format: Format::Raw,
             has_alpha: false,
-            interlaced: raw.previews.iter().any(|preview| preview.progressive),
+            interlaced: raw.previews.iter().any(|preview| preview.kept_whole),
             embedded: Some(Embedded {
                 side: largest.side(),
                 bytes: raw.encoded_bytes(),
@@ -167,7 +168,7 @@ fn probe_open(
         format: header.format(),
         has_alpha: matches!(&header, Header::Png(png) if png.has_alpha),
         interlaced: match &header {
-            Header::Jpeg(jpeg) => jpeg.progressive,
+            Header::Jpeg(jpeg) => jpeg.kept_whole,
             Header::Png(png) => png.interlaced,
         },
         embedded: None,
@@ -289,7 +290,7 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let work = match probe.format {
         Format::Jpeg | Format::Raw => {
             let by = jpeg::reduction(longest, side);
-            // A progressive file keeps two bytes per coefficient of all scans.
+            // Two bytes for each of them, and up to three for each pixel.
             let coefficients = if probe.interlaced { 6 * pixels } else { 0 };
             coefficients + 4 * pixels / square(by) + 4 * result
         }
@@ -415,8 +416,8 @@ fn picture(
     proceed: impl Fn() -> Result<(), MediaError>,
 ) -> Result<Decoded, MediaError> {
     let header = Header::new(&bytes)?;
-    // The memory was estimated for what was found.
-    if preview.is_some_and(|preview| !header.is_of(&preview)) {
+    // The memory was estimated for what was found, and may not be more than that.
+    if preview.is_some_and(|preview| !header.fits(&preview)) {
         return Err(MediaError::Corrupt);
     }
     let size = fit(header.size(), max_pixel);
@@ -485,10 +486,11 @@ impl Header {
         }
     }
 
-    /// Whether the picture is as it was when somebody looked for previews.
-    fn is_of(&self, preview: &Preview) -> bool {
-        let progressive = matches!(self, Self::Jpeg(jpeg) if jpeg.progressive);
-        self.size() == (preview.width, preview.height) && progressive == preview.progressive
+    /// Whether the picture has the size that was found when somebody looked for
+    /// previews, and takes no more memory than was expected then.
+    fn fits(&self, preview: &Preview) -> bool {
+        let kept_whole = matches!(self, Self::Jpeg(jpeg) if jpeg.kept_whole);
+        self.size() == (preview.width, preview.height) && (preview.kept_whole || !kept_whole)
     }
 
     fn orientation(&self) -> Orientation {

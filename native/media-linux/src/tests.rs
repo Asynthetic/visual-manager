@@ -101,6 +101,7 @@ fn cancelling_stops_at_the_next_stage() {
 #[test]
 fn a_preview_that_is_not_what_was_found_is_not_decoded() {
     let bytes = raw_files::jpeg(300, 200);
+    let in_scans = raw_files::in_scans(&bytes);
     let found = Preview {
         offset: 0,
         length: bytes.len() as u64,
@@ -108,26 +109,29 @@ fn a_preview_that_is_not_what_was_found_is_not_decoded() {
         height: 200,
         adobe_rgb: false,
         prophoto_rgb: false,
-        progressive: false,
+        kept_whole: false,
     };
-    let decode = |preview| picture(bytes.clone(), 64, Some(preview), || Ok(()));
-    assert!(decode(found).is_ok());
+    let kept_whole = Preview {
+        kept_whole: true,
+        ..found
+    };
+    let decode = |bytes: &[u8], preview| picture(bytes.to_vec(), 64, Some(preview), || Ok(()));
+    assert!(decode(&bytes, found).is_ok());
+    assert!(decode(&in_scans, kept_whole).is_ok());
+    // It takes less than was expected.
+    assert!(decode(&bytes, kept_whole).is_ok());
     // The estimate of the memory for it would be wrong.
-    for other in [
-        Preview {
-            width: 301,
-            ..found
-        },
-        Preview {
-            height: 199,
-            ..found
-        },
-        Preview {
-            progressive: true,
-            ..found
-        },
-    ] {
-        assert_eq!(decode(other).err(), Some(MediaError::Corrupt), "{other:?}");
+    let wider = Preview {
+        width: 301,
+        ..found
+    };
+    let lower = Preview {
+        height: 199,
+        ..found
+    };
+    for (bytes, other) in [(&bytes, wider), (&bytes, lower), (&in_scans, found)] {
+        let error = decode(bytes, other).err();
+        assert_eq!(error, Some(MediaError::Corrupt), "{other:?}");
     }
 }
 

@@ -59,8 +59,9 @@ pub struct Preview {
     /// The file says that they are ProPhoto RGB. They are shown as sRGB all the same,
     /// so whoever names their colors has to say so.
     pub prophoto_rgb: bool,
-    /// It has to be in memory as a whole while it is decoded.
-    pub progressive: bool,
+    /// A decoder keeps all of it in memory, because no scan completes any part of it:
+    /// it is progressive, or its first scan has only some of the components.
+    pub kept_whole: bool,
 }
 
 impl Preview {
@@ -361,7 +362,7 @@ fn preview(
         return Ok(None);
     }
     let (offset, length) = (u64::from(offset), u64::from(length));
-    let Some((width, height, progressive)) = jpeg_size(tiff, offset, length)? else {
+    let Some((width, height, kept_whole)) = jpeg_size(tiff, offset, length)? else {
         return Ok(None);
     };
     let fits = u64::from(width) * u64::from(height) <= MAX_SOURCE_PIXELS;
@@ -372,12 +373,12 @@ fn preview(
         height,
         adobe_rgb: color_space.map_or(shot_in_adobe_rgb, |space| space == 3),
         prophoto_rgb: color_space == Some(4),
-        progressive,
+        kept_whole,
     }))
 }
 
 /// The size of an 8-bit gray or color JPEG that the decoders accept, and whether it
-/// is progressive, or nothing for lossless RAW data and whatever else is there.
+/// is kept whole, or nothing for lossless RAW data and whatever else is there.
 fn jpeg_size(
     tiff: &mut Tiff,
     start: u64,
@@ -395,21 +396,36 @@ fn jpeg_size(
         return Ok(None);
     }
     let mut at = start + 2;
+    let mut frame = None;
     for _ in 0..MAX_SEGMENTS {
         if at + 10 > end {
             break;
         }
-        let bytes: [u8; 10] = tiff.bytes(at, 10)?.try_into().expect("ten bytes");
+        let bytes = match tiff.bytes(at, 10) {
+            // Enough was read of this file, but the size is known.
+            Err(MediaError::Corrupt) if frame.is_some() => break,
+            bytes => bytes?,
+        };
+        let bytes: [u8; 10] = bytes.try_into().expect("ten bytes");
         let pair = |index| u32::from(u16::from_be_bytes([bytes[index], bytes[index + 1]]));
         match bytes[..2] {
             [0xff, 0xff] => at += 1,
             // These have no length, so what follows is the next marker.
             [0xff, 0x01 | 0xd0..=0xd7] => at += 2,
-            [0xff, kind @ 0xc0..=0xc2] => {
+            [0xff, kind @ 0xc0..=0xc2] if frame.is_none() => {
                 let (height, width, components) = (pair(5), pair(7), bytes[9]);
                 let known = bytes[4] == 8 && matches!(components, 1 | 3);
-                let found = (width, height, kind == 0xc2);
-                return Ok((known && width > 0 && height > 0).then_some(found));
+                if !known || width == 0 || height == 0 {
+                    return Ok(None);
+                }
+                if kind == 0xc2 {
+                    return Ok(Some((width, height, true)));
+                }
+                frame = Some((width, height, components));
+                at += 2 + u64::from(pair(2));
+            }
+            [0xff, 0xda] if let Some((width, height, components)) = frame => {
+                return Ok(Some((width, height, bytes[4] < components)));
             }
             // Other encodings, pixels before a size, or no marker that belongs here.
             [0xff, 0x00 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xda] => break,
@@ -417,7 +433,8 @@ fn jpeg_size(
             _ => break,
         }
     }
-    Ok(None)
+    // Without a look at its first scan it may need the most.
+    Ok(frame.map(|(width, height, _)| (width, height, true)))
 }
 
 /// Whether the camera was set to Adobe RGB, which it records by the name of an
@@ -455,7 +472,7 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     use super::{
-        fixtures::{LONG, SHORT, Tiff as Builder, arw, dng, jpeg, misleading, sharing},
+        fixtures::{LONG, SHORT, Tiff as Builder, arw, dng, in_scans, jpeg, misleading, sharing},
         *,
     };
     use crate::tiff::MAX_TOTAL;
@@ -580,8 +597,31 @@ mod tests {
         let frame = small.windows(2).position(|at| at == [0xff, 0xc0]).unwrap();
         small[frame + 1] = 0xc2;
         let raw = find(&dng(1, &[&large, &small], 2)).unwrap().unwrap();
-        let progressive: Vec<_> = raw.previews.iter().map(|it| it.progressive).collect();
-        assert_eq!(progressive, [true, false]);
+        let whole: Vec<_> = raw.previews.iter().map(|it| it.kept_whole).collect();
+        assert_eq!(whole, [true, false]);
+    }
+
+    #[test]
+    fn a_preview_whose_first_scan_lacks_components_is_told_apart() {
+        let (large, small) = (jpeg(600, 400), in_scans(&jpeg(300, 200)));
+        let raw = find(&dng(1, &[&large, &small], 2)).unwrap().unwrap();
+        let whole: Vec<_> = raw.previews.iter().map(|it| it.kept_whole).collect();
+        assert_eq!(whole, [true, false]);
+    }
+
+    #[test]
+    fn a_preview_whose_scans_are_out_of_reach_counts_as_the_worst() {
+        let mut far = jpeg(600, 400);
+        let scan = far.windows(2).position(|at| at == [0xff, 0xda]).unwrap();
+        let filler = [&[0xff, 0xe3, 0xff, 0xff][..], &[0; 0xfffd]].concat();
+        far.splice(scan..scan, filler.repeat(70));
+        // Together they need more than may be read of one file.
+        let raw = find(&dng(1, &[&far, &far, &far], 2)).unwrap().unwrap();
+        assert_eq!(raw.previews.len(), 3);
+        for preview in &raw.previews {
+            assert_eq!((preview.width, preview.height), (600, 400));
+            assert!(preview.kept_whole);
+        }
     }
 
     #[test]

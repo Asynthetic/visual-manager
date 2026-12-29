@@ -206,6 +206,26 @@ pub fn jpeg(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
+/// Turns the gray JPEG from above into one in color, with a scan of its own for each
+/// component. A decoder can only put the pixels together after the last one.
+pub fn in_scans(gray: &[u8]) -> Vec<u8> {
+    let find = |marker| gray.windows(2).position(|at| at == [0xff, marker]).unwrap();
+    let (frame, tables, scan) = (find(0xc0), find(0xc4), find(0xda));
+    let mut bytes = gray[..frame].to_vec();
+    bytes.extend([0xff, 0xc0, 0, 17]);
+    bytes.extend(&gray[frame + 4..frame + 9]);
+    bytes.push(3);
+    bytes.extend([1, 2, 3].map(|component| [component, 0x11, 0]).concat());
+    bytes.extend(&gray[tables..scan]);
+    for component in [1, 2, 3] {
+        let start = bytes.len();
+        bytes.extend(&gray[scan..gray.len() - 2]);
+        bytes[start + 5] = component;
+    }
+    bytes.extend([0xff, 0xd9]);
+    bytes
+}
+
 /// Puts a marker without a length in front of everything else in a JPEG. Whoever
 /// takes the next marker for its length finds a size of 300 by 200 in the notes.
 pub fn misleading(jpeg: &[u8], marker: u8) -> Vec<u8> {

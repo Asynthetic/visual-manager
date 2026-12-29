@@ -374,6 +374,35 @@ fn a_progressive_raw_preview_counts_its_coefficients() {
 }
 
 #[test]
+fn a_jpeg_whose_first_scan_lacks_components_counts_its_coefficients() {
+    let directory = Directory::new();
+    let plain = raw::jpeg(600, 400);
+    let estimate = |name, bytes: Vec<u8>| {
+        let path = directory.file(name, bytes);
+        let pixels = decode(&path, 600).unwrap();
+        assert_corners(&pixels, [[128; 3]; 4]);
+        let probed = probe(&path).unwrap();
+        let encoded = probed.embedded.map(|embedded| embedded.bytes);
+        let rest = working_bytes(&probed, 600) - encoded.unwrap_or(probed.fingerprint.size);
+        (probed.interlaced, rest)
+    };
+    let files = |jpeg: Vec<u8>| {
+        [
+            ("a.arw", arw(1, &jpeg, &thumbnail())),
+            ("a.dng", dng(1, &[&jpeg], 2)),
+            ("a.jpg", jpeg),
+        ]
+    };
+    let scans = files(raw::in_scans(&plain));
+    for ((name, plain), (_, scans)) in files(plain).into_iter().zip(scans) {
+        let (is_whole, least) = estimate(name, plain);
+        assert!(!is_whole, "{name}");
+        let more = least + 6 * 600 * 400;
+        assert_eq!(estimate(name, scans), (true, more), "{name}");
+    }
+}
+
+#[test]
 fn a_raw_preview_is_decoded_at_the_size_that_its_probe_states() {
     let directory = Directory::new();
     let preview = raw::misleading(&jpeg(600, 400), 0x01);
