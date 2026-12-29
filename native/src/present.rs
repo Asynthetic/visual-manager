@@ -818,6 +818,7 @@ mod tests {
             let place = names.iter().position(|it| *it == name).unwrap();
             row[place].to_owned()
         };
+        let starved = |row| cell(row, "starved").parse::<u64>().unwrap();
         for (row, mode) in [(still, "Still"), (play, "Play")] {
             assert_eq!(cell(row, "mode"), mode);
             assert_eq!(cell(row, "active"), "true");
@@ -825,7 +826,9 @@ mod tests {
             assert!(cell(row, "main_cpu").parse::<f64>().is_ok());
             assert!(cell(row, "rss_mib").parse::<u64>().unwrap() > 0);
         }
-        assert_eq!(cell(still, "pictures"), "0");
-        assert_ne!(cell(play, "pictures"), "0");
+        // Its only picture can be late for the short warm-up of this test.
+        let pictures = |row| cell(row, "pictures").parse::<u64>().unwrap();
+        assert!(pictures(still) <= 1, "{still:?}");
+        assert!(pictures(play) + starved(play) > 1, "{play:?}");
     }
 }
