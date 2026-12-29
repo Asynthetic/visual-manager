@@ -529,6 +529,7 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         self.input.read_from(stsd.body, &mut bytes)?;
         for (at, four) in (stsd.body..).zip(bytes.windows(4)) {
             if NAMES.iter().any(|name| four == *name) {
+                self.count()?;
                 track.hidden.push(at);
             }
         }
