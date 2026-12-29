@@ -2,17 +2,28 @@
 //! report is made up here, so nothing depends on when it does.
 
 use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use visual_manager_core::{
-    discovery::{Discovery, Limits, Poll},
+    canvas::Canvas,
+    discovery::{Discovery, Limits, Poll, ScanEnd},
+    document::Root,
+    geometry::Rect,
     identity::{AssetId, Locator},
-    workspace::{Applied, Ingestion, Workspace},
+    live::{self, Coverage, Hints, Pass, Question, Seen, Watcher},
+    scene::Selection,
+    survey::{self, Absence},
+    workspace::{Applied, Filter, Ingestion, Presence, Workspace},
 };
 
 const LIMITS: Limits = Limits {
@@ -95,6 +106,9 @@ fn survey(workspace: &mut Workspace) -> Applied {
     let root = workspace.root().filter(|root| root.scan);
     let root = root.map(|root| root.path.clone());
     let volumes = workspace.volumes().to_vec();
+    // As in the app, where one discovery does it all, it is not the first.
+    let first = discovery.survey(None, LIMITS, Vec::new(), Vec::new());
+    first.unwrap();
     let generation = discovery.survey(root, LIMITS, workspace.known(), volumes);
     workspace.resume(generation.unwrap());
     finish(&mut discovery, workspace)
@@ -103,6 +117,92 @@ fn survey(workspace: &mut Workspace) -> Applied {
 fn asset(workspace: &Workspace, path: &Path) -> AssetId {
     let id = workspace.catalog().id(&Locator::new(path.into()));
     id.unwrap_or_else(|| panic!("{} is not known", path.display()))
+}
+
+/// Everything that is reported at once, when it is due.
+fn reported(files: &[PathBuf], folders: &[PathBuf]) -> Pass {
+    let (mut hints, now) = (Hints::default(), Instant::now());
+    for file in files {
+        hints.file(file.clone(), now);
+    }
+    for folder in folders {
+        hints.folder(folder.clone(), now);
+    }
+    due(&mut hints)
+}
+
+fn due(hints: &mut Hints) -> Pass {
+    let later = Instant::now() + Duration::from_secs(3600);
+    hints.take(later).expect("something was reported")
+}
+
+/// Asks about a pass, for files that count as finished at once.
+fn ask(workspace: &Workspace, pass: Pass) -> Option<Question> {
+    let mut question = workspace.question(pass, LIMITS)?;
+    question.calm = Duration::ZERO;
+    Some(question)
+}
+
+fn look(question: Question) -> Seen {
+    live::look(question, None, || false).expect("nobody cancels")
+}
+
+/// Takes over what was seen, a little at a time.
+fn reconcile(workspace: &mut Workspace, seen: &mut Seen) -> Applied {
+    let mut all = Applied::default();
+    while let Some(applied) = workspace.reconcile(seen, 2) {
+        all.added.extend(applied.added);
+        all.changed.extend(applied.changed);
+    }
+    assert!(seen.is_done());
+    all
+}
+
+/// Looks at what was reported, as the app does.
+fn follow(workspace: &mut Workspace, pass: Pass) -> Applied {
+    let Some(question) = ask(workspace, pass) else {
+        return Applied::default();
+    };
+    reconcile(workspace, &mut look(question))
+}
+
+fn files(folder: &Folder, names: &[&str]) -> Pass {
+    let paths: Vec<_> = names.iter().map(|name| folder.at(name)).collect();
+    reported(&paths, &[])
+}
+
+fn folders(folder: &Folder, names: &[&str]) -> Pass {
+    let paths: Vec<_> = names.iter().map(|name| folder.at(name)).collect();
+    reported(&[], &paths)
+}
+
+fn everything() -> Pass {
+    let mut hints = Hints::default();
+    hints.everything(Instant::now());
+    due(&mut hints)
+}
+
+/// The names of all files that are known, and whether they are there.
+fn known(workspace: &Workspace, folder: &Folder) -> Vec<(String, bool)> {
+    let assets = workspace.catalog().iter().map(|(id, asset)| {
+        let path = asset.locator.as_path();
+        let name = path.strip_prefix(folder.root()).unwrap_or(path);
+        let is_there = workspace.presence(id) == Some(Presence::Found);
+        (name.to_str().unwrap().into(), is_there)
+    });
+    assets.collect()
+}
+
+/// How many files and folders the status bar speaks of.
+fn counts(workspace: &Workspace) -> (usize, usize) {
+    match workspace.ingestion() {
+        Ingestion::Ended(progress, _) => (progress.files, progress.directories),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn is_found(names: &[&str]) -> Vec<(String, bool)> {
+    names.iter().map(|name| (name.to_string(), true)).collect()
 }
 
 /// Editors that write into the same file keep its number.
@@ -120,4 +220,496 @@ fn a_file_that_was_written_again_in_place_or_came_back_is_reported() {
     // Twice reported would be twice looked at.
     folder.rename("a", "z");
     assert_eq!(survey(&mut workspace).changed, [a]);
+}
+
+#[test]
+fn new_files_take_the_next_places_and_nothing_else_moves() {
+    let folder = Folder::new(&["a", "b", "sub/c"]);
+    let mut workspace = open(&folder.root());
+    let mut canvas = Canvas::default();
+    let first = workspace.scene().objects()[0].id;
+    canvas.select(Selection::from_iter([first]));
+    workspace.turn(&mut canvas, visual_manager_core::geometry::Turn::Right);
+    let looks = |workspace: &Workspace| {
+        let bounds = |count| -> Vec<Rect> {
+            let objects = workspace.scene().objects()[..count].iter();
+            objects.map(|object| object.bounds).collect()
+        };
+        (bounds(3), workspace.state(), workspace.can_undo())
+    };
+    let before = looks(&workspace);
+    for name in ["d", "sub/e", "f"] {
+        folder.write(name, name);
+    }
+    let applied = follow(&mut workspace, files(&folder, &["f", "sub/e", "d"]));
+    assert_eq!((applied.added.len(), applied.changed), (3, vec![]));
+    assert_eq!(looks(&workspace), before);
+    assert_eq!(
+        known(&workspace, &folder),
+        is_found(&["a", "b", "sub/c", "d", "f", "sub/e"])
+    );
+    assert_eq!(counts(&workspace), (6, 2));
+    let bounds: Vec<_> = (workspace.scene().objects().iter())
+        .map(|object| object.bounds)
+        .collect();
+    for (index, one) in bounds.iter().enumerate() {
+        let overlaps = |other: &Rect| one.intersects(*other);
+        assert!(!bounds[..index].iter().any(overlaps));
+    }
+    assert!(workspace.undo(&mut canvas));
+}
+
+#[test]
+fn replacing_a_file_atomically_keeps_its_object_and_shows_no_temporary_one() {
+    let folder = Folder::new(&["a.jpg", "b.jpg"]);
+    let mut workspace = open(&folder.root());
+    let a = asset(&workspace, &folder.at("a.jpg"));
+    let object = workspace.objects_of(a).next();
+    folder.write("a.jpg~tmp", "another picture");
+    folder.rename("a.jpg~tmp", "a.jpg");
+    let applied = follow(&mut workspace, files(&folder, &["a.jpg~tmp", "a.jpg"]));
+    assert_eq!((applied.added, applied.changed), (vec![], vec![a]));
+    assert_eq!(workspace.objects_of(a).next(), object);
+    assert_eq!(known(&workspace, &folder), is_found(&["a.jpg", "b.jpg"]));
+}
+
+/// The report may be about something that the previews have to know all the same.
+#[test]
+fn a_file_that_looks_as_before_is_named_and_nothing_else() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut workspace = open(&folder.root());
+    let question = ask(&workspace, files(&folder, &["a", "nothing"])).unwrap();
+    let mut seen = look(question);
+    assert_eq!(seen.named, [asset(&workspace, &folder.at("a"))]);
+    assert_eq!(workspace.reconcile(&mut seen, 10), None, "no news");
+    assert!(seen.is_done());
+}
+
+#[test]
+fn a_missing_file_keeps_its_place_and_comes_back() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut workspace = open(&folder.root());
+    let a = asset(&workspace, &folder.at("a"));
+    let object = workspace.objects_of(a).next();
+    folder.rename("a", "../away");
+    follow(&mut workspace, files(&folder, &["a"]));
+    let missing = Presence::Absent(Absence::Missing);
+    assert_eq!(workspace.presence(a), Some(missing));
+    assert_eq!(counts(&workspace), (1, 1));
+    folder.rename("../away", "a");
+    let applied = follow(&mut workspace, files(&folder, &["a"]));
+    assert_eq!((applied.added, applied.changed), (vec![], vec![a]));
+    assert_eq!(workspace.presence(a), Some(Presence::Found));
+    assert_eq!(workspace.objects_of(a).next(), object);
+    assert_eq!(counts(&workspace), (2, 1));
+}
+
+#[test]
+fn a_renamed_file_stays_the_same_whenever_its_names_are_looked_at() {
+    // Both at once, the old one first, and the new one first.
+    for order in [&[&["a", "z"][..]][..], &[&["a"], &["z"]], &[&["z"]]] {
+        let folder = Folder::new(&["a", "b"]);
+        let mut workspace = open(&folder.root());
+        let (a, state) = (asset(&workspace, &folder.at("a")), workspace.state());
+        folder.rename("a", "z");
+        let mut hints = Hints::default();
+        for names in order {
+            let question = ask(&workspace, files(&folder, names)).unwrap();
+            let mut seen = look(question);
+            reconcile(&mut workspace, &mut seen);
+            hints.again(seen.unfinished, Instant::now());
+        }
+        if order.len() == 1 && order[0].len() == 1 {
+            // Only the new name was reported yet, and the old one is not forgotten.
+            assert_eq!(workspace.catalog().len(), 2);
+            follow(&mut workspace, due(&mut hints));
+        }
+        assert_eq!(known(&workspace, &folder), is_found(&["z", "b"]));
+        assert_eq!(asset(&workspace, &folder.at("z")), a);
+        assert_eq!((workspace.state(), counts(&workspace)), (state, (2, 1)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn another_name_of_a_file_that_stays_is_a_new_file() {
+    let folder = Folder::new(&["a"]);
+    let mut workspace = open(&folder.root());
+    fs::hard_link(folder.at("a"), folder.at("z")).unwrap();
+    let mut seen = look(ask(&workspace, files(&folder, &["z"])).unwrap());
+    reconcile(&mut workspace, &mut seen);
+    let mut hints = Hints::default();
+    hints.again(seen.unfinished, Instant::now());
+    follow(&mut workspace, due(&mut hints));
+    assert_eq!(known(&workspace, &folder), is_found(&["a", "z"]));
+    assert_eq!(hints.take(Instant::now()), None);
+}
+
+/// Systems use the number of a deleted file again at once.
+#[test]
+fn a_new_file_with_the_number_of_a_deleted_one_is_no_rename() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut workspace = open(&folder.root());
+    let a = asset(&workspace, &folder.at("a"));
+    // The same file, but written again under its new name.
+    folder.rename("a", "z");
+    folder.write("z", "something else");
+    follow(&mut workspace, files(&folder, &["a", "z"]));
+    let missing = Presence::Absent(Absence::Missing);
+    assert_eq!(workspace.presence(a), Some(missing));
+    assert_ne!(asset(&workspace, &folder.at("z")), a);
+}
+
+#[test]
+fn an_object_that_was_removed_does_not_return_with_its_file() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut workspace = open(&folder.root());
+    let mut canvas = Canvas::default();
+    let first = workspace.scene().objects()[0].id;
+    canvas.select(Selection::from_iter([first]));
+    assert!(workspace.remove(&mut canvas));
+    folder.write("a", "edited");
+    follow(&mut workspace, files(&folder, &["a"]));
+    folder.rename("a", "z");
+    follow(&mut workspace, files(&folder, &["a", "z"]));
+    follow(&mut workspace, everything());
+    assert_eq!(workspace.scene().objects().len(), 1);
+    assert_eq!(known(&workspace, &folder), is_found(&["z", "b"]));
+}
+
+#[test]
+fn a_folder_that_moves_takes_its_files_along() {
+    let folder = Folder::new(&["a", "one/b", "one/two/c"]);
+    let mut workspace = open(&folder.root());
+    folder.rename("one", "other");
+    let applied = follow(&mut workspace, folders(&folder, &["one", "other"]));
+    assert_eq!((applied.added.len(), applied.changed.len()), (0, 2));
+    let expected = is_found(&["a", "other/b", "other/two/c"]);
+    assert_eq!(known(&workspace, &folder), expected);
+    // Out of the folder that is open, and back under another name.
+    folder.rename("other", "../other");
+    follow(&mut workspace, folders(&folder, &["other"]));
+    assert_eq!(counts(&workspace).0, 1);
+    folder.rename("../other", "back");
+    let applied = follow(&mut workspace, folders(&folder, &["back"]));
+    assert_eq!((applied.added.len(), applied.changed.len()), (0, 2));
+    let expected = is_found(&["a", "back/b", "back/two/c"]);
+    assert_eq!(known(&workspace, &folder), expected);
+    assert_eq!(counts(&workspace).0, 3);
+}
+
+/// A folder is read from where it is, however it was reported.
+#[test]
+fn only_what_is_within_reach_is_added() {
+    let folder = Folder::new(&["a"]);
+    let mut workspace = open(&folder.root());
+    for name in [
+        "1/2/3/4/in",
+        "1/2/3/4/5/out",
+        "._hidden/x",
+        "1/._hidden/x",
+        "1/._x",
+        "1/a.vmanager",
+    ] {
+        folder.write(name, name);
+    }
+    fs::write(folder.0.join("outside"), "").unwrap();
+    let mut hints = Hints::default();
+    let now = Instant::now();
+    for name in ["1/2/3/4/in", "1/2/3/4/5/out", "._hidden/x"] {
+        hints.file(folder.root().join(name), now);
+    }
+    hints.file(folder.0.join("outside"), now);
+    let applied = follow(&mut workspace, due(&mut hints));
+    assert_eq!(applied.added.len(), 1);
+    assert_eq!(known(&workspace, &folder), is_found(&["a", "1/2/3/4/in"]));
+
+    folder.write("1/2/3/4/new", "");
+    folder.write("1/2/3/4/5/new", "");
+    for names in [
+        &["1"][..],
+        &["1", "1/2/3"],
+        &["1/2/3/4"],
+        &["1/2/3/4/5"],
+        &["._hidden", "1/._hidden"],
+    ] {
+        let mut workspace = open(&folder.root());
+        folder.write("1/2/3/4/newer", "");
+        let applied = follow(&mut workspace, folders(&folder, names));
+        let expected = usize::from(!names[0].contains("hidden") && names != ["1/2/3/4/5"]);
+        assert_eq!(applied.added.len(), expected, "{names:?}");
+        fs::remove_file(folder.at("1/2/3/4/newer")).unwrap();
+    }
+}
+
+#[test]
+fn unknown_files_elsewhere_are_nobodys_business() {
+    let folder = Folder::new(&["a"]);
+    let workspace = open(&folder.root());
+    let pass = reported(&[folder.0.join("outside")], &[]);
+    assert!(ask(&workspace, pass).is_none());
+}
+
+/// The old app kept lists of files, not folders.
+#[test]
+fn a_workspace_that_does_not_scan_gains_no_files() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut document = open(&folder.root()).snapshot(Canvas::default().looks_at());
+    let root = Root {
+        path: folder.root(),
+        scan: false,
+    };
+    document.root = Some(root);
+    let mut workspace = Workspace::default();
+    workspace.restore(document);
+    survey(&mut workspace);
+    let a = asset(&workspace, &folder.at("a"));
+    folder.write("a", "edited");
+    folder.write("new", "");
+    let applied = follow(&mut workspace, files(&folder, &["a", "new"]));
+    assert_eq!((applied.added, applied.changed), (vec![], vec![a]));
+    follow(&mut workspace, reported(&[], &[folder.root()]));
+    follow(&mut workspace, everything());
+    assert_eq!(known(&workspace, &folder), is_found(&["a", "b"]));
+}
+
+/// Without a report that it is finished, nobody can know.
+#[test]
+fn a_file_that_is_being_written_is_held_back_but_not_for_good() {
+    let folder = Folder::new(&["a"]);
+    let mut workspace = open(&folder.root());
+    folder.write("new", "");
+    for pass in [
+        files(&folder, &["new"]),
+        reported(&[], &[folder.root()]),
+        everything(),
+    ] {
+        let (mut hints, mut pass) = (Hints::default(), pass);
+        for held in 0..5 {
+            let mut question = ask(&workspace, pass.clone()).unwrap();
+            question.calm = Duration::from_secs(3600);
+            let mut seen = look(question);
+            assert_eq!(reconcile(&mut workspace, &mut seen).added, []);
+            assert_eq!(seen.unfinished.len(), 1);
+            assert_eq!(seen.unfinished[0].holds, held + 1);
+            assert_eq!(counts(&workspace), (1, 1));
+            hints.again(seen.unfinished, Instant::now());
+            pass = due(&mut hints);
+        }
+        let mut question = ask(&workspace, pass).unwrap();
+        question.calm = Duration::from_secs(3600);
+        assert_eq!(look(question).unfinished, []);
+    }
+    let applied = follow(&mut workspace, files(&folder, &["new"]));
+    assert_eq!((applied.added.len(), counts(&workspace)), (1, (2, 1)));
+}
+
+#[test]
+fn a_root_that_goes_away_and_returns() {
+    let folder = Folder::new(&["a", "sub/b"]);
+    let mut workspace = open(&folder.root());
+    let before = known(&workspace, &folder);
+    fs::rename(folder.root(), folder.0.join("away")).unwrap();
+    follow(&mut workspace, everything());
+    let end = |workspace: &Workspace| match workspace.ingestion() {
+        Ingestion::Ended(_, end) => end.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(end(&workspace), ScanEnd::RootUnavailable(_)));
+    assert_eq!(workspace.absences()[&Absence::Missing], 2);
+    fs::rename(folder.0.join("away"), folder.root()).unwrap();
+    folder.write("c", "");
+    follow(&mut workspace, everything());
+    assert_eq!(end(&workspace), ScanEnd::Exhausted);
+    let now = known(&workspace, &folder);
+    assert_eq!((&now[..2], now.len()), (&before[..], 3));
+    assert_eq!(counts(&workspace), (3, 2));
+}
+
+#[test]
+fn what_was_seen_before_the_workspace_changed_is_not_taken_over() {
+    let folder = Folder::new(&["a", "b"]);
+    fs::write(folder.0.join("elsewhere"), "").unwrap();
+    let ways: [fn(&mut Workspace, &Folder); 3] = [
+        |workspace, _| drop(survey(workspace)),
+        |workspace, folder| {
+            let a = asset(workspace, &folder.at("a"));
+            let found = survey::look(&folder.0.join("elsewhere")).unwrap();
+            workspace.relink(a, found).unwrap();
+        },
+        |workspace, folder| workspace.move_root(folder.0.clone()),
+    ];
+    for (index, change) in ways.into_iter().enumerate() {
+        folder.write("new", "");
+        let mut workspace = open(&folder.root());
+        fs::remove_file(folder.at("new")).unwrap();
+        let pass = files(&folder, &["new"]);
+        let mut seen = look(ask(&workspace, pass.clone()).unwrap());
+        change(&mut workspace, &folder);
+        let before = workspace.absences();
+        assert_eq!(workspace.reconcile(&mut seen, 10), None, "{index}");
+        assert_eq!(workspace.absences(), before);
+        assert!(!seen.is_done());
+        assert_eq!(seen.pass, pass, "to be asked again");
+    }
+}
+
+#[test]
+fn a_live_change_is_not_counted_as_replaced_since_saving() {
+    let folder = Folder::new(&["a", "b", "c"]);
+    let mut workspace = open(&folder.root());
+    folder.write("a~", "longer than it was");
+    folder.rename("a~", "a");
+    survey(&mut workspace);
+    assert_eq!(workspace.exchanged(), 1);
+    folder.write("b~", "longer than it was");
+    folder.rename("b~", "b");
+    let applied = follow(&mut workspace, files(&folder, &["b"]));
+    assert_eq!(applied.changed.len(), 1);
+    assert_eq!(workspace.exchanged(), 1);
+}
+
+#[test]
+fn arrivals_stay_hidden_while_only_flagged_ones_are_shown() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut workspace = open(&folder.root());
+    let mut canvas = Canvas::default();
+    let first = workspace.scene().objects()[0].id;
+    canvas.select(Selection::from_iter([first]));
+    workspace.toggle_flag(&mut canvas);
+    workspace.show(&mut canvas, Filter::Flagged);
+    folder.write("c", "");
+    follow(&mut workspace, files(&folder, &["c"]));
+    assert_eq!(workspace.scene().objects().len(), 3);
+    assert_eq!(workspace.scene().shown().count(), 1);
+    workspace.show(&mut canvas, Filter::All);
+    assert_eq!(workspace.scene().shown().count(), 3);
+}
+
+#[test]
+fn room_for_new_files_is_limited() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut workspace = open(&folder.root());
+    for name in ["c", "d", "e"] {
+        folder.write(name, "");
+    }
+    let limits = Limits {
+        max_entries: 4,
+        ..LIMITS
+    };
+    let pass = files(&folder, &["c", "d", "e"]);
+    let mut question = workspace.question(pass, limits).unwrap();
+    question.calm = Duration::ZERO;
+    reconcile(&mut workspace, &mut look(question));
+    assert_eq!(known(&workspace, &folder), is_found(&["a", "b", "c", "d"]));
+}
+
+#[test]
+fn nothing_is_seen_once_nobody_waits_for_it() {
+    let folder = Folder::new(&["a", "sub/b"]);
+    let workspace = open(&folder.root());
+    for pass in [
+        files(&folder, &["new"]),
+        folders(&folder, &["sub"]),
+        everything(),
+    ] {
+        let question = ask(&workspace, pass).unwrap();
+        assert!(live::look(question, None, || true).is_none());
+    }
+}
+
+/// Remembers what it was asked to watch, and uses the last moment to change it.
+#[derive(Default)]
+struct Fake {
+    folders: Mutex<BTreeSet<PathBuf>>,
+    root: Mutex<Option<PathBuf>>,
+    files: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl Watcher for Fake {
+    fn watch(&self, folder: &Path) {
+        self.folders.lock().unwrap().insert(folder.into());
+        let _ = fs::write(folder.join("late"), "");
+    }
+
+    fn watch_root(&self, root: &Path) {
+        *self.root.lock().unwrap() = Some(root.into());
+    }
+
+    fn watch_files(&self, folder: &Path, names: &[&OsStr]) {
+        let paths = names.iter().map(|name| folder.join(name));
+        self.files.lock().unwrap().extend(paths);
+    }
+
+    fn collect(&self, _: &mut Hints, _: Instant) {}
+
+    fn coverage(&self) -> Coverage {
+        Coverage::Full
+    }
+
+    fn folders(&self) -> Option<usize> {
+        Some(self.folders.lock().unwrap().len())
+    }
+}
+
+#[test]
+fn every_folder_is_watched_before_it_is_read() {
+    let folder = Folder::new(&["a", "sub/b"]);
+    let watcher = Arc::new(Fake::default());
+    let (mut discovery, mut workspace) = (Discovery::default(), Workspace::default());
+    discovery.watch_with(Some(watcher.clone()));
+    let generation = discovery.start(folder.root(), LIMITS).unwrap();
+    workspace.begin(generation, folder.root());
+    finish(&mut discovery, &mut workspace);
+    let read = BTreeSet::from([folder.root(), folder.at("sub")]);
+    assert_eq!(*watcher.folders.lock().unwrap(), read);
+    assert_eq!(*watcher.root.lock().unwrap(), Some(folder.root()));
+    let found: BTreeSet<_> = known(&workspace, &folder).into_iter().collect();
+    let all = is_found(&["a", "late", "sub/b", "sub/late"]);
+    assert_eq!(found, BTreeSet::from_iter(all));
+
+    // Also one that arrives later, with others inside.
+    folder.write("new/deep/c", "");
+    let question = ask(&workspace, folders(&folder, &["new"])).unwrap();
+    let mut seen = live::look(question, Some(&*watcher), || false).unwrap();
+    assert_eq!(reconcile(&mut workspace, &mut seen).added.len(), 3);
+    assert!(
+        watcher
+            .folders
+            .lock()
+            .unwrap()
+            .contains(&folder.at("new/deep"))
+    );
+    assert_eq!(counts(&workspace), (7, 4));
+}
+
+#[test]
+fn known_files_outside_of_the_folder_are_watched_one_by_one() {
+    let folder = Folder::new(&["a", "b"]);
+    let mut workspace = open(&folder.root());
+    let elsewhere = folder.0.join("elsewhere");
+    fs::write(&elsewhere, "").unwrap();
+    let a = asset(&workspace, &folder.at("a"));
+    let found = survey::look(&elsewhere).unwrap();
+    workspace.relink(a, found).unwrap();
+
+    let watcher = Arc::new(Fake::default());
+    let mut discovery = Discovery::default();
+    discovery.watch_with(Some(watcher.clone()));
+    let (known, volumes) = (workspace.known(), workspace.volumes().to_vec());
+    let survey = discovery.survey(Some(folder.root()), LIMITS, known, volumes);
+    workspace.resume(survey.unwrap());
+    finish(&mut discovery, &mut workspace);
+    let outside = BTreeSet::from([elsewhere.clone()]);
+    assert_eq!(*watcher.files.lock().unwrap(), outside);
+
+    // The folder of the file may have been another one meanwhile.
+    watcher.files.lock().unwrap().clear();
+    let question = ask(&workspace, everything()).unwrap();
+    live::look(question, Some(&*watcher), || false).unwrap();
+    assert_eq!(*watcher.files.lock().unwrap(), outside);
+
+    fs::write(&elsewhere, "edited").unwrap();
+    let applied = follow(&mut workspace, reported(&[elsewhere], &[]));
+    assert_eq!(applied.changed, [a]);
 }

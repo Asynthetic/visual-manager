@@ -6,13 +6,18 @@
 //! quiet, and each is then looked at, in the same way as by a survey.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use crate::discovery::{is_bookkeeping, is_ours};
+use crate::{
+    discovery::{self, Generation, Limits, Progress, ScanEnd, is_bookkeeping, is_ours},
+    identity::{AssetId, Observation},
+    survey::{self, Absence, Finding, Known, Scope},
+    workspace::Presence,
+};
 
 /// Reports changes of folders. Its calls never wait for a change.
 pub trait Watcher: Send + Sync {
@@ -297,6 +302,267 @@ impl Queue {
         }
         due
     }
+}
+
+/// A new file that was changed less than this long ago is probably still being written.
+/// Shorter than [`QUIET`], so that a file is shown at the first look after its last
+/// report.
+pub const CALM: Duration = Duration::from_millis(400);
+
+/// What names the contents that a [`Question`] is about: the last survey, and how often
+/// the user has pointed files elsewhere since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub(crate) generation: Generation,
+    pub(crate) choices: u64,
+}
+
+/// What a workspace wants to know about a [`Pass`], for another thread.
+#[derive(Clone, Debug)]
+pub struct Question {
+    pub(crate) stamp: Stamp,
+    pub(crate) pass: Pass,
+    /// The folder that new files are taken from, if there is one.
+    pub(crate) root: Option<PathBuf>,
+    /// At least all assets that the pass can be about.
+    pub(crate) known: Vec<Known>,
+    /// Those that were not found the last time.
+    pub(crate) away: HashMap<AssetId, Presence>,
+    pub(crate) volumes: Vec<PathBuf>,
+    pub(crate) limits: Limits,
+    /// How many more files the workspace takes.
+    pub(crate) room: usize,
+    /// See [`CALM`].
+    pub calm: Duration,
+}
+
+/// The answer to a [`Question`], for [`crate::workspace::Workspace::reconcile`].
+#[derive(Debug)]
+pub struct Seen {
+    pub(crate) stamp: Stamp,
+    pub(crate) scope: Scope,
+    /// Taking it over has begun.
+    pub(crate) begun: bool,
+    pub(crate) findings: Vec<Finding>,
+    pub(crate) new: Vec<Observation>,
+    pub(crate) volumes: Vec<PathBuf>,
+    /// What the whole folder contains, if it was read, until that was taken over.
+    pub(crate) read: Option<(Progress, ScanEnd)>,
+    pub(crate) is_all_read: bool,
+    /// How many folders are read by now, if that is known.
+    pub(crate) folders: Option<usize>,
+    pub(crate) looked_at: HashSet<AssetId>,
+    /// What it answers, in case it comes too late.
+    pub pass: Pass,
+    /// Known files that something was reported about, whether they look different or not.
+    pub named: Vec<AssetId>,
+    /// New files to look at again later.
+    pub unfinished: Vec<Entry>,
+    /// How many files were looked at one by one or in their folders.
+    pub looks: usize,
+}
+
+impl Seen {
+    /// Whether everything was taken over.
+    pub fn is_done(&self) -> bool {
+        self.begun && self.findings.is_empty() && self.new.is_empty()
+    }
+
+    /// How often a new file was left for later.
+    pub(crate) fn holds(&self, path: &Path) -> u8 {
+        let entries = &self.pass.entries;
+        let found = entries.binary_search_by(|entry| entry.path.as_path().cmp(path));
+        found.map_or(0, |index| entries[index].holds)
+    }
+
+    /// Leaves a file for later, once more than this often.
+    pub(crate) fn hold(&mut self, path: &Path, holds: u8) {
+        self.unfinished.push(Entry {
+            path: path.into(),
+            holds: holds + 1,
+            since: self.pass.since.unwrap_or_else(Instant::now),
+        });
+    }
+}
+
+/// Lets a watcher report on all known files outside of the folder that is read.
+pub(crate) fn watch_known(watcher: &dyn Watcher, root: Option<&Path>, known: &[Known]) {
+    let mut folders: BTreeMap<&Path, Vec<&OsStr>> = BTreeMap::new();
+    for known in known {
+        let path = known.locator.as_path();
+        if root.is_none_or(|root| !path.starts_with(root))
+            && let Some((folder, name)) = path.parent().zip(path.file_name())
+        {
+            folders.entry(folder).or_default().push(name);
+        }
+    }
+    for (folder, names) in folders {
+        watcher.watch_files(folder, &names);
+    }
+}
+
+/// How many folders lead from the root to a path below it, itself included. None if it
+/// is elsewhere, or hidden as something that an operating system keeps for itself.
+fn depth(root: &Path, path: &Path) -> Option<usize> {
+    let rest = path.strip_prefix(root).ok()?;
+    let is_shown = !rest.iter().any(is_bookkeeping);
+    is_shown.then(|| rest.iter().count())
+}
+
+/// Finds out what has become of the files that a pass names. Blocks for as long as the
+/// disk does. Returns `None` if `is_cancelled` says so.
+pub fn look(
+    question: Question,
+    watcher: Option<&dyn Watcher>,
+    is_cancelled: impl Fn() -> bool,
+) -> Option<Seen> {
+    let Question {
+        stamp,
+        pass,
+        root,
+        mut known,
+        away,
+        mut volumes,
+        limits,
+        room,
+        calm,
+    } = question;
+    let root = root.as_deref();
+    let hinted: HashSet<&Path> = pass.folders.iter().map(PathBuf::as_path).collect();
+    // Only the outermost ones have to be read, and not what is too deep.
+    let mut folders = Vec::new();
+    if let Some(root) = root {
+        folders = match pass.everything {
+            true => vec![(root, 0)],
+            false => (hinted.iter())
+                .filter(|path| !path.ancestors().skip(1).any(|it| hinted.contains(it)))
+                .filter_map(|&path| Some((path, depth(root, path)?)))
+                .filter(|&(_, depth)| depth <= limits.max_depth)
+                .collect(),
+        };
+        folders.sort_unstable();
+    }
+    if let Some(watcher) = watcher.filter(|_| pass.everything) {
+        if let Some(root) = root {
+            watcher.watch_root(root);
+        }
+        watch_known(watcher, root, &known);
+    }
+
+    let (mut observed, mut read, mut looks) = (Vec::new(), None, 0);
+    for (folder, depth) in folders {
+        let limits = Limits {
+            max_depth: limits.max_depth - depth,
+            ..limits
+        };
+        let mut last = None;
+        let collect = |mut batch: discovery::Batch| {
+            observed.append(&mut batch.observations);
+            last = batch.end.map(|end| (batch.progress, end));
+            true
+        };
+        discovery::traverse(
+            stamp.generation,
+            folder,
+            limits,
+            watcher,
+            &is_cancelled,
+            collect,
+        );
+        let last = last?;
+        looks += last.0.files;
+        if Some(folder) == root {
+            read = Some(last);
+        }
+    }
+
+    let scope = match pass.everything {
+        true => Scope::Whole,
+        false => Scope::Part,
+    };
+    let entries: HashSet<&Path> = pass.entries.iter().map(|it| it.path.as_path()).collect();
+    let is_inside = |path: &Path| path.ancestors().skip(1).any(|it| hinted.contains(it));
+    if scope == Scope::Part {
+        known.retain(|known| {
+            let path = known.locator.as_path();
+            // Something that went missing earlier may turn out to have been renamed.
+            let is_missing = away.get(&known.id) == Some(&Presence::Absent(Absence::Missing));
+            is_missing || entries.contains(path) || is_inside(path)
+        });
+        let paths: HashSet<_> = known.iter().map(|it| it.locator.as_path()).collect();
+        let is_new = |path: &Path| {
+            let depth = root.and_then(|root| depth(root, path));
+            // Its folder is one less, and the first name is that of a file in the root.
+            depth.is_some_and(|depth| (1..=limits.max_depth + 1).contains(&depth))
+                && !paths.contains(path)
+                && !is_inside(path)
+        };
+        for entry in &pass.entries {
+            if is_cancelled() {
+                return None;
+            }
+            if is_new(&entry.path) {
+                looks += 1;
+                observed.extend(survey::look(&entry.path));
+            }
+        }
+    }
+    let is_named = |known: &&Known| entries.contains(known.locator.as_path());
+    let named = known.iter().filter(is_named).map(|it| it.id).collect();
+    let revisions: HashMap<_, _> = known.iter().map(|it| (it.id, it.revision)).collect();
+    looks += match scope {
+        Scope::Part => known.len(),
+        Scope::Whole => 0,
+    };
+
+    let compared = survey::compare(known, observed, &mut volumes, &is_cancelled, scope);
+    let (mut findings, new) = compared?;
+    if scope == Scope::Part {
+        findings.retain(|finding| match finding {
+            Finding::Present(id, now) => {
+                away.contains_key(id) || revisions.get(id) != Some(&now.revision)
+            }
+            Finding::Absent(id, _, absence) => away.get(id) != Some(&Presence::Absent(*absence)),
+            _ => true,
+        });
+    }
+    let mut seen = Seen {
+        stamp,
+        scope,
+        begun: false,
+        findings,
+        new: Vec::new(),
+        volumes,
+        read,
+        is_all_read: false,
+        folders: watcher.and_then(Watcher::folders),
+        looked_at: revisions.into_keys().collect(),
+        pass,
+        named,
+        unfinished: Vec::new(),
+        looks,
+    };
+    for new in new {
+        let path = new.locator.as_path();
+        if is_cancelled() {
+            return None;
+        }
+        let holds = seen.holds(path);
+        if holds < MOST_HOLDS && !survey::is_calm(path, calm) {
+            seen.hold(path, holds);
+        } else {
+            seen.new.push(new);
+        }
+    }
+    if let Some((progress, _)) = &mut seen.read {
+        // They are counted when they are shown.
+        progress.files -= seen.unfinished.len();
+    }
+    seen.new.truncate(room);
+    // From the end, which is where they are taken from.
+    seen.findings.reverse();
+    seen.new.reverse();
+    Some(seen)
 }
 
 #[cfg(test)]

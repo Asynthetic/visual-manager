@@ -12,16 +12,19 @@ use std::{
 
 use crate::{
     canvas::{Canvas, Edit},
-    discovery::{Batch, Generation, Progress, ScanEnd},
+    discovery::{Batch, Generation, Limits, Progress, ScanEnd},
     document::{self, Document, DocumentId, Extra, Key, Link, MAX_LENGTH, Member, Root, View},
     evidence::{self, Content, SAMPLE},
     geometry::{Point, Rect, Turn},
     history::{Change, History, State},
-    identity::{AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision},
+    identity::{
+        Asset, AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision,
+    },
     layout,
+    live::{self, MOST_HOLDS, Pass, Question, Seen, Stamp},
     previews::Shown,
     scene::{Object, ObjectId, Scene, Selection},
-    survey::{Absence, Finding, Known},
+    survey::{Absence, Finding, Known, Scope},
 };
 
 /// How far a copy is placed from its original.
@@ -149,6 +152,9 @@ pub struct Workspace {
     /// How many assets are flagged.
     flagged: usize,
     generation: Option<Generation>,
+    /// How often the user has said which files are meant since then. What was asked
+    /// before says nothing about them.
+    choices: u64,
     ingestion: Ingestion,
     /// See [`Self::exchanged`].
     exchanged: usize,
@@ -184,6 +190,7 @@ impl Default for Workspace {
             unfiltered: None,
             flagged: 0,
             generation: None,
+            choices: 0,
             ingestion: Ingestion::None,
             exchanged: 0,
             doubtful: Vec::new(),
@@ -221,6 +228,11 @@ impl Workspace {
     pub fn resume(&mut self, generation: Generation) {
         self.generation = Some(generation);
         self.ingestion = Ingestion::Running(Progress::default());
+        self.forget_doubts();
+    }
+
+    /// Before everything is looked at and judged anew.
+    fn forget_doubts(&mut self) {
         self.exchanged = 0;
         self.doubtful.clear();
         self.strangers.clear();
@@ -510,6 +522,7 @@ impl Workspace {
         let strangers = std::mem::take(&mut self.strangers);
         self.admit(strangers, &mut applied);
         self.exchanged = 0;
+        self.choices += 1;
         self.history.record_permanent();
         applied
     }
@@ -541,6 +554,173 @@ impl Workspace {
             (Some(end), _) => Ingestion::Ended(batch.progress, end),
         };
         Some(applied)
+    }
+
+    /// Whether the last look at everything has held anything back, or found files that fit
+    /// on a disk that may be another one.
+    fn is_in_doubt(&self) -> bool {
+        !(self.doubtful.is_empty() && self.strangers.is_empty() && self.unconfirmed.is_empty())
+    }
+
+    /// What has to be found out about files that something was reported about, for
+    /// [`live::look`]. None if they do not matter here, or a survey runs, which looks at
+    /// everything anyway.
+    pub fn question(&self, mut pass: Pass, limits: Limits) -> Option<Question> {
+        if matches!(self.ingestion, Ingestion::Running(_)) {
+            return None;
+        }
+        let root = self.root.as_ref().filter(|root| root.scan);
+        let root = root.map(|root| root.path.clone());
+        let id = |path: &Path| self.catalog.id(&Locator::new(path.into()));
+        let is_inside = |path: &Path| root.as_ref().is_some_and(|root| path.starts_with(root));
+        (pass.entries).retain(|entry| is_inside(&entry.path) || id(&entry.path).is_some());
+        if pass.entries.is_empty() && pass.folders.is_empty() && !pass.everything {
+            return None;
+        }
+        // Some files say nothing about their disk, so nothing on one that is in doubt can
+        // be taken for the right one without looking at all of it.
+        pass.everything |= self.is_in_doubt();
+
+        let known = |((id, asset), record): ((AssetId, &Asset), &Record)| Known {
+            id,
+            locator: asset.locator.clone(),
+            revision: record.revision,
+            content: self.contents.get(&id).copied(),
+        };
+        let assets = self.catalog.iter().zip(&self.records);
+        let known = match pass.everything || !pass.folders.is_empty() {
+            true => assets.map(known).collect(),
+            false => {
+                let hinted = pass.entries.iter().filter_map(|entry| id(&entry.path));
+                let hinted: HashSet<_> = hinted.collect();
+                let missing = Presence::Absent(Absence::Missing);
+                let is_asked = |((id, _), record): &((AssetId, _), &Record)| {
+                    record.presence == missing || hinted.contains(id)
+                };
+                assets.filter(is_asked).map(known).collect()
+            }
+        };
+        let presences = self.catalog.iter().zip(&self.records);
+        let away = presences.map(|((id, _), record)| (id, record.presence));
+        Some(Question {
+            stamp: self.stamp()?,
+            pass,
+            root,
+            known,
+            away: away.filter(|it| it.1 != Presence::Found).collect(),
+            volumes: self.volumes.clone(),
+            limits,
+            room: limits.max_entries.saturating_sub(self.catalog.len()),
+            calm: live::CALM,
+        })
+    }
+
+    fn stamp(&self) -> Option<Stamp> {
+        let generation = self.generation?;
+        let choices = self.choices;
+        Some(Stamp {
+            generation,
+            choices,
+        })
+    }
+
+    /// Takes over some of what [`live::look`] has seen, at most `most` files. None of this
+    /// is an edit. Returns `None` if there was nothing to do. If something is left then,
+    /// see [`Seen::is_done`], it is about contents that have changed since, or a survey has
+    /// begun.
+    pub fn reconcile(&mut self, seen: &mut Seen, most: usize) -> Option<Applied> {
+        if self.stamp() != Some(seen.stamp) || matches!(self.ingestion, Ingestion::Running(_)) {
+            return None;
+        }
+        let mut is_news = false;
+        if !std::mem::replace(&mut seen.begun, true) {
+            if seen.scope == Scope::Whole {
+                self.forget_doubts();
+            }
+            self.volumes = std::mem::take(&mut seen.volumes);
+            if let Some((progress, end)) = seen.read.take() {
+                seen.is_all_read = true;
+                self.ingestion = Ingestion::Ended(progress, end);
+                is_news = true;
+            }
+        }
+        let mut applied = Applied::default();
+        let last = seen.findings.len().saturating_sub(most);
+        let findings: Vec<_> = seen.findings.drain(last..).rev().collect();
+        let last = (seen.new.len()).saturating_sub(most - findings.len());
+        let new: Vec<_> = seen.new.drain(last..).rev().collect();
+        is_news |= !findings.is_empty() || !new.is_empty();
+
+        // Counting what was replaced since the workspace was saved is up to a look at all.
+        let exchanged = self.exchanged;
+        let is_part = seen.scope == Scope::Part;
+        let mut counted = 0;
+        for finding in findings {
+            let Some(asset) = finding.asset().filter(|_| is_part) else {
+                self.note(finding, &mut applied);
+                continue;
+            };
+            // What was held stays held until all of its disk was looked at, or the user
+            // agrees.
+            let held = Some(Presence::Absent(Absence::Replaced));
+            if self.presence(asset) == held || self.unconfirmed.contains_key(&asset) {
+                continue;
+            }
+            counted -= isize::from(self.is_counted(asset));
+            self.note(finding, &mut applied);
+            counted += isize::from(self.is_counted(asset));
+        }
+        if is_part {
+            self.exchanged = exchanged;
+        }
+        let mut arrived = Vec::with_capacity(new.len());
+        for new in new {
+            let path = new.locator.as_path();
+            if self.catalog.id(&new.locator).is_some() {
+                continue; // The user has pointed an asset there.
+            }
+            let holds = seen.holds(path);
+            let twin = self.unseen_twin(&new, seen).filter(|_| holds < MOST_HOLDS);
+            if let Some(twin) = twin {
+                seen.hold(path, holds);
+                seen.hold(twin.as_path(), holds);
+            } else {
+                arrived.push(new);
+            }
+        }
+        counted += arrived.len() as isize;
+        self.admit(arrived, &mut applied);
+        if !seen.is_all_read
+            && let Ingestion::Ended(progress, _) = &mut self.ingestion
+        {
+            progress.files = progress.files.saturating_add_signed(counted);
+            progress.directories = seen.folders.unwrap_or(progress.directories);
+        }
+        is_news.then_some(applied)
+    }
+
+    /// Whether [`Progress::files`] contains the file of an asset.
+    fn is_counted(&self, asset: AssetId) -> bool {
+        let root = self.root.as_ref().filter(|root| root.scan);
+        let path = self.catalog.get(asset).map(|asset| asset.locator.as_path());
+        self.presence(asset) == Some(Presence::Found)
+            && root
+                .zip(path)
+                .is_some_and(|(root, path)| path.starts_with(&root.path))
+    }
+
+    /// Where a new file was until now as far as anybody knows, if nobody has looked there.
+    /// It was probably renamed, and the two names have to be looked at together.
+    fn unseen_twin(&self, new: &Observation, seen: &Seen) -> Option<Locator> {
+        let is_it = |asset: &AssetId| {
+            let record = self.record(*asset);
+            seen.scope == Scope::Part
+                && !seen.looked_at.contains(asset)
+                && record
+                    .is_some_and(|it| it.presence == Presence::Found && it.revision == new.revision)
+        };
+        let twin = self.catalog.assets_for_file(new.file_key?).find(is_it)?;
+        Some(self.catalog.get(twin)?.locator.clone())
     }
 
     /// Places files that have arrived. One that is known already stays where it is.
@@ -1285,6 +1465,7 @@ impl Workspace {
         self.catalog.relocate(asset, found.locator.clone())?;
         self.contents.remove(&asset);
         self.note(Finding::Present(asset, found), &mut Applied::default());
+        self.choices += 1;
         self.history.record_permanent();
         Ok(())
     }
@@ -1294,6 +1475,7 @@ impl Workspace {
     pub fn move_root(&mut self, path: PathBuf) {
         if let Some(root) = &mut self.root {
             root.path = path;
+            self.choices += 1;
             self.history.record_permanent();
         }
     }

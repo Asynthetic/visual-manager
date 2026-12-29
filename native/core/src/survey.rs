@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use crate::{
@@ -78,6 +79,20 @@ pub enum Finding {
     Likely(AssetId, Observation),
     /// A new file on a disk that is not the one that was saved.
     Stranger(Observation),
+}
+
+impl Finding {
+    /// The asset that it is about.
+    pub fn asset(&self) -> Option<AssetId> {
+        match self {
+            Self::Present(id, _)
+            | Self::Absent(id, ..)
+            | Self::Renamed(id, ..)
+            | Self::Doubtful(id, _)
+            | Self::Likely(id, _) => Some(*id),
+            Self::Stranger(_) => None,
+        }
+    }
 }
 
 /// Sorts what a folder contains into known, renamed and new files, and explains
@@ -296,6 +311,28 @@ pub fn look(path: &Path) -> io::Result<Observation> {
         // Something else has taken its name.
         false => Err(io::ErrorKind::NotFound.into()),
     }
+}
+
+/// Whether nobody has written to a file for this long, as far as its disk can tell. A
+/// time ahead of the clock says nothing, so it is no reason to wait.
+pub(crate) fn is_calm(path: &Path, quiet: Duration) -> bool {
+    let changed = fs::symlink_metadata(path).and_then(|metadata| changed(&metadata));
+    // The age of a time ahead of the clock is an error.
+    changed.is_ok_and(|changed| changed.elapsed().map_or(true, |age| age >= quiet))
+}
+
+/// Programs that copy a file set its time of modification, but not this one.
+#[cfg(unix)]
+fn changed(metadata: &fs::Metadata) -> io::Result<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let seconds = u64::try_from(metadata.ctime()).unwrap_or(0);
+    let nanoseconds = u32::try_from(metadata.ctime_nsec()).unwrap_or(0);
+    Ok(SystemTime::UNIX_EPOCH + Duration::new(seconds, nanoseconds))
+}
+
+#[cfg(not(unix))]
+fn changed(metadata: &fs::Metadata) -> io::Result<SystemTime> {
+    metadata.modified()
 }
 
 fn absence(path: &Path, error: &io::Error, volumes: &[PathBuf], mounts: &mut Mounts) -> Absence {

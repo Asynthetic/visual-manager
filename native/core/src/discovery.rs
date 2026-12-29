@@ -26,6 +26,7 @@ use std::{
 
 use crate::{
     identity::{FileKey, Locator, Observation, Revision},
+    live::{self, Watcher},
     survey::{self, Finding, Known, Scope},
 };
 
@@ -123,6 +124,8 @@ struct Request {
     root: Option<PathBuf>,
     questions: Option<Questions>,
     limits: Limits,
+    /// Told about each folder before it is read.
+    watcher: Option<Arc<dyn Watcher>>,
     cancelled: Arc<AtomicBool>,
     batches: SyncSender<Batch>,
 }
@@ -132,9 +135,14 @@ impl Request {
         let is_cancelled = || self.cancelled.load(Ordering::Relaxed);
         // Fails once the owner has dropped its receiver.
         let send = |batch| self.batches.send(batch).is_ok();
+        let watcher = self.watcher.as_deref();
+        if let Some((watcher, root)) = watcher.zip(self.root.as_deref()) {
+            watcher.watch_root(root);
+        }
         match (self.questions, self.root) {
             (None, Some(root)) => {
-                traverse(self.generation, &root, self.limits, is_cancelled, send);
+                let (generation, limits) = (self.generation, self.limits);
+                traverse(generation, &root, limits, watcher, is_cancelled, send);
             }
             (None, None) => {}
             (Some(questions), root) => answer(
@@ -142,6 +150,7 @@ impl Request {
                 root.as_deref(),
                 self.limits,
                 questions,
+                watcher,
                 is_cancelled,
                 send,
             ),
@@ -187,6 +196,7 @@ pub struct Discovery {
     run: fn(Request),
     last: Generation,
     active: Option<Active>,
+    watcher: Option<Arc<dyn Watcher>>,
 }
 
 impl Default for Discovery {
@@ -202,7 +212,13 @@ impl Discovery {
             run,
             last: Generation(0),
             active: None,
+            watcher: None,
         }
+    }
+
+    /// Lets this one know of all folders that are read from now on.
+    pub fn watch_with(&mut self, watcher: Option<Arc<dyn Watcher>>) {
+        self.watcher = watcher;
     }
 
     /// Cancels the active traversal and starts another. When every reader is
@@ -256,6 +272,7 @@ impl Discovery {
             root,
             questions,
             limits,
+            watcher: self.watcher.clone(),
             cancelled: cancelled.clone(),
             batches: sender,
         });
@@ -367,10 +384,11 @@ impl<E: FnMut(Batch) -> bool> Batcher<E> {
 
 /// Visits directories breadth first, holding one open at a time. Symlinks are
 /// counted and never followed, so links cannot create cycles.
-fn traverse(
+pub(crate) fn traverse(
     generation: Generation,
     root: &Path,
     limits: Limits,
+    watcher: Option<&dyn Watcher>,
     is_cancelled: impl Fn() -> bool,
     emit: impl FnMut(Batch) -> bool,
 ) {
@@ -386,6 +404,9 @@ fn traverse(
     while let Some((directory, depth)) = waiting.pop_front() {
         if is_cancelled() {
             return;
+        }
+        if let Some(watcher) = watcher {
+            watcher.watch(&directory);
         }
         let entries = match open_directory(&directory) {
             Ok(entries) => entries,
@@ -464,6 +485,7 @@ fn answer(
     root: Option<&Path>,
     limits: Limits,
     questions: Questions,
+    watcher: Option<&dyn Watcher>,
     is_cancelled: impl Fn() -> bool,
     mut send: impl FnMut(Batch) -> bool,
 ) {
@@ -478,8 +500,11 @@ fn answer(
         }
         send(batch)
     };
+    if let Some(watcher) = watcher {
+        live::watch_known(watcher, root, &known);
+    }
     if let Some(root) = root {
-        traverse(generation, root, limits, &is_cancelled, collect);
+        traverse(generation, root, limits, watcher, &is_cancelled, collect);
         if last.is_none() {
             return;
         }
@@ -672,6 +697,7 @@ mod tests {
                 request.generation,
                 request.root.as_deref().unwrap(),
                 request.limits,
+                None,
                 || false,
                 |mut batch| {
                     batch.end = None;
@@ -751,6 +777,7 @@ mod tests {
                 Generation(1),
                 root,
                 LIMITS,
+                None,
                 || checks.replace(checks.get() + 1) == allowed,
                 |_| panic!("a cancelled traversal delivers nothing"),
             );

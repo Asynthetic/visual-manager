@@ -16,6 +16,7 @@ use visual_manager_core::{
     evidence,
     geometry::Turn,
     identity::{AssetId, FileKey, Locator, Observation},
+    live::{self, Hints, Seen},
     scene::Selection,
     survey::{self, Absence, Finding, Scope},
     workspace::{Applied, Doubts, Ingestion, Presence, Workspace},
@@ -1213,4 +1214,144 @@ fn comparing_contents_stops_when_nobody_waits_for_it() {
     );
     let unread = evidence::read_all(known, || true);
     assert!(unread.is_empty());
+}
+
+fn look(workspace: &Workspace, paths: &[PathBuf]) -> Seen {
+    let (mut hints, now) = (Hints::default(), Instant::now());
+    for path in paths {
+        hints.file(path.clone(), now);
+    }
+    let pass = hints.take(now + Duration::from_secs(1)).unwrap();
+    let mut question = workspace.question(pass, LIMITS).unwrap();
+    question.calm = Duration::ZERO;
+    live::look(question, None, || false).unwrap()
+}
+
+/// Looks at files that something was reported about while the workspace is open.
+fn follow(workspace: &mut Workspace, paths: &[PathBuf]) -> Applied {
+    let mut seen = look(workspace, paths);
+    let mut all = Applied::default();
+    while let Some(applied) = workspace.reconcile(&mut seen, 7) {
+        all.added.extend(applied.added);
+        all.changed.extend(applied.changed);
+    }
+    assert!(seen.is_done());
+    all
+}
+
+#[test]
+fn three_photos_edited_at_once_while_open_are_edits() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let (mut workspace, _) = reopen(&saved(&folder.card(), true));
+    let edited = [0, 1, 2].map(|index| {
+        replace(&folder.card(), index, 200_000, 9);
+        path(&folder.card(), index)
+    });
+    let applied = follow(&mut workspace, &edited);
+    assert_eq!((applied.changed.len(), applied.added.len()), (3, 0));
+    assert_eq!(found_and_held(&workspace), (COUNT, 0));
+    assert_eq!((workspace.doubts(), workspace.exchanged()), (None, 0));
+}
+
+#[test]
+fn new_files_arrive_although_two_others_are_missing() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let document = saved(&folder.card(), true);
+    for index in [0, 1] {
+        fs::remove_file(path(&folder.card(), index)).unwrap();
+    }
+    let (mut workspace, _) = reopen(&document);
+    assert_eq!(found_and_held(&workspace), (COUNT - 2, 0));
+    let new = [100, 101].map(|index| {
+        photo(&folder.card(), index, 1, 3);
+        path(&folder.card(), index)
+    });
+    assert_eq!(follow(&mut workspace, &new).added.len(), 2);
+    assert_eq!(workspace.doubts(), None);
+}
+
+/// Neither if its disk is looked at as a whole nor if only the file is.
+#[test]
+fn an_event_on_a_held_file_does_not_accept_it() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    let document = saved(&folder.card(), true);
+    let original = folder.take_out("original");
+    card(&folder.card(), 2, 5);
+    photo(&folder.card(), 100, 2, 5);
+    let (mut workspace, _) = reopen(&document);
+    let doubts = workspace.doubts();
+    assert!(doubts.is_some());
+    let first = path(&folder.card(), 0);
+    replace(&folder.card(), 0, 300_000, 3);
+    let applied = follow(&mut workspace, std::slice::from_ref(&first));
+    assert_eq!(applied, Applied::default());
+    assert_eq!(found_and_held(&workspace), (0, COUNT));
+    assert_eq!((workspace.doubts(), workspace.exchanged()), (doubts, COUNT));
+    // A new file on such a card is as strange as the others.
+    photo(&folder.card(), 101, 2, 6);
+    follow(&mut workspace, &[path(&folder.card(), 101)]);
+    assert_eq!(workspace.doubts().unwrap().new, 2);
+    let after = snapshot(&workspace);
+    assert_eq!(after.assets, document.assets);
+    assert_eq!(after.contents, document.contents);
+
+    // A survey that was given up leaves the files held, and nothing to agree to.
+    let mut discovery = Discovery::default();
+    let generation = discovery
+        .survey(None, LIMITS, Vec::new(), Vec::new())
+        .unwrap();
+    workspace.resume(generation);
+    workspace.apply(Batch {
+        generation,
+        observations: Vec::new(),
+        progress: Progress::default(),
+        findings: Vec::new(),
+        volumes: Vec::new(),
+        flushed_at: Instant::now(),
+        end: Some(ScanEnd::Interrupted),
+    });
+    assert_eq!(workspace.doubts(), None);
+    follow(&mut workspace, std::slice::from_ref(&first));
+    assert_eq!(found_and_held(&workspace), (0, COUNT));
+    assert_eq!(snapshot(&workspace).assets, document.assets);
+
+    folder.take_out("wrong");
+    folder.put_in(&original);
+    survey(&mut workspace);
+    assert_eq!(found_and_held(&workspace), (COUNT, 0));
+}
+
+/// Its only known file is one that every card has, and that fits.
+#[test]
+fn photos_taken_with_a_card_that_may_be_another_one_are_held_while_open() {
+    let folder = Folder::new();
+    card(&folder.card(), 1, 0);
+    fs::create_dir(folder.card().join("A")).unwrap();
+    index_file(&folder.card().join("A"), 0, 0);
+    let document = saved(&folder.card(), true);
+    folder.take_out("original");
+    fs::create_dir(folder.card()).unwrap();
+    fs::create_dir(folder.card().join("A")).unwrap();
+    index_file(&folder.card().join("A"), 0, 500);
+    let (mut workspace, _) = reopen(&document);
+    assert_eq!(workspace.doubts(), None);
+    let new: Vec<_> = (COUNT..COUNT + 5)
+        .map(|index| {
+            photo(&folder.card(), index, 2, 501);
+            path(&folder.card(), index)
+        })
+        .collect();
+    assert_eq!(follow(&mut workspace, &new).added, []);
+    assert_eq!(workspace.doubts().unwrap().new, 5);
+    // What was asked before the user agreed knows nothing of that.
+    let mut seen = look(&workspace, &new);
+    assert_eq!(workspace.accept().added.len(), 5);
+    assert_eq!(workspace.reconcile(&mut seen, 10), None);
+    assert!(!seen.is_done());
+    photo(&folder.card(), COUNT + 5, 2, 502);
+    let more = [path(&folder.card(), COUNT + 5)];
+    assert_eq!(follow(&mut workspace, &more).added.len(), 1);
 }
