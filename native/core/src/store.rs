@@ -903,14 +903,17 @@ fn is_new(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         document::{Asset, FORMAT, Key, Object, Root},
         geometry::{Rect, Turn},
         identity::Locator,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     const STEPS: [Step; 6] = [
         Step::Create,
@@ -921,7 +924,26 @@ mod tests {
         Step::SyncFolder,
     ];
 
-    struct Folder(PathBuf);
+    /// Tests that rely on locks being free as soon as they are let go. A process that is
+    /// started shares all of them for an instant, so it has to wait for these tests.
+    static USING_LOCKS: Mutex<usize> = Mutex::new(0);
+
+    pub(crate) struct UsesLocks;
+
+    impl UsesLocks {
+        pub(crate) fn new() -> Self {
+            *USING_LOCKS.lock().unwrap() += 1;
+            Self
+        }
+    }
+
+    impl Drop for UsesLocks {
+        fn drop(&mut self) {
+            *USING_LOCKS.lock().unwrap() -= 1;
+        }
+    }
+
+    struct Folder(PathBuf, #[allow(dead_code)] UsesLocks);
 
     impl Folder {
         fn new() -> Self {
@@ -932,7 +954,7 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            Self(path.canonicalize().unwrap())
+            Self(path.canonicalize().unwrap(), UsesLocks::new())
         }
 
         fn names(&self) -> Vec<String> {
@@ -1787,12 +1809,20 @@ mod tests {
         for step in [Step::Claim, Step::Fill] {
             let folder = Folder::new();
             let path = folder.0.join("a.vmanager");
-            let mut child = Command::new(std::env::current_exe().unwrap())
-                .env(ROLE, format!("{step:?} {}", folder.0.display()))
-                .args(["--exact", NAME, "--nocapture"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
+            let mut child = loop {
+                let others = USING_LOCKS.lock().unwrap();
+                // This test has one folder itself.
+                if *others == 1 {
+                    break Command::new(std::env::current_exe().unwrap())
+                        .env(ROLE, format!("{step:?} {}", folder.0.display()))
+                        .args(["--exact", NAME, "--nocapture"])
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                }
+                drop(others);
+                thread::sleep(Duration::from_millis(1));
+            };
             let lines = BufReader::new(child.stdout.take().unwrap()).lines();
             let reached = lines.map_while(Result::ok).any(|line| line == REACHED);
             child.kill().unwrap(); // SIGKILL

@@ -343,20 +343,22 @@ fn create_private(folder: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::UsesLocks;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
-    struct Folder(PathBuf);
+    struct Folder(PathBuf, #[allow(dead_code)] UsesLocks);
 
     impl Folder {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            Self(std::env::temp_dir().join(format!(
+            let path = std::env::temp_dir().join(format!(
                 "vm-recovery-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
-            )))
+            ));
+            Self(path, UsesLocks::new())
         }
 
         fn open(&self) -> Recovery {
