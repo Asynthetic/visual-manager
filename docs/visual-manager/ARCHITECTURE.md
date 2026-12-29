@@ -551,6 +551,8 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, turnin
 - On network volumes under Linux, two running apps that save the same workspace at the same instant can overwrite each other. NFS version 4 has no locks for this. On SMB the lock is let go just before the rename, because Linux cannot replace a file in one step there while it is open.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
 - While a folder is watched, other files that take the names of known ones inside of it count as edits of these. Flags and turns then belong to the new contents.
+- If no known file is left in the opened folder when it is opened or **Look for Files Again** runs, photos that come later are held until the user agrees. Nothing tells an emptied folder from another empty one in its place.
+- If another card is pulled right after its first known file was read, that one file counts as edited. The other files recognize the right card when it returns.
 - Two windows of the app can open one workspace. The second to save is told that the file has changed.
 - The Finder opens `.vmanager` files only with the [app bundle](NATIVE-PACKAGING.md), not with a plain build.
 
