@@ -34,7 +34,7 @@
 | `media/src/` | Reading, checking and decoding image files with ImageIO, and the pictures embedded in HEIC and RAW files |
 | `core/src/raw.rs`, `core/src/tiff.rs` | Finding the JPEG previews in RAW files and describing such files, in small bounded reads, for both media crates |
 | `media-linux/src/` | The same interface for JPEG, PNG and the previews in RAW files on Linux |
-| `video-linux/src/` | Still frames and details of videos on Linux, with the FFmpeg of the system |
+| `video-linux/src/` | The same for videos on Linux, with the FFmpeg of the system: still frames, details and a player |
 | `matroska/src/` | Reader for MKV files, without any platform |
 | `video/src/` | Reading video files, still frames, and a player that knows nothing about GPUI |
 | `video/playback/` | An experiment that plays videos in a GPUI window. It is not part of the app. |
@@ -58,6 +58,7 @@
 | `src/pictures.rs` | Choosing the crate that reads a file |
 | `src/find.rs` | Finding files by name |
 | `src/platform.rs` | What differs between macOS and Linux: folders, shortcuts and panels |
+| `src/playback.rs`, `src/surface.rs` | Playing the selected video, and what a frame of it is for GPUI on each system |
 | `src/trace.rs` | Opt-in main-thread timing for qualification runs |
 
 ```mermaid
@@ -344,12 +345,12 @@ One file per source was faster than one per preview (298 against 1,144 ms to wri
 | The end | Stays on the last frame. Playing again starts over. |
 
 - **Seeking.** One target at a time is on its way to the decoder. Of those that follow meanwhile, only the latest is kept. A drag along the track holds playback, and **Escape** goes back to where it began.
-- **Budget.** It is separate from that of the previews, because a player cannot give up single frames. Its surfaces have the size of the object on screen, in steps of 480, 960, 1,920 and 3,840 pixels, and at most 10 are in use: 119 MiB in 4K. With the decoder, playing 4K took about 160 MiB. When the zoom has settled, the player changes the size without opening the file again.
+- **Budget.** It is separate from that of the previews, because a player cannot give up single frames. Its surfaces have the size of the object on screen, in steps of 480, 960, 1,920 and 3,840 pixels, and at most 10 are in use: 119 MiB in 4K. With the decoder, playing 4K took about 160 MiB. [Linux](#playback-on-linux) has other limits. When the zoom has settled, the player changes the size without opening the file again.
 - **Closing** never waits. The thread of a closed player ends on its own and counts until then. One player may be open while another closes, and a third waits.
-- **Paint order.** GPUI draws a surface in its place among overlapping quads and images, but above everything in the same `paint_layer`. The app paints it outside of layers. A surface has no opacity, rounded corners or rotation, so the player turns the frames.
-- **Leftovers.** GPUI's texture cache keeps the last frames of a closed video until another surface is drawn. The app draws one of a single point, hidden below the background, 1.2 seconds later.
+- **Paint order.** On macOS, GPUI draws a surface in its place among overlapping quads and images, but above everything in the same `paint_layer`. The app paints it outside of layers. A surface has no opacity, rounded corners or rotation, so the player turns the frames.
+- **Leftovers.** GPUI's texture cache on macOS keeps the last frames of a closed video until another surface is drawn. The app draws one of a single point, hidden below the background, 1.2 seconds later.
 
-These limits remain:
+These limits remain. All but the first and the last are about macOS:
 
 - **Sound** and its clock are missing.
 - **Color.** `paint_surface` in GPUI 0.3.0 assumes 8 bits, full range and BT.601. Every frame is converted to that first, so the path is not free of copies. HDR is shown as SDR, and the status bar says so. Correct HDR needs a native layer.
@@ -357,7 +358,7 @@ These limits remain:
 - **Rare streams.** A stream that reorders more than four frames loses some of them. After the system has invalidated a decoder, for example, playback stops as if the file were damaged, and playing again opens it anew.
 - **Unfinished recordings** without a duration play, but have no track to drag along.
 
-Images are no alternative to surfaces: they took 23 to 38% of the main thread, against 3%.
+On macOS, images are no alternative to surfaces: they took 23 to 38% of the main thread, against 3%.
 
 ### What sound, HDR and tiles would take
 
@@ -369,13 +370,35 @@ Findings from reading GPUI 0.3.0 and Apple's interfaces, and from the measuremen
 
 ### Still frames on Linux
 
-`native/video-linux` has the same interface as `native/video`, without a player. A small C shim is compiled against the FFmpeg headers, and opens the libraries of the system (6.1 or later) with `dlopen` at the first video. They are optional: without them, videos have no pictures, one line on stderr names the missing library, and everything else works. A build fits the major versions that it was made for. A bundle must never contain a GPL build of FFmpeg.
+`native/video-linux` has the same interface as `native/video`. A small C shim is compiled against the FFmpeg headers, and opens the libraries of the system (6.1 or later) with `dlopen` at the first video. They are optional: without them, videos have no pictures and do not play, one line on stderr names the missing library, and everything else works. A build fits the major versions that it was made for. A bundle must never contain a GPL build of FFmpeg.
 
 - **What is shown:** H.264, HEVC, AV1, VP9, VP8 and ProRes, as far as that FFmpeg has the decoder. It is the first good keyframe at 10, 25, 40, 60 or 0 percent of the film, else a frame of a short run from the start. The colors follow the same curve as on macOS. HDR videos (PQ and HLG) have no picture yet.
 - **Reading:** Rust does all of it, at most 64 MiB for a probe and 128 MiB for a poster; a usual film takes 1 to 2 MiB. FFmpeg cannot open another file. Decoding uses one thread and the processor.
 - **Hostile files:** FFmpeg makes an index of every track before it says what is in a file, and searches it in quadratic time. `outline.rs` therefore walks the headers first and leaves only known boxes of the one track that is shown. A new kind of box that a poster needs has to be added there. Long searches are not begun.
 - **Location** metadata never reaches FFmpeg or the app.
 - **A crash inside a decoder ends the app,** and may do so again with the same folder. `VISUAL_MANAGER_VIDEO=off` turns videos off.
+
+### Playback on Linux
+
+The keys, the bar and the rules are those of the table [above](#video-vm-05), and so is the code that follows them. It is silent as well. `video-linux/src/player.rs` has the clock, the generations and the queue of the macOS player, and `reader.rs` goes to any place of a film.
+
+GPUI draws surfaces only on Apple systems. So every frame is a new image, which is copied twice on the main thread and once by the GPU. In 1080p this costs less than a millisecond. The image goes with the first frame of the window that does not show it.
+
+| Limit | Value |
+| --- | --- |
+| Pixels of a frame on screen | Those of 1,920 × 1,080, whatever the film has. A larger one is scaled down, and looks soft on a larger display or enlarged. |
+| Frames ready to show | 4, and 6 images at once: 47 MiB |
+| Threads that decode | 8, and fewer above 4K |
+| Memory of a player, at most | About 235 MiB for a film in 1080p, 610 MiB in 4K, 1.6 GiB for the largest frames. Memory of the GPU comes on top. |
+| Reading | 64 MiB to open a film, 512 MiB for a jump, 256 MiB up to the next frame |
+
+- **Early frames.** A frame is due 8 ms before its time. The times of a video with 60 frames per second lie exactly on the refreshes of a display with 60 Hz, and the smallest jitter would drop one.
+- **Changes.** A file that is replaced, edited or removed stops its video within about a second, also during a pause, and the bar says **changed on disk**. An MP4 file that is shorter than its index says plays to that place and is **damaged** then.
+- **Memory after closing.** glibc keeps freed frames, so the thread of a closed player has them returned to the system. Opening and closing a video 24 times left the process about 50 MiB larger than before, and it stopped growing.
+- **Jumps** decode everything from the keyframe before. With a keyframe every 250 frames in 1080p60, that took up to 165 ms for H.264 and 379 ms for HEVC (p95), and a second for HEVC in 4K. In a film without an index, a jump over more than 512 MiB fails.
+- **HDR** (PQ and HLG) has no still frame, so it does not play either.
+- **Covered windows.** Under a compositing window manager they are usually not reported, so a video behind another window plays on.
+- **A disk that does not answer** keeps the thread of a closed player. After two of them, no other video plays until it answers, and the status bar says so.
 
 ## Choosing photos (CUR-01 to CUR-06)
 
@@ -430,7 +453,7 @@ The app builds and runs on Linux with the unmodified GPUI 0.3.0. It was [qualifi
 | --- | --- |
 | Core, saving, recovery, file identity | Same code. Tests pass. |
 | Images | JPEG and PNG through `native/media-linux`, with color management. ARW and DNG show the [JPEG embedded in them](#formats). HEIC, RAF and the others say **no preview**. |
-| Videos | A [still frame](#still-frames-on-linux) and details. No playback: GPUI draws surfaces only on Apple systems. |
+| Videos | A [still frame](#still-frames-on-linux), details, and [playback without sound](#playback-on-linux) in at most 1080p. No HDR. |
 | Changes of files | [Noticed while the window is open](#watching-folders) |
 | Folders | `XDG_STATE_HOME` and `XDG_CACHE_HOME`, with the usual defaults |
 | Menus and panels | No menu bar. **Ctrl** replaces **Cmd**. Files and folders are opened with separate commands, because the panel cannot offer both. |
