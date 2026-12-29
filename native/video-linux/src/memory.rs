@@ -10,23 +10,23 @@ use std::sync::{Mutex, PoisonError};
 static PLAYERS: Mutex<usize> = Mutex::new(0);
 
 /// Has large blocks go back to the system as soon as they are freed, except while a film
-/// plays. For the start of a program.
+/// is open. For the start of a program. Takes precedence over `GLIBC_TUNABLES`.
 pub fn give_back() {
     let players = PLAYERS.lock().unwrap_or_else(PoisonError::into_inner);
     if *players == 0 {
-        keep_up_to(1 << 20);
+        keep(false);
     }
 }
 
-/// Keeps blocks for as long as it exists.
+/// Keeps the blocks of frames for as long as it exists. Belongs to the player and not to its
+/// thread, which can wait for a disk without end.
 pub(crate) struct Kept(());
 
 impl Kept {
     pub(crate) fn new() -> Self {
         let mut players = PLAYERS.lock().unwrap_or_else(PoisonError::into_inner);
         *players += 1;
-        // The largest value that glibc takes.
-        keep_up_to(32 << 20);
+        keep(true);
         Self(())
     }
 }
@@ -36,33 +36,42 @@ impl Drop for Kept {
         let mut players = PLAYERS.lock().unwrap_or_else(PoisonError::into_inner);
         *players -= 1;
         if *players == 0 {
-            // The gaps that the film leaves are used again, and stay as large as they are.
-            keep_up_to(1 << 20);
+            keep(false);
         }
-        drop(players);
-        trim();
     }
 }
 
-fn keep_up_to(bytes: i32) {
-    // SAFETY: these only store numbers, as glibc does by itself in `free`.
+fn keep(frames: bool) {
+    // The first number is the most that glibc would learn by itself. The second is about
+    // what is free at the end of a heap: two frames of 1080p and a little more. Each thread
+    // may have so much, and `Trim` does not reach it.
+    #[cfg(target_env = "gnu")]
+    let (largest, end) = if frames {
+        (32 << 20, 18 << 20)
+    } else {
+        (1 << 20, 2 << 20)
+    };
+    // SAFETY: these store numbers, for which they wait for the lock of the main heap.
     #[cfg(target_env = "gnu")]
     unsafe {
-        libc::mallopt(libc::M_MMAP_THRESHOLD, bytes);
-        // What is free at the end of a heap, in the proportion that glibc uses.
-        libc::mallopt(libc::M_TRIM_THRESHOLD, bytes * 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, largest);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, end);
     }
     #[cfg(not(target_env = "gnu"))]
-    let _ = bytes;
+    let _ = frames;
 }
 
-/// Returns to the system what this process has freed. Threads that allocate wait meanwhile.
-/// That is longer the more free blocks there are: up to 2.3 ms in the app with 2,000 photos
-/// and 2,300 blocks, but 17 ms with 20,000.
-fn trim() {
-    // SAFETY: may be called at any time, and touches only free memory.
-    #[cfg(target_env = "gnu")]
-    unsafe {
-        libc::malloc_trim(0);
+/// Returns the gaps between used blocks to the system when it is dropped. Threads that
+/// allocate wait meanwhile. That is longer the more free blocks there are: up to 2.3 ms in
+/// the app with 2,000 photos and 2,300 blocks, but 17 ms with 20,000.
+pub(crate) struct Trim;
+
+impl Drop for Trim {
+    fn drop(&mut self) {
+        // SAFETY: may be called at any time, and touches only free memory.
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0);
+        }
     }
 }

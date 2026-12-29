@@ -9,7 +9,7 @@ use std::{
     fs,
     os::unix::fs::FileExt,
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Barrier, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -776,6 +776,49 @@ fn play_a_file() {
     println!("{}", peak.unwrap());
 }
 
+#[cfg(target_env = "gnu")]
+fn anonymous_mib() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let mut lines = status.lines();
+    let used = lines.find_map(|line| line.strip_prefix("RssAnon:"));
+    let used = used.unwrap().trim().trim_end_matches(" kB");
+    used.parse::<u64>().unwrap() >> 10
+}
+
+/// As previews that load while a film is open. Their threads live on.
+#[cfg(target_env = "gnu")]
+#[test]
+#[ignore = "started by another test"]
+fn free_frames_on_other_threads() {
+    memory::give_back();
+    let player = start(&support::given(), Options::default());
+    settle(&player);
+    let before = anonymous_mib();
+    let freed = Arc::new(Barrier::new(5));
+    for _ in 0..4 {
+        let freed = Arc::clone(&freed);
+        thread::spawn(move || {
+            drop((0..6).map(|_| vec![1_u8; 8 << 20]).collect::<Vec<_>>());
+            freed.wait();
+            loop {
+                thread::park();
+            }
+        });
+    }
+    freed.wait();
+    player.close().unwrap().join().unwrap();
+    let left = anonymous_mib().saturating_sub(before);
+    assert!(left < 48, "{left} MiB of 192 are left");
+}
+
+#[cfg(target_env = "gnu")]
+#[test]
+fn previews_beside_a_film_leave_nothing() {
+    let output = support::alone("free_frames_on_other_threads", &fixture("h264.mp4"));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+}
+
 /// Whether a new block of the size of a frame comes from the system, which gets it back as
 /// soon as it is freed.
 #[cfg(target_env = "gnu")]
@@ -799,11 +842,13 @@ fn free_frames_around_a_player() {
     let player = start(&support::given(), Options::default());
     settle(&player);
     assert!(!is_from_the_system(), "it keeps them while a film is open");
-    player.close().unwrap().join().unwrap();
+    // Its thread can wait for a disk without end, so the limits do not wait for it.
+    let thread = player.close().unwrap();
     // The first ones may still fit into gaps that the film has left.
     let frames: Vec<_> = (0..20).map(|_| vec![1_u8; 8 << 20]).collect();
     assert!(is_from_the_system());
     drop(frames);
+    thread.join().unwrap();
 }
 
 #[cfg(target_env = "gnu")]
