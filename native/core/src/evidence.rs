@@ -24,7 +24,7 @@ use std::{
 use crate::{
     cache::checksum,
     discovery,
-    identity::{AssetId, Observation, Revision},
+    identity::{AssetId, Fingerprint, Observation, Revision},
     survey::{self, Known},
 };
 
@@ -57,6 +57,15 @@ fn is_same_time(one: i64, other: i64) -> bool {
     let is_rounded =
         |step: &i64| apart < step.unsigned_abs() && (one % step == 0 || other % step == 0);
     apart < ERROR || STEPS.iter().any(is_rounded)
+}
+
+/// Whether a file was read as the revision that a survey has seen. Where times are
+/// coarse, the system may have given it another number since.
+pub fn is_as_seen(read: &Fingerprint, seen: &Revision) -> bool {
+    let is_numbered = seen.modified_ns % COARSE_NS != 0;
+    let is_other = |file: u64| is_numbered && file != read.file;
+    (read.size, read.modified_ns) == (seen.size, seen.modified_ns.into())
+        && !seen.file.is_some_and(is_other)
 }
 
 /// This many of `count` positions, or all, spread over all of them.
@@ -623,6 +632,33 @@ mod tests {
             time - time % 2_000_000_000 - 2_000_000_000
         ));
         assert!(!is_same_time(i64::MIN, i64::MAX));
+    }
+
+    #[test]
+    fn a_file_is_as_seen_with_the_same_size_and_time_and_a_number_that_lasts() {
+        let read = |modified_ns: i64| Fingerprint {
+            volume: 1,
+            file: 7,
+            size: 1_000,
+            modified_ns: modified_ns.into(),
+            changed_ns: 0,
+        };
+        for (modified_ns, needs_number) in [(1_600_000_001_234_567_890, true), (STEPS[0], false)] {
+            let read = read(modified_ns);
+            let seen = |file, size, modified_ns| {
+                let revision = Revision {
+                    file,
+                    size,
+                    modified_ns,
+                };
+                is_as_seen(&read, &revision)
+            };
+            assert!(seen(Some(7), 1_000, modified_ns));
+            assert!(seen(None, 1_000, modified_ns));
+            assert_eq!(seen(Some(8), 1_000, modified_ns), !needs_number);
+            assert!(!seen(Some(7), 1_001, modified_ns));
+            assert!(!seen(Some(7), 1_000, modified_ns + 1));
+        }
     }
 
     #[test]

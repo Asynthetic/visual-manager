@@ -104,7 +104,8 @@ pub struct WorkspaceView {
     cleared: Option<String>,
     /// Files in the open folder that may have a preview, by their extension.
     images: HashSet<AssetId>,
-    /// Pictures whose size is known, but not whether their file is the right one.
+    /// Pictures whose size is known, but not whether their file is the right one: the
+    /// last survey has not seen it, or not as it is now.
     early: HashSet<Shown>,
     /// Reads what some files contain, to recognize their disk the next time.
     sampling: Option<Sampling>,
@@ -658,11 +659,11 @@ impl WorkspaceView {
         let probed = matches!(outcome, Outcome::Probed(_) | Outcome::Found { .. });
         let changed = self.previews.complete(id, outcome);
         if changed && probed {
-            // Another disk may be in the place of the right one. Its pictures must not
-            // shape anything that is saved.
-            match self.workspace.presence(shown.asset) {
-                Some(Presence::Found) => self.learn_size(shown),
-                _ => drop(self.early.insert(shown)),
+            // Another disk may be in the place of the right one, also since the last
+            // survey. Its pictures must not shape anything that is saved.
+            match self.is_surveyed(shown) {
+                true => self.learn_size(shown),
+                false => drop(self.early.insert(shown)),
             }
         }
         if changed {
@@ -679,20 +680,20 @@ impl WorkspaceView {
         }
     }
 
+    /// Whether a picture came from the very file that the last survey has found.
+    fn is_surveyed(&self, shown: Shown) -> bool {
+        let source = self.previews.source(shown);
+        let revision = self.workspace.revision(shown.asset);
+        self.workspace.presence(shown.asset) == Some(Presence::Found)
+            && source.is_some_and(|source| {
+                revision.is_none_or(|it| evidence::is_as_seen(&source.fingerprint, &it))
+            })
+    }
+
     /// Learns the sizes of pictures that were there before the survey, if it has found
     /// the very files that they came from.
     fn learn_early(&mut self) {
-        let is_right = |shown: &&Shown| {
-            let asset = shown.asset;
-            let source = self.previews.source(**shown).map(|it| it.fingerprint);
-            let revision = self.workspace.revision(asset);
-            self.workspace.presence(asset) == Some(Presence::Found)
-                && source.zip(revision).is_some_and(|(source, revision)| {
-                    source.size == revision.size
-                        && source.modified_ns == revision.modified_ns.into()
-                        && revision.file.is_none_or(|file| file == source.file)
-                })
-        };
+        let is_right = |shown: &&Shown| self.is_surveyed(**shown);
         let right: Vec<_> = self.early.iter().filter(is_right).copied().collect();
         for shown in right {
             self.learn_size(shown);
@@ -833,10 +834,17 @@ impl WorkspaceView {
         Some(self.workspace.scene().get(object)?.payload.shown())
     }
 
-    /// Size of the media the way that an object shows it, once known.
+    /// Size of the media the way that an object shows it, once known. If the file was
+    /// edited since the last survey, only its picture says so.
     pub fn pixels(&self, object: ObjectId) -> Option<(u32, u32)> {
         let shown = self.shown(object)?;
-        Some(shown.turn.sides(self.workspace.pixels(shown.asset)?))
+        let asset = shown.asset;
+        let is_absent = matches!(self.workspace.presence(asset), Some(Presence::Absent(_)));
+        let source = self.previews.source(shown).filter(|_| !is_absent);
+        let size = source.map(|source| (source.width, source.height));
+        let size = size.filter(|&(width, height)| width > 0 && height > 0);
+        let size = size.or_else(|| self.workspace.pixels(asset));
+        Some(shown.turn.sides(size?))
     }
 
     /// Why an object has no preview, unless it may still get one.
@@ -1494,7 +1502,7 @@ pub mod tests {
         time::Instant,
     };
     use visual_manager_core::{
-        layout,
+        document, layout,
         previews::{Job, Limits, TIERS},
         store::{self, Replace},
     };
@@ -2001,6 +2009,108 @@ pub mod tests {
         settle(&view, cx);
         let (object, pixels) = shape(&view, cx);
         assert!(object.settled && pixels.is_some_and(|size| size != (640, 360)));
+    }
+
+    /// What is saved about the picture at `path`: its object and its size.
+    fn saved_shape(
+        view: &Entity<WorkspaceView>,
+        path: &Path,
+        cx: &mut VisualTestContext,
+    ) -> (document::Object, Option<(u32, u32)>) {
+        view.read_with(cx, |view, _| {
+            let view = &view.workspace;
+            let now = view.snapshot(Canvas::default().looks_at());
+            let is_it = |asset: &&document::Asset| asset.locator.as_path() == path;
+            let asset = now.assets.iter().find(is_it).unwrap();
+            let shows_it = |object: &&document::Object| object.asset == asset.key;
+            (*now.objects.iter().find(shows_it).unwrap(), asset.pixels)
+        })
+    }
+
+    /// Looks at the files again, as Ctrl+R does.
+    fn look_again(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            view.survey(view.workspace.known(), cx);
+        });
+        settle(view, cx);
+    }
+
+    /// Nobody has looked at the picture before the card is changed.
+    #[gpui::test]
+    fn a_card_that_is_changed_while_it_is_open_shapes_nothing(cx: &mut TestAppContext) {
+        let place = Fixture::new(0);
+        let media = place.0.join("media");
+        fs::create_dir(&media).unwrap();
+        let last = media.join("z.png");
+        let picture = |path: &str| {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            fs::copy(source, &last).unwrap();
+        };
+        let others = |longer: usize| {
+            for index in 0..600 {
+                let path = media.join(format!("{index:03}.txt"));
+                fs::write(path, "x".repeat(index + longer)).unwrap();
+            }
+        };
+        picture("../public/fixtures/mock-image.png");
+        others(1);
+        let (view, cx) = open_view(Some(media.clone()), cx);
+        settle(&view, cx);
+        let unseen = saved_shape(&view, &last, cx);
+        assert_eq!((unseen.0.settled, unseen.1), (false, None));
+
+        picture("media-linux/tests/adam7.png");
+        others(1_001);
+        // The window comes back to the front, and the user looks at the picture.
+        let shown = view.update(cx, |view, cx| {
+            view.previews.recheck();
+            view.canvas.look_from(unseen.0.bounds.origin, 1.0);
+            cx.notify();
+            let objects = view.workspace.scene().objects().iter();
+            objects.last().unwrap().payload.shown()
+        });
+        settle(&view, cx);
+        let is_there = view.read_with(cx, |view, _| view.previews.source(shown).is_some());
+        assert!(is_there, "or this shows nothing");
+        assert_eq!(saved_shape(&view, &last, cx), unseen);
+        look_again(&view, cx);
+        cx.simulate_prompt_answer("Not Now");
+        cx.run_until_parked();
+        assert_eq!(saved_shape(&view, &last, cx), unseen);
+
+        // The first card is back.
+        picture("../public/fixtures/mock-image.png");
+        others(1);
+        look_again(&view, cx);
+        let (object, pixels) = saved_shape(&view, &last, cx);
+        assert_eq!((object.settled, pixels), (true, Some((640, 360))));
+    }
+
+    #[gpui::test]
+    fn an_edited_picture_is_shown_in_its_shape_at_once_and_learned_later(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let path = fixture.0.join("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let before = saved_shape(&view, &path, cx);
+        assert!(before.0.settled);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("media-linux/tests/adam7.png");
+        fs::copy(source, &path).unwrap();
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            cx.notify();
+        });
+        settle(&view, cx);
+        let shown = view.read_with(cx, |view, _| {
+            view.pixels(view.workspace.scene().objects()[0].id)
+        });
+        assert_eq!(shown, Some((32, 24)));
+        assert_eq!(saved_shape(&view, &path, cx), before);
+        look_again(&view, cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(saved_shape(&view, &path, cx), (before.0, Some((32, 24))));
     }
 
     #[gpui::test]
