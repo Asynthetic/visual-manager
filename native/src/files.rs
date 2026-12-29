@@ -90,8 +90,11 @@ struct Kept {
     saved: Option<State>,
     /// What the last save wrote, for as long as a power failure could undo it.
     doubtful: Option<Arc<Document>>,
-    /// The contents of the last copy, or of the one being written.
+    /// The contents of the last copy, or of the one being written, if it refers to the
+    /// file as it is now.
     copied: Option<State>,
+    /// There may be a copy, whatever is in it.
+    has_copy: bool,
 }
 
 impl Kept {
@@ -372,12 +375,8 @@ impl WorkspaceView {
             window.set_window_edited(edited);
             window.set_document_path(self.files.file.as_ref().map(|file| &*file.path));
         }
-        let (now, kept) = (self.workspace.state(), &self.files.kept);
-        let needs_copy = kept.needs_copy(now);
-        // Undone again. The copy would offer work that nobody misses.
-        if kept.is_safe(now) && kept.copied.is_some() && self.files.saving.is_none() {
-            self.discard_copies();
-        }
+        self.discard_unneeded();
+        let needs_copy = self.files.kept.needs_copy(self.workspace.state());
         if needs_copy && self.files.backup.is_none() && self.files.keeper.is_some() {
             self.files.backup = Some(cx.spawn(async move |view, cx| {
                 cx.background_executor().timer(BACKUP_DELAY).await;
@@ -390,6 +389,14 @@ impl WorkspaceView {
                     cx.notify();
                 });
             }));
+        }
+    }
+
+    /// If everything has been undone again. A copy would offer work that nobody misses.
+    fn discard_unneeded(&mut self) {
+        let kept = &self.files.kept;
+        if kept.has_copy && kept.is_safe(self.workspace.state()) && !self.is_saving() {
+            self.discard_copies();
         }
     }
 
@@ -449,6 +456,7 @@ impl WorkspaceView {
         let (sender, answer) = channel();
         keeper.order(Order::Write(document, origin, recovered, sender));
         self.files.kept.copied = Some(state);
+        self.files.kept.has_copy = true;
         Some(answer)
     }
 
@@ -481,6 +489,7 @@ impl WorkspaceView {
         if let Some(keeper) = &self.files.keeper {
             keeper.order(Order::Leave);
         }
+        self.files.kept.has_copy = false;
     }
 
     /// Unsaved work has been saved or is not wanted.
@@ -492,12 +501,14 @@ impl WorkspaceView {
             recovery::forget(&copy);
         }
         self.files.kept.copied = None;
+        self.files.kept.has_copy = false;
     }
 
     /// Keeps a copy of unsaved work if the app has to quit without asking, which
     /// happens when macOS logs out.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         self.release();
+        self.discard_unneeded();
         if !self.is_unwanted() || self.is_saving() {
             // Another one beside it if it has been left already.
             if self.files.kept.copied != Some(self.workspace.state()) {
@@ -905,6 +916,7 @@ impl WorkspaceView {
             self.files.abandoned.retain(|other| other != copy);
             self.files.recovered = recovered;
             self.files.kept.saved = None;
+            self.files.kept.has_copy = true;
         }
         if !remarks.is_empty() {
             let why = format!("{} The original file stays as it is.", remarks.join(" "));
@@ -1048,6 +1060,7 @@ impl WorkspaceView {
             saved: Some(state),
             doubtful: doubtful.clone(),
             copied: None,
+            has_copy: self.files.kept.has_copy,
         };
         // Forces an update of the path that the window stands for.
         self.files.shown = Default::default();
@@ -3114,6 +3127,46 @@ mod tests {
         assert!(!cx.has_pending_prompt() && !edited(&view, cx));
         crash(&view, cx);
         assert_eq!(folder.paths().len(), 0);
+    }
+
+    /// The copy is of an earlier state than the one that was saved and the one after it.
+    /// It may also be the one that the work was recovered from.
+    #[gpui::test]
+    fn a_copy_from_before_a_save_goes_when_a_later_change_is_undone(cx: &mut TestAppContext) {
+        for (recovers, quits) in [(false, false), (false, true), (true, false), (true, true)] {
+            let folder = Crashed::new(&[]);
+            let media = Fixture::new(3);
+            let (mut view, mut cx) = open(media.0.clone(), cx);
+            folder.keep(&view, cx);
+            move_object(&view, 0, (300., 0.), cx);
+            wait_for_copies(cx);
+            if recovers {
+                crash(&view, cx);
+                (view, cx) = open_view(None, cx);
+                folder.offer(&view, cx);
+                answer("Recover", cx);
+                finish(&view, cx);
+            }
+            assert_eq!(folder.paths().len(), 1);
+            view.update_in(cx, |view, window, cx| {
+                // Changed while it is being saved, and undone before the next frame.
+                let (state, file) = (view.workspace.state(), folder.folder.0.join("w.vmanager"));
+                let saved = store::save(&snapshot(view), &file, Replace::Any).unwrap();
+                view.canvas.select_all(view.workspace.scene());
+                assert!(view.workspace.duplicate(&mut view.canvas));
+                view.wrote(file, state, saved, None, None, window, cx);
+                assert!(view.is_edited());
+                assert!(view.workspace.undo(&mut view.canvas));
+                assert!(!view.is_edited());
+                match quits {
+                    true => view.quit(cx),
+                    false => cx.notify(),
+                }
+            });
+            cx.run_until_parked();
+            crash(&view, cx);
+            assert_eq!(folder.paths().len(), 0, "{recovers} {quits}");
+        }
     }
 
     /// Nobody in that session learns how the save ends, but its file tells the next.
