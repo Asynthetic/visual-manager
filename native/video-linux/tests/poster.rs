@@ -9,7 +9,7 @@ use std::{
     ffi::CString,
     fs::{self, File},
     io::{Seek, SeekFrom, Write},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::FileExt},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -718,6 +718,94 @@ fn a_part_with_many_frames_is_not_searched() {
     // The twelve of the first part and one behind them. Any place that was looked for in
     // the second part would give another one.
     assert_eq!(cost.packets, 13);
+}
+
+/// `listed.mp4` without its list, but with its four parts of half a second again and
+/// again, each with this many bytes for its frames. Most of them are holes.
+fn in_parts(name: &str, count: u32, bytes: u32) -> Copy {
+    let listed = fs::read(fixture("listed.mp4")).unwrap();
+    let (list, _) = find_box(&listed, b"sidx");
+    let mut parts = Vec::new();
+    let mut rest = &listed[find_box(&listed, b"moof").0..];
+    while !rest.is_empty() {
+        let (data, length) = find_box(rest, b"mdat");
+        let (part, others) = rest.split_at(data + length);
+        let mut part = part.to_vec();
+        put(&mut part, b"mdat", 0, 8 + bytes);
+        parts.push((data as u64 + 8, part));
+        rest = others;
+    }
+    let copy = Copy::with(name, &listed[..list]);
+    let file = File::options().write(true).open(&copy.0).unwrap();
+    let mut at = list as u64;
+    let kinds = parts.len();
+    for number in 0..count {
+        let (data, part) = &mut parts[number as usize % kinds];
+        put(part, b"tfdt", 16, number * 8_000);
+        file.write_all_at(part, at).unwrap();
+        at += *data + u64::from(bytes);
+    }
+    file.set_len(at).unwrap();
+    copy
+}
+
+#[test]
+fn a_film_in_many_parts_without_a_list_of_them_has_a_poster() {
+    // Five minutes. FFmpeg reads the head of every part.
+    let copy = in_parts("parts.mp4", 600, 150_000);
+    let cancelled = AtomicBool::new(false);
+    let long = video::probe(&copy.0, &cancelled).unwrap().duration.unwrap();
+    assert!(long.abs_diff(Duration::from_secs(300)) < Duration::from_millis(2));
+    let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
+    assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, "parts.mp4");
+    assert_eq!(cost.packets, 2, "{cost:?}");
+    assert!(cost.bytes < 8 << 20, "{cost:?}");
+}
+
+#[test]
+fn a_film_in_too_many_parts_shows_its_beginning() {
+    // So little data for each part that FFmpeg reads it to get to the next one, 80 MiB
+    // in all.
+    let copy = in_parts("small-parts.mp4", 2_600, 32_000);
+    let cancelled = AtomicBool::new(false);
+    let probe = video::probe(&copy.0, &cancelled).unwrap();
+    // Nobody knows how long it is, and the length of the beginning would be wrong.
+    assert_eq!(probe.duration, None);
+    let lines = details(&copy.0, &cancelled).unwrap();
+    assert_eq!(lines.video.unwrap().duration, None);
+    let (picture, cost) = poster_observed(&copy.0, 4000, &cancelled, BUDGET, |_| {});
+    assert_close(quarters(&picture.unwrap()), UPRIGHT, 3, "small-parts.mp4");
+    assert_eq!(cost.packets, 2, "{cost:?}");
+}
+
+#[test]
+fn only_so_many_listed_parts_are_believed() {
+    // FFmpeg puts each part in front of all that come later in the file, so it would
+    // move 130,000 of them again and again.
+    const MOST: usize = 65_535;
+    let listed = fs::read(fixture("listed.mp4")).unwrap();
+    let (list, length) = find_box(&listed, b"sidx");
+    let (first, more) = find_box(&listed, b"mdat");
+    let list_of = |after: u32, duration: u32| {
+        let head = numbers(&[0, 1, 16_000, 0, after, MOST as u32]);
+        let parts = numbers(&[16, duration, 0]).repeat(MOST);
+        boxed(b"sidx", &[head, parts].concat())
+    };
+    let lists = [list_of(1 << 28, 1), list_of(1 << 27, 2)].concat();
+    let in_front = [&listed[..list], &lists, &listed[list + length..]].concat();
+    let copy = Copy::with("lists.mp4", &in_front);
+    let probe = video::probe(&copy.0, &AtomicBool::new(false)).unwrap();
+    // That of the first list. FFmpeg would take the one of the second.
+    let long = probe.duration.unwrap();
+    assert!(long < Duration::from_secs(5), "{long:?}");
+    assert!(poster(&copy.0, 64).is_ok());
+    // The film ends there if they come later.
+    let behind = first + more;
+    let parts = [&listed[list + length..behind], &lists, &listed[behind..]].concat();
+    let copy = Copy::with("later-lists.mp4", &[&listed[..list], &parts].concat());
+    let probe = video::probe(&copy.0, &AtomicBool::new(false)).unwrap();
+    assert_eq!(probe.duration, None);
+    assert!(poster(&copy.0, 64).is_ok());
 }
 
 /// `h264.mp4` with other tables and edits.

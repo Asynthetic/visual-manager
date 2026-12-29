@@ -418,7 +418,9 @@ void vm_close(VmVideo *v) {
 
 static int start(VmVideo *v, const char *name, int64_t max_pixels, int threads,
                  int keep_cut, VmInfo *info) {
-    enum { BUFFER = 128 << 10 };
+    // FFmpeg fills all of it after every jump, also for the few bytes that say where the
+    // next part of a film is. Frames do not go through it. outline.rs counts on this size.
+    enum { BUFFER = 4 << 10 };
     const AVInputFormat *kind = p_av_find_input_format(name);
     if (!kind)
         return VM_UNSUPPORTED;

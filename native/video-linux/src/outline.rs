@@ -39,6 +39,17 @@ const MAX_REPEATS: u64 = 16;
 /// Most bytes that describe the frames of a track. Usual are less than a thousand.
 const MAX_DESCRIPTION: u64 = 512 << 10;
 
+/// Most bytes that FFmpeg may read to find all parts of a fragmented film. A quarter
+/// of what a probe may read is left for the rest.
+const MAX_HEADS: u64 = 48 << 20;
+/// What it reads behind a box that it jumps over, the size of its buffer in `shim.c`.
+const JUMP: u64 = 4 << 10;
+/// It does not jump over less than this and its buffer, but reads on.
+const SHORT: u64 = (32 << 10) + JUMP;
+/// Most parts that lists of them may have together, which is as many as one can have. A
+/// list can say that its parts are in front of all others, and FFmpeg moves those then.
+const MAX_LISTED: u64 = 65_535;
+
 /// Most bytes of Matroska that describe a film and its tracks. In memory they can take
 /// thirty times as much. Usual are a few thousand, and fonts are somewhere else.
 const MAX_TRACKS: u64 = 4 << 20;
@@ -46,13 +57,20 @@ const MAX_TRACKS: u64 = 4 << 20;
 /// keyframe every second takes one MiB.
 const MAX_INDEX: u64 = 8 << 20;
 
+/// What FFmpeg may see of a file.
+pub struct Shown {
+    pub patches: Vec<Patch>,
+    /// It is only the beginning of the film, so nobody knows how long that is.
+    pub is_beginning: bool,
+}
+
 /// What to read instead, so that FFmpeg sees one video and nothing that a picture does
 /// not need. A film that this does not understand is left to FFmpeg as it is.
-pub fn patches<C: Deref<Target = AtomicBool>>(
+pub fn shown<C: Deref<Target = AtomicBool>>(
     input: &Input<C>,
     size: u64,
     demuxer: Demuxer,
-) -> Result<Vec<Patch>, MediaError> {
+) -> Result<Shown, MediaError> {
     let outline = Outline {
         input,
         size,
@@ -60,7 +78,10 @@ pub fn patches<C: Deref<Target = AtomicBool>>(
     };
     match demuxer {
         Demuxer::Movie => outline.movie(),
-        Demuxer::Matroska => outline.matroska(),
+        Demuxer::Matroska => Ok(Shown {
+            patches: outline.matroska()?,
+            is_beginning: false,
+        }),
     }
 }
 
@@ -158,13 +179,26 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
         Ok(())
     }
 
-    fn movie(&self) -> Result<Vec<Patch>, MediaError> {
+    fn movie(&self) -> Result<Shown, MediaError> {
         let mut hidden = Vec::new();
         let (mut has_header, mut spare) = (false, None);
+        let (mut parts, mut listed, mut is_listed) = (None, 0, false);
         self.atoms(0, self.size, &mut |atom| {
             match &atom.kind {
                 // The parts of a fragmented film follow, which can be thousands.
-                b"moof" if has_header => return Ok(false),
+                b"moof" if has_header => {
+                    parts = Some(atom.at);
+                    return Ok(false);
+                }
+                b"sidx" if has_header => {
+                    let count = self.parts_in(&atom)?;
+                    if listed + count > MAX_LISTED {
+                        hidden.push(name(&atom));
+                    } else {
+                        listed += count;
+                        is_listed |= self.is_complete(&atom)?;
+                    }
+                }
                 b"moov" | b"hoov" if !has_header && self.is_header(&atom)? => {
                     has_header = true;
                     self.header(&atom, &mut hidden)?;
@@ -180,7 +214,77 @@ impl<C: Deref<Target = AtomicBool>> Outline<'_, C> {
             self.header(&atom, &mut hidden)?;
         }
         // A box without a meaning.
-        Ok(hidden.into_iter().map(|at| (at, *b"skip")).collect())
+        let hide = |at| (at, *b"skip");
+        let mut patches: Vec<Patch> = hidden.into_iter().map(hide).collect();
+        // With a complete list, FFmpeg reads only the first part now.
+        let rest = match parts.filter(|_| !is_listed) {
+            Some(at) => self.rest(at, listed)?,
+            None => None,
+        };
+        // A box with a length of zero goes on to the end of the file.
+        patches.extend(rest.into_iter().flat_map(|at| [(at, [0; 4]), hide(at + 4)]));
+        Ok(Shown {
+            patches,
+            is_beginning: rest.is_some(),
+        })
+    }
+
+    /// FFmpeg reads the heads of all parts of a fragmented film that has no complete list
+    /// of them. Returns where it has to stop so that this ends, if it has to. The parts
+    /// begin at `at`, and lists in front of them have `listed` ones.
+    fn rest(&self, mut at: u64, mut listed: u64) -> Result<Option<u64>, MediaError> {
+        // Every box is paid for.
+        const LEAST: u64 = 64;
+        self.left.set(u32::MAX);
+        let (mut left, mut has_frames) = (MAX_HEADS, false);
+        while let Some(atom) = self.atom(at, self.size)? {
+            let length = atom.end - atom.at;
+            let cost = match &atom.kind {
+                b"moof" | b"sidx" => length,
+                _ if length <= SHORT => length,
+                _ => JUMP,
+            };
+            if atom.kind == *b"sidx" {
+                listed += self.parts_in(&atom)?;
+            }
+            let rest = left.checked_sub(cost.max(LEAST));
+            if has_frames && (rest.is_none() || listed > MAX_LISTED) {
+                return Ok(Some(atom.at));
+            }
+            left = rest.unwrap_or(0);
+            has_frames |= atom.kind == *b"mdat";
+            at = atom.end;
+        }
+        Ok(None)
+    }
+
+    /// Where the entries of a list of parts begin. Two times in front of them have 64
+    /// bits in the second version.
+    fn entries(&self, sidx: &Part<[u8; 4]>) -> Result<u64, MediaError> {
+        let ([version], _) = self.bytes(sidx.body)?;
+        Ok(sidx.body + if version == 0 { 24 } else { 32 })
+    }
+
+    /// How many parts a list has.
+    fn parts_in(&self, sidx: &Part<[u8; 4]>) -> Result<u64, MediaError> {
+        let count = self.bytes(self.entries(sidx)? - 2)?.0;
+        Ok(u16::from_be_bytes(count).into())
+    }
+
+    /// Whether a list has all parts up to the end of the film. Only another list may be
+    /// behind them, which has its length at its end.
+    fn is_complete(&self, sidx: &Part<[u8; 4]>) -> Result<bool, MediaError> {
+        const ENTRY: usize = 12;
+        let first = self.entries(sidx)?;
+        // How far the first part is from the list.
+        let distance = self.number(first - 8)?;
+        let mut entries = vec![0; self.parts_in(sidx)? as usize * ENTRY];
+        self.input.read_from(first, &mut entries)?;
+        let sizes = entries.as_chunks::<ENTRY>().0.iter();
+        let sizes = sizes.map(|[a, b, c, d, ..]| u64::from(u32::from_be_bytes([*a, *b, *c, *d])));
+        let end = sidx.end + sizes.sum::<u64>();
+        let other = u64::from(self.number(self.size.saturating_sub(4))?);
+        Ok(distance == 0 && (end == self.size || end + other == self.size))
     }
 
     /// Whether FFmpeg takes this for the header of a film. Some recorders give it its

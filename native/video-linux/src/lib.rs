@@ -109,7 +109,8 @@ pub struct Probe {
     pub orientation: Orientation,
     pub codec: Codec,
     pub color: Color,
-    /// `None` when the file does not say, as in an unfinished recording.
+    /// `None` when the file does not say, as in an unfinished recording, or when it is
+    /// too long to find out.
     pub duration: Option<Duration>,
     /// Average or nominal frames per second, if the file says.
     pub frame_rate: Option<f64>,
@@ -132,9 +133,7 @@ pub fn supported(path: &Path) -> bool {
 /// because nothing here maps it to SDR yet.
 pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
     let meter = Arc::default();
-    reading(path, cancelled, PROBE_BYTES, &meter, |film| {
-        Ok(film.open(film.budget, Cut::Hide)?.1)
-    })
+    reading(path, cancelled, PROBE_BYTES, &meter, |film| film.probe())
 }
 
 /// Reads what [`probe`] does, for the user to read. Nothing else from the file gets
@@ -142,7 +141,7 @@ pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
 pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaError> {
     let meter = Arc::default();
     let (demuxer, probe) = reading(path, cancelled, PROBE_BYTES, &meter, |film| {
-        Ok((film.demuxer, film.open(film.budget, Cut::Hide)?.1))
+        Ok((film.demuxer, film.probe()?))
     })?;
     let is = |kind: &str| {
         path.extension()
@@ -181,7 +180,8 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
 ///
 /// `cancelled` is checked before every read, packet and frame. A system call, the
 /// decoding of one frame and a search in the index cannot be interrupted. An index that
-/// would make a search long is not used; the film is decoded from its start then.
+/// would make a search long is not used; the film is decoded from its start then. Of one
+/// in more parts than can be read, without a list of them, only the beginning is tried.
 pub fn poster(path: &Path, max_pixel: u32, cancelled: &AtomicBool) -> Result<Pixels, MediaError> {
     poster_observed(path, max_pixel, cancelled, POSTER_BYTES, |_| {}).0
 }
@@ -249,9 +249,19 @@ struct Film<'a> {
     meter: Arc<Meter>,
     /// Hides what FFmpeg must not see.
     patches: Arc<[Patch]>,
+    /// Only the beginning is shown, because the film has too many parts.
+    is_beginning: bool,
 }
 
 impl<'a> Film<'a> {
+    fn probe(&self) -> Result<Probe, MediaError> {
+        let (_, mut probe) = self.open(self.budget, Cut::Hide)?;
+        if self.is_beginning {
+            probe.duration = None;
+        }
+        Ok(probe)
+    }
+
     /// Opens the video at its start. Reading ends when all handles have read `limit`
     /// bytes together.
     fn open(&self, limit: u64, cut: Cut) -> Result<(Handle<&'a AtomicBool>, Probe), MediaError> {
@@ -329,7 +339,7 @@ fn reading<T>(
             meter.clone(),
             nothing,
         );
-        let patches = outline::patches(&input, size, demuxer)?;
+        let shown = outline::shown(&input, size, demuxer)?;
         work(&Film {
             file: file.clone(),
             fingerprint,
@@ -337,7 +347,8 @@ fn reading<T>(
             cancelled,
             budget,
             meter: meter.clone(),
-            patches: patches.into(),
+            patches: shown.patches.into(),
+            is_beginning: shown.is_beginning,
         })
     });
     if !matches!(result, Err(MediaError::Cancelled)) {
