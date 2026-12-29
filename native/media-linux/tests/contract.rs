@@ -212,6 +212,22 @@ fn inks_are_converted() {
 }
 
 #[test]
+fn a_profile_in_as_many_parts_as_there_can_be_is_used() {
+    let directory = Directory::new();
+    let mut profile = ColorProfile::new_display_p3().encode().unwrap();
+    // What follows the profile does not matter.
+    profile.resize(profile.len().next_multiple_of(255), 0);
+    let red = [212, 63, 51].repeat(64 * 64);
+    let mut bytes = jpeg_with(64, 64, &red, false);
+    for (part, at) in profile.chunks(profile.len() / 255).zip(1..=u8::MAX).rev() {
+        let segment = [&b"ICC_PROFILE\0"[..], &[at, 255], part].concat();
+        bytes = with_segment(&bytes, 0xe2, &segment);
+    }
+    let pixels = decode(&directory.file("a.jpg", bytes), 64).unwrap();
+    assert_close(pixels.bgra[..4].try_into().unwrap(), [38, 43, 229, 255]);
+}
+
+#[test]
 fn a_file_cut_short_is_corrupt_and_one_with_a_tail_is_not() {
     let directory = Directory::new();
     for (name, bytes) in [("a.jpg", jpeg(320, 240)), ("a.png", png(320, 240))] {

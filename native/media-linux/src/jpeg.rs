@@ -68,7 +68,9 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
         .filter(|(width, height, ..)| *width > 0 && *height > 0)
         .ok_or(MediaError::Corrupt)?;
     parts.sort_by_key(|(index, ..)| *index);
-    let expected = parts.iter().zip(1..).all(|((index, ..), at)| *index == at);
+    // With an end, because an open range counts on past the last of 255 parts.
+    let mut numbered = parts.iter().zip(1..=u8::MAX);
+    let expected = numbered.all(|((index, ..), at)| *index == at);
     let whole = expected
         && parts
             .first()

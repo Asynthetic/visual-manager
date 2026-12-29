@@ -284,6 +284,10 @@ pub fn decode(path: &Path, max_pixel: u32, cancelled: &AtomicBool) -> Result<Pix
 /// Estimates the most memory that [`decode`] uses at once. The `compare` example
 /// prints it next to measured peaks. A RAW file counts by the pixels of its
 /// largest preview and the bytes of the longest, whatever the size of the file.
+///
+/// The color profile of a JPEG is not counted, though there are three copies of it: one
+/// made here and two in libjpeg-turbo, whose Rust interface cannot turn them off. Most
+/// have a few KB, and none can have more than 16 MiB.
 pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let pixels = u64::from(probe.width) * u64::from(probe.height);
     let longest = probe.width.max(probe.height).max(1);
