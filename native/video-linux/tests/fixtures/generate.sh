@@ -1,7 +1,7 @@
 #!/bin/bash
-# Writes the fixtures next to this script, with ffmpeg 9.1, from those of the macOS
-# crate and without encoding anything. They are committed, so the tests do not need
-# ffmpeg. All other fixtures are read from native/video/tests/fixtures.
+# Writes the fixtures next to this script, with ffmpeg 9.1, most of them from those of
+# the macOS crate. They are committed, so the tests do not need ffmpeg. All other
+# fixtures are read from native/video/tests/fixtures.
 set -euo pipefail
 cd "$(dirname "$0")"
 from=../../../video/tests/fixtures
@@ -18,4 +18,7 @@ ff -i $from/h264.mp4 -i $from/sound-only.mp4 -c copy -movflags frag_keyframe+emp
 # Needs a key that nobody has. The only one that differs each time, by a random number.
 ff -i $from/h264.mp4 -c copy -encryption_scheme cenc-aes-ctr \
   -encryption_key 00112233445566778899aabbccddeeff -encryption_kid 0123456789abcdef0123456789abcdef protected.mp4
+# Four quarters in RGB, large enough for the matrix of high definition.
+ff -f lavfi -i "color=0xC02020:s=640x360:r=5:d=0.2[a];color=0x20A040:s=640x360:r=5:d=0.2[b];color=0x2040C0:s=640x360:r=5:d=0.2[c];color=0x808080:s=640x360:r=5:d=0.2[d];[a][b]hstack[t];[c][d]hstack[u];[t][u]vstack,format=gbrp" \
+  -c:v libx264rgb -qp 0 -threads 1 -flags +bitexact rgb-wide.mp4
 ls -l

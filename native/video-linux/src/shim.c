@@ -651,10 +651,13 @@ int vm_picture(VmVideo *v, int width, int height, int colors, int full_range,
             SWS_AREA | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, NULL, NULL, NULL);
         if (!v->scaler)
             return VM_UNSUPPORTED;
-        // Fails for frames that are RGB already, which have no matrix.
-        p_sws_setColorspaceDetails(
-            v->scaler, p_sws_getCoefficients(colors), full_range,
-            p_sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+        // The scaler turns RGB into YUV and back. This would set the matrix of the way
+        // back alone.
+        const AVPixFmtDescriptor *is = p_av_pix_fmt_desc_get(from->format);
+        if (is && !(is->flags & AV_PIX_FMT_FLAG_RGB))
+            p_sws_setColorspaceDetails(
+                v->scaler, p_sws_getCoefficients(colors), full_range,
+                p_sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
     }
     int made = p_sws_scale(v->scaler, (const uint8_t *const *)from->data,
                            from->linesize, 0, from->height, to->data,

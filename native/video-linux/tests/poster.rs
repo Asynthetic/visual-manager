@@ -117,6 +117,13 @@ fn a_poster_skips_the_black_start_and_keeps_the_colors() {
 }
 
 #[test]
+fn rgb_in_high_definition_keeps_its_colors() {
+    // It has no matrix, and the scaler must not get one because of the size.
+    let picture = poster(&fixture("rgb-wide.mp4"), 256).unwrap();
+    assert_close(quarters(&picture), UPRIGHT, 2, "rgb-wide.mp4");
+}
+
+#[test]
 fn a_good_keyframe_is_the_only_one_that_is_decoded() {
     for name in ["count-hevc-1080p60.mov", "count-h264-1080p30.mp4"] {
         let cancelled = AtomicBool::new(false);
