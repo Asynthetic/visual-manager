@@ -463,6 +463,11 @@ impl Workspace {
         })
     }
 
+    /// How many new files wait for the answer to [`Self::doubts`], at no cost.
+    pub fn left_out(&self) -> usize {
+        self.strangers.len()
+    }
+
     /// Whether a known file was found in a folder.
     fn has_files_in(&self, folder: &Path) -> bool {
         let mut assets = self.catalog.iter().zip(&self.records);

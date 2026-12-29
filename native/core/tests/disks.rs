@@ -338,7 +338,9 @@ fn new_files_on_a_card_that_is_held_are_left_out_too() {
     assert!(applied.added.is_empty());
     let doubts = workspace.doubts().unwrap();
     assert_eq!((doubts.files, doubts.new), (COUNT, 1));
+    assert_eq!(workspace.left_out(), 1);
     let applied = workspace.accept();
+    assert_eq!(workspace.left_out(), 0);
     assert_eq!((applied.changed.len(), applied.added.len()), (COUNT, 1));
 }
 

@@ -775,10 +775,9 @@ impl WorkspaceView {
                 plural(count, "file")
             )),
         }
-        if let Some(new) = self.workspace.doubts().map(|doubts| doubts.new)
-            && new > 0
-        {
-            status.push_str(&format!(" · {} left out", plural(new, "new file")));
+        match self.workspace.left_out() {
+            0 => {}
+            new => status.push_str(&format!(" · {} left out", plural(new, "new file"))),
         }
         if self.is_saving() {
             status.push_str(" · Saving…");
