@@ -517,6 +517,7 @@ struct Turn {
     /// hand moves a file away that this computer has open and only then renames the new
     /// one, so the name is free for a moment, and nobody has it if the app ends there.
     _file: Option<File>,
+    /// None if it is no turn after all, and the name has to be looked at again.
     key: Option<FileKey>,
 }
 
@@ -569,8 +570,14 @@ fn take_turn(
             }
             Err(TryLockError::Error(error)) if !is_in_use(&error) => return Err(error),
             // It has been replaced, so its lock is worth nothing, and SMB may go on
-            // denying it. The caller sees that this is not the turn it needs.
-            Err(_) if !is_same(&file, path) => {}
+            // denying it. This is nobody's turn, even if the file is back by the time
+            // that the caller looks, since someone else has the lock.
+            Err(_) if !is_same(&file, path) => {
+                return Ok(Some(Turn {
+                    _file: None,
+                    key: None,
+                }));
+            }
             Err(_) if start.elapsed() > PATIENCE => {
                 let reason = "another program is using it";
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
@@ -1525,6 +1532,35 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!((rounds, tries, load(&path)), (2, 1, new.clone()));
         }
+    }
+
+    /// Whoever has the lock may have checked the file already, and be about to replace it.
+    #[test]
+    fn a_file_that_was_away_for_an_instant_still_needs_its_lock() {
+        let folder = Folder::new();
+        let (path, away) = (folder.0.join("a.vmanager"), folder.0.join("b.vmanager"));
+        let new = document(2, &folder.0);
+        save(&document(1, &folder.0), &path, Replace::Nothing).unwrap();
+        let mut tries = 0;
+        save_observed(&new, &path, Replace::Any, |at| {
+            match at {
+                Step::Lock => {
+                    tries += 1;
+                    if tries == 3 {
+                        fs::rename(&path, &away)?;
+                    }
+                    if tries <= 5 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                }
+                Step::Turn if away.exists() => fs::rename(&away, &path)?,
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((tries, load(&path)), (6, new));
+        assert_eq!(folder.names(), ["a.vmanager"]);
     }
 
     #[test]
