@@ -1456,6 +1456,77 @@ fn another_card_that_goes_while_it_is_read_is_not_taken_for_the_right_one() {
     }
 }
 
+/// They were listed, and deleted before anybody looked at them.
+#[test]
+fn files_that_go_while_they_are_listed_do_not_vouch_for_their_disk() {
+    for moment in 1..20 {
+        let folder = Folder::new(&CARD);
+        let root = folder.root();
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &root);
+        let saved = sizes(&workspace, &root);
+        exchange_card(&watcher, &root);
+        follow_with(&watcher, &mut workspace, everything());
+        assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+
+        let calls = Cell::new(0);
+        let delete = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == moment {
+                CARD.map(|name| fs::remove_file(root.join(name)).unwrap());
+            }
+            false
+        };
+        let question = ask(&workspace, everything()).unwrap();
+        let mut seen = live::look(question, Some(&*watcher), delete).unwrap();
+        let _ = workspace.reconcile(&mut seen, 100);
+        for name in CARD {
+            folder.write(name, "what is copied to the other card then");
+        }
+        follow_with(&watcher, &mut workspace, files(&folder, &CARD));
+        assert_eq!(sizes(&workspace, &root), saved, "{moment}");
+    }
+}
+
+/// Its place is empty before and after, as if nothing had been there.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_card_that_comes_and_goes_during_a_look_is_not_taken_for_the_right_one() {
+    use std::os::unix::fs::symlink;
+    let disk = PathBuf::from(format!("/dev/shm/vm-live-visit-{}", std::process::id()));
+    let moments = (1..12).flat_map(|comes| (comes + 1..12).map(move |goes| (comes, goes)));
+    for (comes, goes) in moments {
+        let folder = Folder::new(&["local", "card/1", "card/2", "card/3", "card/4"]);
+        let (root, card) = (folder.root(), folder.at("card"));
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &root);
+        let saved = sizes(&workspace, &card);
+        fs::remove_dir_all(&card).unwrap();
+        watcher.exchange(&card);
+        follow_with(&watcher, &mut workspace, everything());
+
+        exchange_card(&watcher, &disk);
+        let calls = Cell::new(0);
+        let visit = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == comes {
+                symlink(&disk, &card).unwrap();
+            } else if calls.get() == goes {
+                fs::remove_file(&card).unwrap();
+            }
+            false
+        };
+        let question = ask(&workspace, everything()).unwrap();
+        let mut seen = live::look(question, Some(&*watcher), visit).unwrap();
+        let _ = workspace.reconcile(&mut seen, 100);
+        let live = sizes(&workspace, &card);
+        follow_with(&watcher, &mut workspace, everything());
+        fs::remove_dir_all(&disk).unwrap();
+        let sizes = (live, sizes(&workspace, &card));
+        assert_eq!(sizes, (saved.clone(), saved), "{comes} {goes}");
+    }
+}
+
 /// What is held can only become the right one again by a look that judges all of it.
 #[test]
 fn a_disk_in_doubt_is_judged_even_if_it_was_there_all_the_time() {
