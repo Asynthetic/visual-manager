@@ -28,7 +28,7 @@ use std::{
 use visual_manager_core::{cache::Picture, geometry::Turn};
 
 use crate::{
-    Film, MediaError, Probe,
+    Codec, Film, MediaError, Probe,
     ffi::{Cut, Demuxer, Frame, Handle, Packet, Place},
     media,
     player::Source,
@@ -50,12 +50,15 @@ const SEEK_PACKETS: i32 = 1 << 18;
 const NEXT_BYTES: u64 = 256 << 20;
 const NEXT_PACKETS: i32 = 20_000;
 /// Most memory for decoded frames that decides how many threads there are. 4K with eight
-/// takes 500 MiB, and 8K gets five.
+/// takes 500 MiB, and 8K gets three to five.
 const FRAME_BYTES: u64 = 1_536 << 20;
 /// How much earlier another keyframe is looked for at first. It is four times as much with
 /// every try, and there are eight.
 const STEP_NS: i64 = 100_000_000;
 const STEP_END_NS: i64 = STEP_NS << 16;
+/// Packets behind the target that are decoded before that, and errors. No decoder holds back
+/// so many frames.
+const MOST_IN_VAIN: u32 = 64;
 
 /// Packets that cannot be read in a row before the film ends there.
 const MAX_FAILURES: u32 = 30;
@@ -87,6 +90,8 @@ pub struct Reader {
     /// Until a frame came out: an earlier time to look for a keyframe, and the step from
     /// there to the next one.
     earlier: Option<(i64, i64)>,
+    /// Packets behind the target and errors since the last keyframe that was looked for.
+    in_vain: u32,
     finisher: Option<((u32, Turn), Finisher)>,
 }
 
@@ -133,6 +138,7 @@ impl Reader {
                 target_ns: 0,
                 has_arrived: false,
                 earlier: None,
+                in_vain: 0,
                 finisher: None,
             })
         })
@@ -167,6 +173,7 @@ impl Reader {
 
     fn find_from(&mut self, mut time: i64, mut step: i64) -> Result<(), MediaError> {
         self.ahead = None;
+        self.in_vain = 0;
         let target = self.target_ns.max(self.first_ns);
         while step < STEP_END_NS {
             let mut place = self.handle()?.go(time)?;
@@ -217,14 +224,19 @@ impl Reader {
 }
 
 /// How many frames a decoder keeps, at most: those that others refer to, and for each
-/// thread the one that it works on, those it waits for and one that is ready.
-pub fn kept_frames(threads: i32) -> u64 {
-    8 + 4 * u64::from(threads.unsigned_abs())
+/// thread the one that it works on, those it waits for and one that is ready. That of H.264
+/// also keeps sixteen to put them in order, see shim.c.
+pub fn kept_frames(probe: &Probe, threads: i32) -> u64 {
+    let threads = u64::from(threads.unsigned_abs());
+    match probe.codec {
+        Codec::H264 if threads > 1 => 20 + 3 * threads,
+        _ => 8 + 4 * threads,
+    }
 }
 
 /// How many threads may decode a video.
 pub fn threads_for(probe: &Probe, most: i32) -> i32 {
-    let fits = |threads: &i32| kept_frames(*threads) * probe.frame_bytes <= FRAME_BYTES;
+    let fits = |threads: &i32| kept_frames(probe, *threads) * probe.frame_bytes <= FRAME_BYTES;
     (2..=most).rev().find(fits).unwrap_or(1)
 }
 
@@ -272,10 +284,21 @@ impl Source for Reader {
             self.handle()?.allow(NEXT_PACKETS, NEXT_BYTES);
         }
         loop {
-            let frame = self.handle()?.take()?;
+            let frame = match self.handle()?.take() {
+                // Nobody has to know of the damage if an earlier keyframe leads to a frame.
+                // Some decoders say so again and again, whatever they get.
+                Err(MediaError::Corrupt) if self.earlier.is_some() => {
+                    self.in_vain += 1;
+                    if self.in_vain <= MOST_IN_VAIN {
+                        continue;
+                    }
+                    None
+                }
+                frame => frame?,
+            };
             // Some films have keyframes that are not whole pictures. The decoder gives back
             // nothing until the frames behind them have added the rest.
-            if (frame.is_some() || self.is_drained)
+            if (frame.is_some() || self.is_drained || self.in_vain > MOST_IN_VAIN)
                 && let Some((time, step)) = self.earlier.take()
                 && (frame.as_ref()).is_none_or(|frame| frame.time_ns > self.target_ns)
             {
@@ -296,9 +319,13 @@ impl Source for Reader {
                 None => self.handle()?.packet(false),
             };
             match packet {
-                Ok(Some(_)) => {
+                Ok(Some(packet)) => {
                     self.failures = 0;
-                    self.handle()?.send(false)?;
+                    self.in_vain += u32::from(packet.order_ns > self.target_ns);
+                    match self.handle()?.send(false) {
+                        Err(MediaError::Corrupt) if self.earlier.is_some() => self.in_vain += 1,
+                        result => result?,
+                    }
                     continue;
                 }
                 // The index of an MP4 file says that there is another frame, so the file
