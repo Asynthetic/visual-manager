@@ -359,7 +359,7 @@ impl WorkspaceView {
 
     /// Applies what has been discovered since the last call and returns whether
     /// to keep checking.
-    fn ingest(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn ingest(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(trace) = &mut self.trace {
             trace.tick();
         }
@@ -608,7 +608,7 @@ impl WorkspaceView {
     }
 
     /// Starts as many jobs as the limits allow.
-    fn load_previews(&mut self, cx: &mut Context<Self>) {
+    pub fn load_previews(&mut self, cx: &mut Context<Self>) {
         loop {
             let mut jobs = Vec::new();
             for job in self.previews.dispatch_batch() {
@@ -854,6 +854,10 @@ impl WorkspaceView {
         match self.workspace.unconfirmed() {
             0 => {}
             count => status.push_str(&format!(" · {count} on a disk that is not confirmed")),
+        }
+        // A look while the window is open finds them without a question.
+        if self.live.is_watching() && self.workspace.is_in_doubt() {
+            status.push_str(" · Ctrl+R asks about them");
         }
         if let Some(remark) = self.live.remark() {
             status.push_str(&format!(" · {remark} (Ctrl+R looks again)"));

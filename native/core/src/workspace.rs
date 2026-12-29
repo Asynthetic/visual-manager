@@ -176,6 +176,8 @@ pub struct Workspace {
     unconfirmed: HashMap<AssetId, Revision>,
     /// Folders whose files are known since the last survey, for [`live::look`].
     judged: Arc<HashSet<FolderNumber>>,
+    /// Others that were looked at. The user can still say that they are right.
+    unproven: HashMap<FolderNumber, PathBuf>,
     id: DocumentId,
     next_key: u64,
     next_slot: usize,
@@ -209,6 +211,7 @@ impl Default for Workspace {
             strangers: Vec::new(),
             unconfirmed: HashMap::new(),
             judged: Arc::default(),
+            unproven: HashMap::new(),
             id: DocumentId::random(),
             next_key: 1,
             next_slot: 0,
@@ -243,6 +246,7 @@ impl Workspace {
         self.ingestion = Ingestion::Running(Progress::default());
         // Each survey has a watcher of its own.
         self.judged = Arc::default();
+        self.unproven.clear();
         self.forget_doubts();
     }
 
@@ -571,6 +575,8 @@ impl Workspace {
         }
         let strangers = std::mem::take(&mut self.strangers);
         self.admit(strangers, &mut applied);
+        let unproven = std::mem::take(&mut self.unproven).into_iter();
+        self.trust(unproven.map(|(number, path)| (path, number)).collect());
         self.exchanged = 0;
         self.choices += 1;
         self.history.record_permanent();
@@ -618,7 +624,7 @@ impl Workspace {
             self.note(finding, &mut applied);
         }
         self.admit(batch.observations, &mut applied);
-        Arc::make_mut(&mut self.judged).extend(batch.folders);
+        self.trust(batch.folders);
         if !batch.volumes.is_empty() {
             self.volumes = batch.volumes;
         }
@@ -631,6 +637,60 @@ impl Workspace {
             (Some(end), _) => Ingestion::Ended(batch.progress, end),
         };
         Some(applied)
+    }
+
+    /// Remembers that these folders are on the right disks, as long as they are watched. If
+    /// none of the known files at or below one was found, nothing says that of it: another
+    /// card can be there that is empty, and what is copied to it later has the same names.
+    fn trust(&mut self, mut folders: Vec<(PathBuf, FolderNumber)>) {
+        folders.retain(|(_, number)| !self.judged.contains(number));
+        if !folders.is_empty() {
+            let without = self.folders_without_files(&folders);
+            let judged = Arc::make_mut(&mut self.judged);
+            for (path, number) in folders {
+                if without.contains(&path) {
+                    self.unproven.insert(number, path);
+                } else {
+                    self.unproven.remove(&number);
+                    judged.insert(number);
+                }
+            }
+        }
+    }
+
+    /// Those of the folders that known files are said to be in, at any depth, although none
+    /// of them was found there.
+    fn folders_without_files(&self, folders: &[(PathBuf, FolderNumber)]) -> HashSet<PathBuf> {
+        let files = |is_found: bool| {
+            let assets = self.catalog.iter().zip(&self.records);
+            let mut last = None;
+            assets.filter_map(move |((id, asset), record)| {
+                let is_right =
+                    record.presence == Presence::Found && !self.unconfirmed.contains_key(&id);
+                let folder = asset.locator.as_path().parent()?;
+                // Files of one folder mostly follow one another.
+                (is_right == is_found && last.replace(folder) != Some(folder)).then_some(folder)
+            })
+        };
+        let mut without = HashSet::new();
+        for folder in files(false) {
+            for around in folder.ancestors() {
+                if !without.insert(around) {
+                    break;
+                }
+            }
+        }
+        let read: HashSet<&Path> = folders.iter().map(|(path, _)| path.as_path()).collect();
+        without.retain(|path| read.contains(path));
+        for folder in files(true) {
+            if without.is_empty() {
+                break;
+            }
+            for around in folder.ancestors() {
+                without.remove(around);
+            }
+        }
+        without.into_iter().map(Path::to_path_buf).collect()
     }
 
     /// Whether the last look at everything has held anything back, or found files that fit
@@ -803,7 +863,7 @@ impl Workspace {
             progress.directories = seen.folders.unwrap_or(progress.directories);
         }
         if seen.is_done() {
-            Arc::make_mut(&mut self.judged).extend(seen.judged.drain(..));
+            self.trust(std::mem::take(&mut seen.judged));
         }
         is_news.then_some(applied)
     }

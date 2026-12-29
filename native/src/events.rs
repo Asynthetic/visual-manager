@@ -6,6 +6,7 @@ use std::sync::Arc;
 use visual_manager_core::live::Watcher;
 
 /// Begins to listen. None if this system cannot be asked.
+#[cfg_attr(all(test, not(target_os = "linux")), allow(dead_code))]
 pub fn start() -> Option<Arc<dyn Watcher>> {
     #[cfg(target_os = "linux")]
     return Some(Arc::new(linux::Inotify::new()));
@@ -168,10 +169,12 @@ mod linux {
             self.add(folder, ALL | libc::IN_DONT_FOLLOW, |it| it.is_whole = true)
         }
 
-        fn watch_root(&self, root: &Path) -> Option<FolderNumber> {
+        fn watch_root(&self, root: &Path) {
             self.known().root = Some(root.into());
-            // Much else can happen there, for example in a home folder.
-            self.add(root.parent()?, COMING, |_| {})
+            if let Some(parent) = root.parent() {
+                // Much else can happen there, for example in a home folder.
+                self.add(parent, COMING, |_| {});
+            }
         }
 
         fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {

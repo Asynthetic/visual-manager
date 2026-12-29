@@ -27,9 +27,8 @@ pub trait Watcher: Send + Sync {
     /// right before the folder is read, so that nothing can happen unnoticed between.
     /// Returns its number, unless it cannot be watched.
     fn watch(&self, folder: &Path) -> Option<FolderNumber>;
-    /// Reports when the folder that is read as a whole comes, goes or is replaced. Returns
-    /// the number of the one around it as [`Self::watch`] does.
-    fn watch_root(&self, root: &Path) -> Option<FolderNumber>;
+    /// Reports when the folder that is read as a whole comes, goes or is replaced.
+    fn watch_root(&self, root: &Path);
     /// Reports what happens to these files of a folder, and nothing else there. Returns
     /// its number as [`Self::watch`] does.
     fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber>;
@@ -374,8 +373,8 @@ pub struct Seen {
     pub(crate) is_all_read: bool,
     /// How many folders are read by now, if that is known.
     pub(crate) folders: Option<usize>,
-    /// Those that were looked at, to be known as judged once all of this is taken over.
-    pub(crate) judged: Vec<FolderNumber>,
+    /// Those that were looked at, see [`crate::workspace::Workspace::trust`].
+    pub(crate) judged: Vec<(PathBuf, FolderNumber)>,
     pub(crate) looked_at: HashSet<AssetId>,
     /// What it answers, in case it comes too late.
     pub pass: Pass,
@@ -417,12 +416,12 @@ impl Seen {
 }
 
 /// Lets a watcher report on all known files outside of the folder that is read, and
-/// returns the folders that they are in.
+/// returns the folders that they are in, with their numbers.
 pub(crate) fn watch_known(
     watcher: &dyn Watcher,
     root: Option<&Path>,
     known: &[Known],
-) -> Vec<FolderNumber> {
+) -> Vec<(PathBuf, FolderNumber)> {
     let mut folders: BTreeMap<&Path, Vec<&OsStr>> = BTreeMap::new();
     for known in known {
         let path = known.locator.as_path();
@@ -432,7 +431,10 @@ pub(crate) fn watch_known(
             folders.entry(folder).or_default().push(name);
         }
     }
-    let watch = |(folder, names): (&Path, Vec<_>)| watcher.watch_files(folder, &names);
+    let watch = |(folder, names): (&Path, Vec<_>)| {
+        let number = watcher.watch_files(folder, &names)?;
+        Some((folder.into(), number))
+    };
     folders.into_iter().filter_map(watch).collect()
 }
 
@@ -441,7 +443,7 @@ struct Places<'a> {
     watcher: Option<&'a dyn Watcher>,
     root: Option<&'a Path>,
     judged: &'a HashSet<FolderNumber>,
-    /// What was found out before anything was read.
+    /// What was found out before the last files were read.
     before: HashMap<PathBuf, Option<bool>>,
     /// What was found out since.
     known: RefCell<HashMap<PathBuf, Option<bool>>>,
@@ -463,6 +465,11 @@ impl Places<'_> {
         is_judged
     }
 
+    /// Another disk can have come since the last answers, which are not enough then.
+    fn ask_again(&mut self) {
+        self.before.extend(self.known.take());
+    }
+
     fn find_out(&self, folder: &Path) -> Option<bool> {
         let watcher = self.watcher?;
         let number = watcher.number(folder);
@@ -476,9 +483,10 @@ impl Places<'_> {
             return otherwise;
         };
         // One that was made since, or is gone, is on the disk of the one around it, unless
-        // another disk is mounted there or a link leads to one. That goes for the root, too.
+        // another disk is mounted there or a link leads to one. What takes the place of the
+        // root itself can be anything, for example the photos of another card.
         let mut inside = folder;
-        while inside.starts_with(root)
+        while inside != root
             && let Some(around) = inside.parent()
             && !survey::is_other_disk(inside, around)
         {
@@ -574,12 +582,14 @@ pub fn look(
             places.is_judged(folder);
         }
     }
-    places.before = places.known.take();
+    places.ask_again();
 
     let mut looked_in = Vec::new();
     if let Some(watcher) = watcher.filter(|_| pass.everything) {
+        if let Some(root) = root {
+            watcher.watch_root(root);
+        }
         looked_in = watch_known(watcher, root, &known);
-        looked_in.extend(root.and_then(|root| watcher.watch_root(root)));
     }
 
     let (mut observed, mut read, mut looks) = (Vec::new(), None, 0);
@@ -619,7 +629,7 @@ pub fn look(
     };
     // A folder is also reported when another disk comes there. A file is not, so its own
     // report is enough where nothing else tells.
-    let is_same_disk = |path: &Path| {
+    let is_same_disk = |places: &Places, path: &Path| {
         let is_judged = path.parent().and_then(|folder| places.is_judged(folder));
         is_judged.unwrap_or_else(|| watcher.is_none() || entries.contains(path))
     };
@@ -637,7 +647,7 @@ pub fn look(
             (entries.contains(path) || is_inside(path) || is_judged(path))
                 && !away.contains_key(&known.id)
                 && !unconfirmed.contains(&known.id)
-                && is_same_disk(path)
+                && is_same_disk(&places, path)
                 // One that is gone may have been renamed, which its revision tells.
                 && survey::look(path).is_ok_and(|now| now.revision != known.revision)
         };
@@ -685,6 +695,8 @@ pub fn look(
 
     let compared = survey::compare(known, observed, &mut volumes, &is_cancelled, scope);
     let (mut findings, mut new) = compared?;
+    // Files that no folder has listed were read just now.
+    places.ask_again();
     let mut stamp = Some(stamp);
     if scope == Scope::Part {
         let is_unjudged = |finding: &Finding| {
@@ -695,9 +707,14 @@ pub fn look(
                 Finding::Renamed(_, before, _) => before,
                 _ => &now.locator,
             };
-            revisions.get(id) != Some(&now.revision) && !is_same_disk(path.as_path())
+            revisions.get(id) != Some(&now.revision) && !is_same_disk(&places, path.as_path())
         };
-        if findings.iter().any(is_unjudged) {
+        // Several are gone from a disk that nobody has judged, and others are there.
+        let is_gone = |finding: &&Finding| matches!(finding, Finding::Absent(_, path, _) if !is_same_disk(&places, path.as_path()));
+        let is_strange = !new.is_empty() && !pass.everything;
+        if findings.iter().any(is_unjudged)
+            || is_strange && findings.iter().filter(is_gone).nth(1).is_some()
+        {
             (stamp, findings, new) = (None, Vec::new(), Vec::new());
         }
         findings.retain(|finding| match finding {

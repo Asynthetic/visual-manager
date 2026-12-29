@@ -80,6 +80,11 @@ impl Live {
         self.trace = None;
     }
 
+    /// Whether changes are noticed while the window is open.
+    pub fn is_watching(&self) -> bool {
+        self.watcher.is_some()
+    }
+
     /// What the user has to know about changes that cannot be noticed.
     pub fn remark(&self) -> Option<String> {
         match self.watcher.as_ref()?.coverage() {
@@ -286,9 +291,7 @@ mod tests {
             None
         }
 
-        fn watch_root(&self, _: &Path) -> Option<FolderNumber> {
-            None
-        }
+        fn watch_root(&self, _: &Path) {}
 
         fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber> {
             let paths = names.iter().map(|name| folder.join(name));
@@ -385,6 +388,45 @@ mod tests {
     }
 
     const MISSING: Option<Presence> = Some(Presence::Absent(Absence::Missing));
+
+    /// Everything that is known of the others is as good as before.
+    #[gpui::test]
+    fn a_change_while_a_folder_loads_leaves_no_square_tiles(cx: &mut TestAppContext) {
+        let folder = Fixture::new(0);
+        for index in 0..30 {
+            folder.image(&format!("{index:02}.png"));
+        }
+        let (view, cx) = window(start, cx);
+        view.update(cx, |view, cx| {
+            view.open(folder.0.clone(), cx);
+            while matches!(view.workspace.ingestion(), Ingestion::Running(_)) {
+                std::thread::sleep(Duration::from_millis(1));
+                view.ingest(cx);
+            }
+            // As the first frame does, and a look while its jobs run.
+            let objects = view.workspace.scene().objects().iter();
+            let demands: Vec<_> = objects
+                .map(|object| visual_manager_core::previews::Demand {
+                    asset: object.payload.shown(),
+                    pixels: 100.0,
+                    distance: 0.0,
+                    selected: false,
+                    visible: true,
+                })
+                .collect();
+            view.previews.want(demands);
+            view.load_previews(cx);
+            let last = view.workspace.catalog().iter().last().unwrap().0;
+            view.recheck([last]);
+        });
+        settle(&view, cx);
+        let square = view.read_with(cx, |view, _| {
+            let objects = view.workspace.scene().objects().iter();
+            let is_square = |bounds: Rect| bounds.width == bounds.height;
+            objects.filter(|object| is_square(object.bounds)).count()
+        });
+        assert_eq!(square, 0);
+    }
 
     #[gpui::test]
     fn changes_arrive_while_the_window_stays_active(cx: &mut TestAppContext) {
@@ -1004,9 +1046,12 @@ mod tests {
             assert!(status.ends_with("4 files in 1 folder"), "{status}");
         }
 
-        /// As programs do that export photos or build something.
+        /// Programs do that which export photos or build something, but so does a user who
+        /// copies the next card to the same folder. The status bar says how to go on.
         #[gpui::test]
-        fn a_folder_that_is_deleted_and_written_anew_shows_its_photos(cx: &mut TestAppContext) {
+        fn photos_in_a_folder_that_was_deleted_and_written_anew_wait_for_the_user(
+            cx: &mut TestAppContext,
+        ) {
             let _quiet = nothing_starts();
             let (names, place) = (["a.png", "b.png", "c.png", "d.png"], Fixture::new(0));
             place.image("template.png");
@@ -1021,13 +1066,19 @@ mod tests {
             write(0);
             let (view, cx) = window(crate::events::start, cx);
             show(&view, &out, cx);
-            for more in [16, 32] {
-                fs::remove_dir_all(&out).unwrap();
-                write(more);
-                pass(LONG, cx);
-                let status = status(&view, cx);
-                assert!(status.ends_with("4 files in 1 folder"), "{status}");
-            }
+            fs::remove_dir_all(&out).unwrap();
+            write(16);
+            pass(LONG, cx);
+            let held = "4 files in 1 folder · 4 replaced by other files · Ctrl+R asks about them";
+            let said = status(&view, cx);
+            assert!(said.ends_with(held), "{said}");
+            assert!(!cx.has_pending_prompt());
+            cx.simulate_keystrokes("ctrl-r");
+            settle(&view, cx);
+            cx.simulate_prompt_answer("Use These Files");
+            pass(LONG, cx);
+            let said = status(&view, cx);
+            assert!(said.ends_with("4 files in 1 folder"), "{said}");
         }
 
         #[gpui::test]

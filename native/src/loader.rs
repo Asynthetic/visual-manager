@@ -41,7 +41,7 @@ pub const LIMITS: Limits = Limits {
 /// Raise this with any change to the pixels that `pictures` makes from the
 /// same file, or to its estimates: decoder, color conversion, orientation. What
 /// was stored before is then decoded again.
-const REPRESENTATION: u32 = 3;
+const REPRESENTATION: u32 = 4;
 
 const CACHE_LIMITS: cache::Limits = cache::Limits {
     // An overview entry takes about 40 KiB, so half of this holds 13,000.

@@ -144,9 +144,11 @@ On Linux, files that other programs add, change, rename or delete show up while 
 | Network, FUSE and shared volumes | The status bar says that changes may go unnoticed. Other computers do not cause reports. |
 | Workspaces, unfinished saves and stored previews | They never get a tile |
 
-**Another disk.** While folders are watched, [evidence](#finding-the-files-again) is only needed where another disk can have come. A watched folder has a number that the kernel never gives to another one, and `Workspace` remembers those whose files were accepted. A folder is on the same disk if its number is known, or if one around it is and no other disk is mounted between. That includes the folder that contains the root, so an export that deletes and writes the opened folder anew leads to edits and not to doubts. Elsewhere the files are judged with their disk, and what was reported about a file by its name counts as an edit. Numbers prove nothing on network and FUSE volumes, so these are judged at every look at everything.
+**Another disk.** While folders are watched, [evidence](#finding-the-files-again) is only needed where another disk can have come. A watched folder has a number that the kernel never gives to another one, and `Workspace` remembers those in which known files were found and accepted. An empty card proves nothing: what is copied to it later can have the same names. A folder is on the same disk if its number is known, or if one around it, up to the root, is and no other disk is mounted between. Elsewhere the files are judged with their disk. The numbers are asked for before files are read and after.
 
-A look while the window is open never asks and never accepts doubtful files. Files that are held say so on their tiles, and **Look for Files Again** asks. While that question is on screen, nothing is looked at.
+So photos that are deleted and written anew inside of the opened folder are edits. If the opened folder itself was made anew, they are held, because it could as well contain the photos of the next card. Numbers prove nothing on network and FUSE volumes, so these are judged at every look at everything.
+
+A look while the window is open never asks and never accepts doubtful files. Files that are held say so on their tiles, the status bar names **Ctrl+R**, and that asks. While that question is on screen, nothing is looked at.
 
 **Not noticed at once:** a file that is kept open after it was written, a disk that is mounted over a folder, and folders outside of the root that are deleted and made again or move together with one further up. Returning to the window finds these if a file is missing, and **Look for Files Again** always does.
 
@@ -279,13 +281,13 @@ A preview belongs to the fingerprint of the file it was read from. The media cra
 - `recheck` has every file checked, `recheck_files` only the named ones. `Previews::wakes_at` names the end of the first rest, and the view has one timer for it.
 - What is painted comes from `WorkspaceView::picture`, which has nothing for an absent file.
 - A result for a closed folder is dropped. A cancelled job's result is kept only if it matches the current fingerprint.
-- Changes are not noticed while the window stays active. That needs filesystem watching (VM-06).
+- On macOS, changes are not noticed while the window stays active.
 
 ### Failures
 
 | Failure | Behavior |
 | --- | --- |
-| Unsupported, damaged, too large, decoder panic | Named on the placeholder, and a preview of the previous content is dropped. Tried again only after the window was inactive. |
+| Unsupported, damaged, too large, decoder panic | Named on the placeholder, and a preview of the previous content is dropped. Tried again after the window was inactive, or once a change of the file was noticed. |
 | Unavailable, or changing while it is read | Three attempts in total, then named. A previous preview stays. |
 | Cancelled | Not a failure |
 
@@ -548,7 +550,7 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, turnin
 - Without exclusive renames and hard links, an app that is killed during a first save can leave an empty file or the beginning of one. The empty one has to be deleted by hand.
 - On network volumes under Linux, two running apps that save the same workspace at the same instant can overwrite each other. NFS version 4 has no locks for this. On SMB the lock is let go just before the rename, because Linux cannot replace a file in one step there while it is open.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
-- While a folder is watched, another folder of the same disk that takes the place of the opened one, with files of the same names, counts as an edit of these files.
+- While a folder is watched, other files that take the names of known ones inside of it count as edits of these. Flags and turns then belong to the new contents.
 - Two windows of the app can open one workspace. The second to save is told that the file has changed.
 - The Finder opens `.vmanager` files only with the [app bundle](NATIVE-PACKAGING.md), not with a plain build.
 
