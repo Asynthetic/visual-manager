@@ -64,6 +64,8 @@ mod linux {
         left_out: AtomicUsize,
         /// Some folder is on a disk that others can write to unnoticed.
         is_shared: AtomicBool,
+        /// [`is_shared`], except in tests, which cannot mount a disk.
+        is_shared_disk: fn(&Path) -> bool,
     }
 
     #[derive(Default)]
@@ -108,6 +110,7 @@ mod linux {
                 most,
                 left_out: AtomicUsize::new(0),
                 is_shared: AtomicBool::new(false),
+                is_shared_disk: is_shared,
             }
         }
 
@@ -153,7 +156,7 @@ mod linux {
         }
 
         fn check_disk(&self, folder: &Path) {
-            if !self.is_shared.load(Ordering::Relaxed) && is_shared(folder) {
+            if !self.is_shared.load(Ordering::Relaxed) && (self.is_shared_disk)(folder) {
                 self.is_shared.store(true, Ordering::Relaxed);
             }
         }
@@ -186,6 +189,10 @@ mod linux {
         /// for gets a number that no other has.
         fn number(&self, folder: &Path) -> Option<FolderNumber> {
             let queue = self.queue.as_ref()?;
+            // What is shown there can be exchanged while the folder stays the same.
+            if (self.is_shared_disk)(folder) {
+                return None;
+            }
             let known = self.known();
             // This is watched for in each of them, so nothing changes.
             let number = watch(queue, folder, libc::IN_DELETE | libc::IN_MASK_ADD).ok()?;
@@ -636,6 +643,24 @@ mod linux {
             assert_eq!(watcher.number(&folder.0), number);
             fs::write(folder.0.join("b"), "").unwrap();
             assert_eq!(names(&watcher, &folder), files(&["b"]));
+        }
+
+        /// The folder stays the same whatever the program or computer behind it shows.
+        #[test]
+        fn a_folder_that_others_can_exchange_has_no_number_to_know_it_by() {
+            let _quiet = nothing_starts();
+            let folder = Fixture::new(0);
+            fs::create_dir(folder.0.join("shared")).unwrap();
+            let mut watcher = Inotify::new();
+            watcher.is_shared_disk = |folder| folder.ends_with("shared");
+            let local = watcher.watch(&folder.0);
+            watcher.watch(&folder.0.join("shared"));
+            assert_eq!(watcher.coverage(), Coverage::Uncertain);
+            assert_eq!(watcher.number(&folder.0.join("shared")), None);
+            assert_eq!(watcher.number(&folder.0), local, "others are not affected");
+            // What this system does there is reported all the same.
+            fs::write(folder.0.join("shared/a"), "").unwrap();
+            assert_eq!(names(&watcher, &folder), files(&["shared/a"]));
         }
 
         #[test]

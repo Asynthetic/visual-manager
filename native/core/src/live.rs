@@ -32,8 +32,8 @@ pub trait Watcher: Send + Sync {
     /// Reports what happens to these files of a folder, and nothing else there. Returns
     /// its number as [`Self::watch`] does.
     fn watch_files(&self, folder: &Path, names: &[&OsStr]) -> Option<FolderNumber>;
-    /// The number of the folder that has this path now. None if there is none, or
-    /// if nobody can tell.
+    /// The number of the folder that has this path now. None if there is none, or if what
+    /// it contains can be exchanged without this system, so that a number proves nothing.
     fn number(&self, folder: &Path) -> Option<FolderNumber>;
     /// Hands over what was reported since the last call.
     fn collect(&self, hints: &mut Hints, now: Instant);

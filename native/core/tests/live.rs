@@ -838,6 +838,8 @@ struct Fake {
     is_late: AtomicBool,
     numbers: Mutex<HashMap<PathBuf, FolderNumber>>,
     last_number: AtomicU64,
+    /// Nobody can tell what happens to folders.
+    is_shared: AtomicBool,
 }
 
 impl Fake {
@@ -885,7 +887,7 @@ impl Watcher for Fake {
     }
 
     fn number(&self, folder: &Path) -> Option<FolderNumber> {
-        if !folder.exists() {
+        if self.is_shared.load(Ordering::Relaxed) || !folder.exists() {
             return None;
         }
         let known = self.numbers.lock().unwrap().get(folder).copied();
@@ -1075,6 +1077,46 @@ fn a_card_that_returns_is_taken_for_the_same() {
     let looks = follow_with(&watcher, &mut workspace, reported(&paths, &[]));
     assert_eq!((looks, workspace.is_in_doubt()), (1, false));
     assert_eq!(sizes(&workspace, &card), [6; 4]);
+}
+
+/// Nothing tells whether it still is the same disk, but a file that was reported by its
+/// name was written here.
+#[test]
+fn a_disk_that_others_can_exchange_is_judged_each_time() {
+    let folder = Folder::new(&["1", "2", "3", "4", "gone"]);
+    let watcher = Arc::new(Fake::default());
+    watcher.is_shared.store(true, Ordering::Relaxed);
+    let mut workspace = open_with(&watcher, &folder.root());
+    for name in CARD {
+        fs::remove_file(folder.at(name)).unwrap();
+    }
+    fs::remove_file(folder.at("gone")).unwrap();
+    follow_with(&watcher, &mut workspace, files(&folder, &CARD));
+    for name in CARD {
+        folder.write(name, "written anew");
+    }
+    let looks = follow_with(&watcher, &mut workspace, files(&folder, &CARD));
+    assert_eq!((looks, workspace.is_in_doubt()), (1, false));
+    // Its folder is the same one as before.
+    for name in CARD {
+        folder.write(name, "what another computer has put there");
+    }
+    follow_with(&watcher, &mut workspace, everything());
+    assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+}
+
+/// Connecting it is reported as a folder that is new, and nothing in it is.
+#[test]
+fn a_disk_that_others_can_exchange_is_judged_when_it_is_connected() {
+    let (_folder, card, watcher, mut workspace) = with_card();
+    watcher.is_shared.store(true, Ordering::Relaxed);
+    fs::remove_dir_all(&card).unwrap();
+    let pass = || reported(&[], std::slice::from_ref(&card));
+    follow_with(&watcher, &mut workspace, pass());
+    exchange_card(&watcher, &card);
+    follow_with(&watcher, &mut workspace, pass());
+    assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+    assert_eq!(sizes(&workspace, &card), [1, 2, 3, 4]);
 }
 
 /// Nothing that is known is there, but several files are gone.
