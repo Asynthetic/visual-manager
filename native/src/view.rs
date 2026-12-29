@@ -2380,6 +2380,7 @@ pub mod tests {
                 folders: Vec::new(),
                 flushed_at: Instant::now(),
                 end: Some(ScanEnd::Exhausted),
+                folders: Vec::new(),
             };
             view.workspace.apply(batch).unwrap();
             view.surveyed(cx);
