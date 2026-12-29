@@ -443,6 +443,20 @@ pub(crate) fn is_other_disk(_: &Path, _: &Path) -> bool {
     false
 }
 
+/// The disk of the innermost folder around a path that is there, numbered as in
+/// [`discovery::FileKey`].
+#[cfg(unix)]
+pub(crate) fn volume_around(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let mut around = path.ancestors().skip(1);
+    around.find_map(|folder| Some(fs::metadata(folder).ok()?.dev()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn volume_around(_: &Path) -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
