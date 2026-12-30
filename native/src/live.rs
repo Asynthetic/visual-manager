@@ -338,7 +338,18 @@ mod tests {
     }
 
     fn start() -> Option<Arc<dyn Watcher>> {
-        let reporter = Arc::new(Reporter::default());
+        start_reporter(false)
+    }
+
+    fn start_tracking_identity() -> Option<Arc<dyn Watcher>> {
+        start_reporter(true)
+    }
+
+    fn start_reporter(tracks_identity: bool) -> Option<Arc<dyn Watcher>> {
+        let reporter = Arc::new(Reporter {
+            tracks_identity,
+            ..Reporter::default()
+        });
         LAST.with_borrow_mut(|last| *last = Some(reporter.clone()));
         Some(reporter)
     }
@@ -360,6 +371,14 @@ mod tests {
     }
 
     fn opened<'a>(
+        folder: &Fixture,
+        cx: &'a mut TestAppContext,
+    ) -> (View, &'a mut VisualTestContext) {
+        opened_with(start, folder, cx)
+    }
+
+    fn opened_with<'a>(
+        start: Start,
         folder: &Fixture,
         cx: &'a mut TestAppContext,
     ) -> (View, &'a mut VisualTestContext) {
@@ -438,7 +457,7 @@ mod tests {
             folder.image(name);
         }
         let at = |name: &str| folder.0.join(name);
-        let (view, cx) = opened(&folder, cx);
+        let (view, cx) = opened_with(start_tracking_identity, &folder, cx);
         let picture = |index: usize, cx: &mut VisualTestContext| {
             view.update(cx, |view, _| {
                 let object = view.workspace.scene().objects()[index].id;
@@ -520,7 +539,7 @@ mod tests {
         folder.image("a.png");
         let path = folder.0.join("a.png");
         let mut bytes = fs::read(&path).unwrap();
-        let (view, cx) = opened(&folder, cx);
+        let (view, cx) = opened_with(start_tracking_identity, &folder, cx);
         let decodes = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, _| view.previews.stats().decodes)
         };
@@ -647,19 +666,7 @@ mod tests {
             folder.image(name);
         }
         let at = |name: &str| folder.0.join(name);
-        let (view, cx) = window(
-            || {
-                let reporter = Arc::new(Reporter {
-                    tracks_identity: true,
-                    ..Reporter::default()
-                });
-                LAST.with_borrow_mut(|last| *last = Some(reporter.clone()));
-                Some(reporter)
-            },
-            cx,
-        );
-        show(&view, &folder.0, cx);
-        settle(&view, cx);
+        let (view, cx) = opened_with(start_tracking_identity, &folder, cx);
         fs::remove_file(at("old.png")).unwrap();
         report(&at("old.png"));
         pass(3, cx);

@@ -219,8 +219,8 @@ impl Pair {
 /// If several are gone from there, which is what `gone` counts, something has to speak
 /// for the disk: a file that fits and has its time, one with a number that lasts, or as
 /// many that fit in another way as are gone. Cameras write small files that are equal
-/// on every card. A file that no longer fits needs a lasting file number or explicit
-/// confirmation. If several files do not fit and are at least half, this is another
+/// on every card. A reused file number alone cannot identify a changed file after
+/// reopening. If several files do not fit and are at least half, this is another
 /// disk. In between, the numbers tell an original with several edited files from a
 /// copy or a collection that is only partly the same.
 ///
@@ -296,10 +296,11 @@ pub(crate) fn judge(
         is_another_disk || is_deserted || edited > 1 && 2 * fitting <= count || !is_original;
     let is_held = |pair: &Option<Pair>| {
         let Some(pair) = pair else { return false };
-        let individually_supported = pair.has_lasting_number()
-            || pair.has_size && pair.has_time
-            || pair.agrees == Some(true);
-        !individually_supported || !fits(pair) && (is_other || is_hidden(pair))
+        let matching_metadata = pair.has_size && pair.has_time;
+        let corroborated_number = pair.has_lasting_number() && (pair.has_size || pair.has_time);
+        let individually_supported =
+            matching_metadata || corroborated_number || pair.agrees == Some(true);
+        pair.agrees == Some(false) || !individually_supported || is_other && !fits(pair)
     };
     Some(Judgement {
         held: pairs.iter().map(is_held).collect(),
@@ -612,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_needs_a_lasting_file_number_when_it_no_longer_fits() {
+    fn a_file_number_alone_cannot_confirm_a_changed_revision() {
         let edited = |count: usize, step: i64, has_numbers: bool| {
             disk(|index, saved, found| {
                 if index < count {
@@ -628,11 +629,10 @@ mod tests {
             })
         };
         for (step, has_numbers) in [(1, true), (1, false), (STEPS[0], true), (STEPS[1], false)] {
-            let held = usize::from(step != 1 || !has_numbers);
-            assert_eq!(edited(1, step, has_numbers), (held, false));
+            assert_eq!(edited(1, step, has_numbers), (1, false));
             assert_eq!(edited(20, step, has_numbers), (20, true));
         }
-        assert_eq!(edited(5, 1, true), (0, false));
+        assert_eq!(edited(5, 1, true), (5, false));
         // A copy, or another disk with some of the same files.
         assert_eq!(edited(5, 1, false), (5, true));
         // Two cards that were filled in the same order have the same numbers.
@@ -670,7 +670,7 @@ mod tests {
         // The time is enough, and so is the number where it lasts.
         assert_eq!(rest(1, 39, 1, (true, true, false)), (0, false));
         assert_eq!(rest(1, 39, STEPS[0], (true, true, false)), (0, false));
-        assert_eq!(rest(1, 39, 1, (false, false, true)), (0, false));
+        assert_eq!(rest(1, 39, 1, (false, false, true)), (1, false));
         for step in STEPS {
             assert_eq!(rest(1, 39, step, (false, false, true)), (1, true), "{step}");
         }

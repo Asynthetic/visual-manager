@@ -210,12 +210,14 @@ fn is_found(names: &[&str]) -> Vec<(String, bool)> {
 #[test]
 fn a_file_that_was_written_again_in_place_or_came_back_is_reported() {
     let folder = Folder::new(&["a", "b", "c"]);
-    let mut workspace = open(&folder.root());
-    assert_eq!(survey(&mut workspace).changed, []);
+    let watcher = Arc::new(Fake::default());
+    let mut workspace = open_with(&watcher, &folder.root());
     let [a, b] = ["a", "b"].map(|name| asset(&workspace, &folder.at(name)));
     folder.write("a", "longer than before");
     folder.rename("b", "../elsewhere");
-    assert_eq!(survey(&mut workspace).changed, [a]);
+    let question = ask(&workspace, everything()).unwrap();
+    let mut seen = live::look(question, Some(&*watcher), || false).unwrap();
+    assert_eq!(reconcile(&mut workspace, &mut seen).changed, [a]);
     folder.rename("../elsewhere", "b");
     assert_eq!(survey(&mut workspace).changed, [b]);
     // Twice reported would be twice looked at.
@@ -657,10 +659,9 @@ fn reported_files_are_edits_even_if_everything_is_looked_at() {
     }
 }
 
-/// A folder that was reported as a whole may contain many files that are as before. They
-/// speak for the disk against a few others that nothing was reported about.
+/// A change reported in one folder cannot corroborate a different file's revision.
 #[test]
-fn reported_files_that_did_not_change_speak_for_their_disk() {
+fn a_reported_folder_cannot_confirm_unreported_ambiguous_changes() {
     let folder = Folder::new(&["big/a", "big/bb", "big/ccc", "big/dddd", "e", "f"]);
     let mut workspace = open(&folder.root());
     for name in ["big/a", "e", "f"] {
@@ -668,8 +669,18 @@ fn reported_files_that_did_not_change_speak_for_their_disk() {
     }
     let mut pass = folders(&folder, &["big"]);
     pass.everything = true;
-    assert_eq!(follow(&mut workspace, pass).changed.len(), 3);
-    assert_eq!(workspace.doubts(), None);
+    let before = ["e", "f"].map(|name| workspace.revision(asset(&workspace, &folder.at(name))));
+    assert_eq!(follow(&mut workspace, pass).changed.len(), 1);
+    assert_eq!(workspace.doubts().unwrap().files, 2);
+    let after = ["e", "f"].map(|name| {
+        let id = asset(&workspace, &folder.at(name));
+        assert_eq!(
+            workspace.presence(id),
+            Some(Presence::Absent(Absence::Replaced))
+        );
+        workspace.revision(id)
+    });
+    assert_eq!(after, before);
 }
 
 /// A report about one file says nothing about the others, and does not bind it either.

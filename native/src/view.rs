@@ -2399,7 +2399,7 @@ pub mod tests {
     }
 
     #[gpui::test]
-    fn an_edited_picture_is_shown_in_its_shape_at_once_and_learned_later(cx: &mut TestAppContext) {
+    fn a_changed_preview_does_not_update_the_saved_shape_until_confirmed(cx: &mut TestAppContext) {
         let fixture = Fixture::new(0);
         fixture.image("a.png");
         let path = fixture.0.join("a.png");
@@ -2420,7 +2420,14 @@ pub mod tests {
         assert_eq!(shown, Some((32, 24)));
         assert_eq!(saved_shape(&view, &path, cx), before);
         look_again(&view, cx);
-        assert!(!cx.has_pending_prompt());
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "1 file is not the one that was saved"
+        );
+        assert_eq!(saved_shape(&view, &path, cx), before);
+        cx.simulate_prompt_answer("Use These Files");
+        cx.run_until_parked();
+        settle(&view, cx);
         assert_eq!(saved_shape(&view, &path, cx), (before.0, Some((32, 24))));
     }
 

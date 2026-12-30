@@ -221,8 +221,12 @@ pub fn compare(
         let candidate = asset.revision.and_then(|r| candidates.get(&r));
         let renamed = match candidate {
             Some((assets, locators)) if assets.len() == 1 && locators.len() == 1 => {
-                let is_same =
-                    |new: &Observation| !evidence::is_contradicted(&asset, new, &is_cancelled);
+                let previous_volume = volume_around(asset.locator.as_path());
+                let is_same = |new: &Observation| {
+                    previous_volume.is_some()
+                        && previous_volume == volume(new)
+                        && !evidence::is_contradicted(&asset, new, &is_cancelled)
+                };
                 found.get(&locators[0]).filter(|new| is_same(new)).cloned()
             }
             _ => None,

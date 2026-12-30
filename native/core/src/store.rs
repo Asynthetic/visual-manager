@@ -592,12 +592,19 @@ fn is_in_use(error: &io::Error) -> bool {
 
 /// Makes a file and its name outlast a power failure, as far as the volume can.
 pub(crate) fn settle(path: &Path) -> io::Result<()> {
+    settle_with(path, sync, sync_folder)
+}
+
+fn settle_with(
+    path: &Path,
+    sync_file: impl FnOnce(&File) -> io::Result<Option<io::Error>>,
+    sync_directory: impl FnOnce(&Path, Volume) -> io::Result<()>,
+) -> io::Result<()> {
     let file = File::open(path)?;
-    sync(&file)?;
-    match sync_folder(path.parent().unwrap_or(Path::new("/")), Volume::of(&file)) {
-        Err(error) if is_unsupported(&error) => Ok(()),
-        result => result,
+    if let Some(error) = sync_file(&file)? {
+        return Err(error);
     }
+    sync_directory(path.parent().unwrap_or(Path::new("/")), Volume::of(&file))
 }
 
 /// Makes the names in a folder outlast a power failure.
@@ -607,6 +614,10 @@ fn sync_folder(folder: &Path, volume: Volume) -> io::Result<()> {
     match volume {
         // It says so for a folder that has grown, and forgets its new names all the same.
         Volume::Fat => sync_volume(&folder),
+        Volume::Volatile => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this memory-backed volume loses its files at shutdown",
+        )),
         _ => folder.sync_all(),
     }
 }
@@ -622,6 +633,7 @@ fn sync_folder(_: &Path, _: Volume) -> io::Result<()> {
 enum Volume {
     /// Needs more than one sync. exFAT does not.
     Fat,
+    Volatile,
     Unsupported,
     Other,
 }
@@ -685,8 +697,9 @@ impl Volume {
     fn named(magic: i32) -> Self {
         match magic as u32 {
             0x4D44 => Self::Fat,
-            // ext2/3/4, XFS, Btrfs, exFAT, and tmpfs (including the full-disk test).
-            0xEF53 | 0x5846_5342 | 0x9123_683E | 0x2011_BAB0 | 0x0102_1994 => Self::Other,
+            // ext2/3/4, XFS, Btrfs, and exFAT.
+            0xEF53 | 0x5846_5342 | 0x9123_683E | 0x2011_BAB0 => Self::Other,
+            0x0102_1994 => Self::Volatile,
             _ => Self::Unsupported,
         }
     }
@@ -1795,6 +1808,41 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     fn counts_as(magic: u32) -> io::Error {
         io::Error::from_raw_os_error(magic as i32)
+    }
+
+    #[test]
+    fn recovery_settlement_requires_both_durability_barriers() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        save(&document(1, &folder.0), &path, Replace::Nothing).unwrap();
+        let unsupported = io::ErrorKind::Unsupported;
+        let result = settle_with(
+            &path,
+            |_| Ok(Some(unsupported.into())),
+            |_, _| panic!("the file was not synced"),
+        );
+        assert_eq!(result.unwrap_err().kind(), unsupported);
+
+        let result = settle_with(&path, |_| Ok(None), |_, _| Err(unsupported.into()));
+        assert_eq!(result.unwrap_err().kind(), unsupported);
+    }
+
+    #[test]
+    fn a_volatile_volume_never_confirms_durability() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let new = document(1, &folder.0);
+        let saved = save_observed(&new, &path, Replace::Nothing, |step| match step {
+            Step::Volume => Err(io::Error::from_raw_os_error(0x0102_1994)),
+            _ => Ok(()),
+        })
+        .unwrap();
+        assert!(saved.doubt.is_some());
+        assert_eq!(
+            sync_folder(&folder.0, Volume::Volatile).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(load(&path), new);
     }
 
     #[test]

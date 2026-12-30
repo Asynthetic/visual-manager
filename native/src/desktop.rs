@@ -138,13 +138,13 @@ pub fn run() -> ExitCode {
         cx.on_action(|_: &About, cx| {
             if let Some(window) = cx.active_window() {
                 let _ = window.update(cx, |_, window, cx| {
-                    let _ = window.prompt(
+                    drop(window.prompt(
                         PromptLevel::Info,
                         "Visual Manager Native",
                         Some(concat!("Version ", env!("CARGO_PKG_VERSION"))),
                         &["OK"],
                         cx,
-                    );
+                    ));
                 });
             }
         });

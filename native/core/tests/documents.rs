@@ -351,14 +351,16 @@ fn files_that_come_go_and_change_do_not_disturb_the_arrangement() {
         restored.presence(missing),
         Some(Presence::Absent(Absence::Missing))
     );
-    let replacement = asset(&restored, &path("050.jpg"));
-    assert_eq!(
-        restored.presence(replacement),
-        Some(Presence::Absent(Absence::Replaced))
-    );
+    for name in ["040.jpg", "050.jpg"] {
+        let replacement = asset(&restored, &path(name));
+        assert_eq!(
+            restored.presence(replacement),
+            Some(Presence::Absent(Absence::Replaced))
+        );
+    }
     assert_eq!(
         restored.absences(),
-        [(Absence::Missing, 1), (Absence::Replaced, 1)].into()
+        [(Absence::Missing, 1), (Absence::Replaced, 2)].into()
     );
     let renamed = asset(&restored, &path("renamed.png"));
     assert!(applied.changed.contains(&renamed));

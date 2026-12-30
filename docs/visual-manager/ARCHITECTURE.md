@@ -510,14 +510,14 @@ A file at a known path is not taken for the saved one just because of its name. 
 
 | What was found on a disk | Result |
 | --- | --- |
-| One file does not fit | An in-place edit with a lasting file number can be used. A replacement with ambiguous identity is held for confirmation. |
+| One file does not fit | A changed file with a corroborated number can be used. If size and time both differ, a matching number alone cannot identify it across mounts. |
 | At least two do not fit, and they are at least half; or at least two samples have other contents, and no fewer than agree | Another disk is connected there |
 | Several do not fit, but most of the others have their old file number | The original disk, on which these were edited |
 | Several do not fit, and the numbers are others | A copy, or a partly equal collection. What differs is held, and new files wait. As known files, they would speak for this disk at the next look. |
-| A file has its old size and time but other contents | It is held by itself. Tools that write ratings can cause that. |
+| A sampled file has other contents | It is held for confirmation, even if its file number still matches. Tools that edit files in place can cause this. |
 | Known files are gone, and only a common file fits that every card has | It may be another disk |
 
-FAT and exFAT number their files anew at every mount and round times, so numbers do not count there and a rounded time counts as the same. Matching size and time, a lasting file number, or a matching content sample can supply evidence for an individual file. Files in a copy that lost its times may need confirmation even when other samples identify the collection. A source with identical metadata and matching sampled bytes can still be indistinguishable.
+FAT and exFAT number their files anew at every mount and round times, so numbers do not count there and a rounded time counts as the same. Matching size and time, a lasting file number corroborated by size or time, or a matching content sample can supply evidence for an individual file. Files in a copy that lost its times may need confirmation even when other samples identify the collection. A source with identical metadata and matching sampled bytes can still be indistinguishable.
 
 **A held file counts as absent** ("another file"). Its tile keeps place, flag and turn. New files on a disk in doubt are left out. Until the user agrees, nothing that was saved about any known file on that disk changes, whatever else is saved. The window asks once after each look, with **Not Now** first and **Use These Files** or **Add Them** second. Agreeing takes exactly the files that were asked about, is an edit that has to be saved, and cannot be undone. The status bar goes on saying how many files are replaced, left out or not confirmed.
 
@@ -527,7 +527,7 @@ The folder is then read as usual. Files that did not turn up are looked at one b
 
 | Result | Condition |
 | --- | --- |
-| Renamed | The old path is gone, and exactly one new file has the same number, size and modification time. No other missing file may match it. |
+| Renamed | The old path is gone, and exactly one new file on that volume has the same number, size and modification time. No other missing file may match it. |
 | Spelled differently | The volume finds the old name, but the folder lists it in other case or another Unicode form |
 | Missing | The disk that held it is there and says that the file is not |
 | Disk not connected | A recorded or usual mount point (`/Volumes/…`, `/media/…`) is not a mount point now |
@@ -537,7 +537,7 @@ An object whose file is absent keeps its place and says why. **Locate Missing Fi
 
 ### Saving
 
-1. Check the destination filesystem. macOS permits local APFS, exFAT and FAT32. Linux permits ext2/3/4, XFS, Btrfs, exFAT, FAT32 and tmpfs. Unsupported or unrecognized destinations, including NFS, SMB and FUSE, fail before publication. The save dialog offers **Save As…** to a local disk. Physical qualification is tracked separately for removable media.
+1. Check the destination filesystem. macOS permits local APFS, exFAT and FAT32. Linux recognizes local ext filesystems, XFS, Btrfs, exFAT and FAT32. Saves to memory-backed tmpfs report uncertain durability and keep recovery. Unsupported or unrecognized destinations, including NFS, SMB and FUSE, fail before publication. The save dialog offers **Save As…** to a local disk. Physical qualification is tracked separately for removable media.
 2. Check that the target is a workspace, and the version that was opened or saved last. A file is one if a JSON reader finds our format and a version among its top-level fields, in any order, also if it is damaged further on. An empty file is not: it may be someone else's.
 3. Write a temporary file beside it, lock it, give it a time in whole microseconds, and sync it.
 4. Give it its name, and sync the folder.

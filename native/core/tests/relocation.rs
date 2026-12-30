@@ -337,7 +337,7 @@ fn another_disk_in_the_same_place_does_not_go_unnoticed() {
         .append(true)
         .open(media.join("DSCF0004.RAF"));
     file.unwrap().set_modified(SystemTime::now()).unwrap();
-    assert_eq!(exchanged(&path), 0);
+    assert_eq!(exchanged(&path), 1);
 
     fs::rename(folder.at("disk"), folder.at("unplugged")).unwrap();
     photos(&media, |index| varied(index) + 1, 5);

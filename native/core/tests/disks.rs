@@ -526,39 +526,34 @@ fn a_fitting_file_on_a_disk_in_doubt_is_unconfirmed_until_the_user_agrees() {
 }
 
 #[test]
-fn an_edited_photo_is_no_other_disk() {
+fn a_changed_sample_needs_confirmation_even_on_a_matching_volume() {
     let folder = Folder::new();
     card(&folder.card(), 1, 0);
     let document = saved(&folder.card(), true);
-    // A sampled one, with another size and with the same one.
     for size in [200_000, 300_000] {
         write(&folder.card(), 0, size, 9);
-        let (workspace, _) = reopen(&document);
-        assert_eq!(found_and_held(&workspace), (COUNT, 0), "{size}");
+        let (mut workspace, _) = reopen(&document);
+        assert_eq!(found_and_held(&workspace), (COUNT - 1, 1), "{size}");
+        assert_eq!(snapshot(&workspace).contents, document.contents);
+        workspace.accept();
+        assert_eq!(found_and_held(&workspace), (COUNT, 0));
+        assert_eq!(snapshot(&workspace).contents.len(), 31);
     }
-    let edited = snapshot(&reopen(&document).0);
-    assert_eq!(
-        edited.contents.len(),
-        31,
-        "what it contained is out of date"
-    );
 }
 
 #[test]
-fn several_edited_on_the_original_disk_are_edits() {
+fn several_size_and_time_changes_on_reopen_require_confirmation() {
     let folder = Folder::new();
-    if !is_exact(&folder.0) {
-        return; // Numbers do not last there, so the user is asked.
-    }
-    card(&folder.card(), 1, 0);
     for with_contents in [true, false] {
+        card(&folder.card(), 1, 0);
         let document = saved(&folder.card(), with_contents);
         for index in 0..5 {
             write(&folder.card(), index, 200_000 + 2 * index, 9);
         }
         let (workspace, _) = reopen(&document);
-        assert_eq!(found_and_held(&workspace), (COUNT, 0));
-        assert_eq!(workspace.exchanged(), 0);
+        assert_eq!(found_and_held(&workspace), (COUNT - 5, 5));
+        assert_eq!(snapshot(&workspace).assets, document.assets);
+        assert_eq!(workspace.doubts().unwrap().files, 5);
     }
 }
 
@@ -630,7 +625,30 @@ fn a_copy_that_lost_its_times_requires_confirmation_for_unsampled_files() {
 }
 
 #[test]
-fn one_photo_changed_with_its_time_kept_holds_only_itself() {
+fn a_reused_file_number_cannot_authorize_a_replacement() {
+    for size in [200_000, 300_000] {
+        let folder = Folder::new();
+        let mut document = few(&folder, 1);
+        document.assets[0].flagged = true;
+        replace(&folder.card(), 0, size, 9);
+        let source = path(&folder.card(), 0);
+        set_time(&source, taken(0, 1));
+        let replacement = survey::look(&source).unwrap().revision.unwrap();
+        let saved = document.assets[0].revision.as_mut().unwrap();
+        assert_ne!(saved.modified_ns, replacement.modified_ns);
+        // Simulate a new card or remount reusing the saved file number.
+        saved.file = replacement.file;
+        let (workspace, _) = reopen(&document);
+        assert_eq!(found_and_held(&workspace), (0, 1));
+        let snapshot = snapshot(&workspace);
+        assert_eq!(snapshot.assets, document.assets);
+        assert_eq!(snapshot.contents, document.contents);
+        assert_eq!(snapshot.objects, document.objects);
+    }
+}
+
+#[test]
+fn contradicted_samples_wait_whether_or_not_their_times_match() {
     let folder = Folder::new();
     card(&folder.card(), 1, 0);
     for index in COUNT..64 {
@@ -642,9 +660,9 @@ fn one_photo_changed_with_its_time_kept_holds_only_itself() {
     let (workspace, _) = reopen(&document);
     assert_eq!(found_and_held(&workspace), (63, 1));
     assert_eq!(workspace.doubts().unwrap().files, 1);
-    // An edit beside it is still one.
+    // Another file whose size and time both changed is held as well.
     write(&folder.card(), 1, 200_000, 9);
-    assert_eq!(found_and_held(&reopen(&document).0), (63, 1));
+    assert_eq!(found_and_held(&reopen(&document).0), (62, 2));
 }
 
 /// Its old contents must not speak against it for ever.
@@ -1100,7 +1118,7 @@ fn accepting_takes_no_file_on_a_disk_that_the_question_did_not_name() {
 }
 
 #[test]
-fn the_last_photo_of_a_folder_can_be_edited_in_place_again_and_again() {
+fn the_last_changed_photo_reopens_after_confirmation_each_time() {
     let folder = Folder::new();
     if !is_exact(&folder.0) {
         return; // Numbers do not last there, so the user is asked.
@@ -1113,7 +1131,10 @@ fn the_last_photo_of_a_folder_can_be_edited_in_place_again_and_again() {
         write(&folder.card(), 0, 200_000 + 2 * day, 9);
         photo(&folder.card(), 100 + day, 1, 5);
         let (mut workspace, applied) = reopen(&document);
-        assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+        assert_eq!(applied.added.len(), 1);
+        assert_eq!(workspace.doubts().unwrap().files, 1);
+        assert_eq!(snapshot(&workspace).assets[0], document.assets[0]);
+        workspace.accept();
         assert_eq!(found_and_held(&workspace).1, 0);
         sample(&mut workspace);
         document = snapshot(&workspace);
