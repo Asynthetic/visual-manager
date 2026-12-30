@@ -42,6 +42,8 @@ impl Folder {
         let entries = fs::read_dir(&self.0).unwrap().flatten();
         let mut names: Vec<_> = entries
             .map(|entry| entry.file_name().into_string().unwrap())
+            // macOS creates metadata sidecars on exFAT and FAT32.
+            .filter(|name| !name.starts_with("._"))
             .collect();
         names.sort();
         names

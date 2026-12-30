@@ -52,8 +52,13 @@ fn document(shift: f64) -> Document {
 
 /// Checks that a file holds one of the documents that were saved, completely.
 fn is_whole(path: &Path) -> bool {
-    let document = store::open(&store::read(path).unwrap()).unwrap();
-    let shift = document.objects[0].bounds.origin.y;
+    let Ok(document) = store::read(path).and_then(|contents| store::open(&contents)) else {
+        return false;
+    };
+    let Some(first) = document.objects.first() else {
+        return false;
+    };
+    let shift = first.bounds.origin.y;
     let moved = |(index, object): (usize, &Object)| {
         object.bounds.origin.x == index as f64 + shift && object.bounds.origin.y == shift
     };
@@ -91,18 +96,27 @@ fn a_killed_process_leaves_whole_files_and_its_recovery_copy() {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        // Wait for its first copy, then for a moment that differs every time.
-        let copies = || {
-            let entries = fs::read_dir(folder.join("Recovery")).into_iter().flatten();
-            let copy = |path: &PathBuf| path.extension().is_some_and(|e| e == "vmanager");
-            entries
+        // A filesystem without exclusive rename or links can expose the new file
+        // while it is being filled. Wait for a complete recovery document before
+        // asking whether the process kill leaves a recoverable revision.
+        let has_copy = || {
+            fs::read_dir(folder.join("Recovery"))
+                .into_iter()
+                .flatten()
                 .flatten()
                 .map(|entry| entry.path())
-                .filter(copy)
-                .count()
+                .any(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "vmanager")
+                        && is_whole(&path)
+                })
         };
         let deadline = Instant::now() + Duration::from_secs(20);
-        while copies() == 0 {
+        while !has_copy() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the writer exited before saving"
+            );
             assert!(Instant::now() < deadline, "the process does not save");
             thread::sleep(Duration::from_millis(1));
         }
