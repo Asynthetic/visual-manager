@@ -537,7 +537,7 @@ An object whose file is absent keeps its place and says why. **Locate Missing Fi
 
 ### Saving
 
-1. Check the destination filesystem. macOS permits local APFS, exFAT and FAT32. Linux recognizes local ext filesystems, XFS, Btrfs, exFAT and FAT32. Saves to memory-backed tmpfs report uncertain durability and keep recovery. Unsupported or unrecognized destinations, including NFS, SMB and FUSE, fail before publication. The save dialog offers **Save As…** to a local disk. Physical qualification is tracked separately for removable media.
+1. Check the destination filesystem. macOS permits local APFS. A macOS FAT32 image allowed two writers with the same starting revision to both report success, so FAT32 and exFAT on macOS allow browsing and workspace opening only. Linux recognizes local ext filesystems, XFS, Btrfs, exFAT and FAT32. Saves to memory-backed tmpfs report uncertain durability and keep recovery. Unsupported or unrecognized destinations, including NFS, SMB and FUSE, fail before publication. The save dialog offers **Save As…** to a local disk. Physical qualification is tracked separately for removable media.
 2. Check that the target is a workspace, and the version that was opened or saved last. A file is one if a JSON reader finds our format and a version among its top-level fields, in any order, also if it is damaged further on. An empty file is not: it may be someone else's.
 3. Write a temporary file beside it, lock it, give it a time in whole microseconds, and sync it.
 4. Give it its name, and sync the folder.

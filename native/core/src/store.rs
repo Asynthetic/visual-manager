@@ -677,8 +677,10 @@ impl Volume {
         }
         // SAFETY: Darwin returns a NUL-terminated filesystem type in f_fstypename.
         let name = unsafe { std::ffi::CStr::from_ptr(volume.f_fstypename.as_ptr()) };
+        // On macOS FAT32, two replacements using the same saved revision could
+        // both report success despite the target lock. Keep publication on APFS.
         match name.to_bytes() {
-            b"apfs" | b"msdos" | b"exfat" => Self::Other,
+            b"apfs" => Self::Other,
             _ => Self::Unsupported,
         }
     }
