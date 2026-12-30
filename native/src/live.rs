@@ -281,14 +281,13 @@ mod tests {
         is_lost: AtomicBool,
         coverage: Mutex<Option<Coverage>>,
         watched: Mutex<Vec<PathBuf>>,
+        tracks_identity: bool,
     }
 
     impl Watcher for Reporter {
-        /// It cannot tell one folder from another, so whatever is found has to speak for
-        /// itself.
         fn watch(&self, folder: &Path) -> Option<FolderNumber> {
             self.watched.lock().unwrap().push(folder.into());
-            None
+            self.number(folder)
         }
 
         fn watch_root(&self, _: &Path) {}
@@ -299,8 +298,12 @@ mod tests {
             None
         }
 
-        fn number(&self, _: &Path) -> Option<FolderNumber> {
-            None
+        fn number(&self, folder: &Path) -> Option<FolderNumber> {
+            use std::os::unix::fs::MetadataExt;
+            if !self.tracks_identity {
+                return None;
+            }
+            Some(FolderNumber(fs::metadata(folder).ok()?.ino()))
         }
 
         fn collect(&self, hints: &mut Hints, now: Instant) {
@@ -644,7 +647,19 @@ mod tests {
             folder.image(name);
         }
         let at = |name: &str| folder.0.join(name);
-        let (view, cx) = opened(&folder, cx);
+        let (view, cx) = window(
+            || {
+                let reporter = Arc::new(Reporter {
+                    tracks_identity: true,
+                    ..Reporter::default()
+                });
+                LAST.with_borrow_mut(|last| *last = Some(reporter.clone()));
+                Some(reporter)
+            },
+            cx,
+        );
+        show(&view, &folder.0, cx);
+        settle(&view, cx);
         fs::remove_file(at("old.png")).unwrap();
         report(&at("old.png"));
         pass(3, cx);

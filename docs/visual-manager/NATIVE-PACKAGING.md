@@ -10,10 +10,10 @@ Needs an Apple silicon Mac with Xcode or its command line tools, and Rust 1.100.
 rustup toolchain install 1.100.1 --profile minimal
 native/scripts/bundle-macos.sh                               # ad-hoc signature
 native/scripts/bundle-macos.sh --sign "Apple Development"    # development identity
-native/scripts/bundle-macos.sh --developer-id                # for distribution
+native/scripts/bundle-macos.sh --developer-id                # Developer ID signing
 ```
 
-The result is `native/target/bundle/Visual Manager Native.app`. It replaces the previous one only after everything, including the signature, has succeeded. Generated files, the icon among them, are not committed.
+The result is `native/target/bundle/Visual Manager Native.app`. Build the alpha from a clean checkout with the complete Git history. The default build is ad-hoc signed for evaluation on the build Mac. It replaces the previous one only after everything, including the signature, has succeeded. Generated files, the icon among them, are not committed.
 
 | Signature | Use | Permissions after an update |
 | --- | --- | --- |
@@ -41,7 +41,10 @@ spctl --assess --type execute --verbose "$app"
 **Same commit, same executable.** Compiling the app's own crates again gives an identical executable, icon and `Info.plist`, which `check-bundle.sh` compares. The paths of the user and of the repository are replaced in it. Another folder, Xcode version or Mac has not been compared. A signature with a timestamp differs every time. The commit, and whether files were modified, are in `Info.plist` and not in the executable:
 
 ```sh
+plutil -extract VMNativeVersion raw "$app/Contents/Info.plist"
 plutil -extract VMGitCommit raw "$app/Contents/Info.plist"
+plutil -extract VMGitModified raw "$app/Contents/Info.plist"
+"$app/Contents/MacOS/visual-manager-native" --version
 ```
 
 The script compiles with other flags than a plain `cargo build --release`. Cargo keeps both sets, which takes about 900 MB more in `native/target`.
@@ -91,7 +94,7 @@ macOS keeps the answers about folders and disks. Forget them with `tccutil reset
 | Identifier `com.asynthetic.visual-manager.native` | It already names the folders for previews and recovery. Changing it would lose both, and the permissions. |
 | Called **Visual Manager Native** | The Finder, the Dock and the permission questions must not confuse it with the Tauri app. The icon has the same logo on a dark plate, for the same reason. |
 | At least macOS 15 | The oldest version that CI tests on. The executable is built for 11 and up, but nobody has tried that. Qualified by hand on 27.3 only. |
-| Version from `Cargo.toml`, build number from the number of commits | The build number grows along `main`. Of two copies with one identifier, macOS prefers the higher. |
+| Native version from `native/Cargo.toml` | The numeric core goes into `CFBundleShortVersionString`. `VMNativeVersion`, About and `--version` show the full Cargo version. `CFBundleVersion` counts reachable commits and increases along a descendant release history. The bundle records the commit and full working-tree status. |
 | Hardened runtime in every build | What it forbids then fails during development and not in a release |
 | No entitlements | None is needed. `runtime_shaders` hands its source to Metal, which compiles it in a process of its own, so the app creates no executable memory. It loads only libraries of macOS. Drawing, HEIC, and frames of MP4 and MKV work with the hardened runtime. |
 | No sandbox | A workspace refers to files by path, which a sandboxed app could not open again. This rules out the Mac App Store for now. |
@@ -145,6 +148,20 @@ The commands for installing, updating, rolling back and removing were not run on
 - [ ] Edit, choose **Quit** in the menu of the Dock icon, and start the app again: it offers the work
 - [ ] Edit, log out and in, and start the app: it offers the work
 - [ ] Install, update, roll back and remove as above, with the Tauri app installed. It still starts, with its canvases and settings.
+
+## Release assets
+
+Package the exact clean candidate with the existing bundle script. Keep the bundle and archive outside version control. Use the full native version and architecture in the archive name.
+
+```sh
+app="native/target/bundle/Visual Manager Native.app"
+version="$(plutil -extract VMNativeVersion raw "$app/Contents/Info.plist")"
+archive="Visual-Manager-Native-${version}-macos-arm64-local.zip"
+ditto -c -k --keepParent "$app" "$archive"
+shasum -a 256 "$archive"
+```
+
+Record the source commit and tree, architecture, toolchain, signature, artifact size, checksum and system libraries alongside the archive. The `native-v*` namespace is reserved for native releases. The Tauri workflow listens for `v*`. Release publication and tagging require operator approval.
 
 ## Before giving it to others
 

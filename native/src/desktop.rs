@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    AnyView, App, Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, prelude::*, px, size,
+    AnyView, App, Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, PromptLevel, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
 
 use visual_manager_core::cache::Usage;
@@ -25,6 +25,7 @@ use crate::{
 actions!(
     visual_manager,
     [
+        About,
         Quit,
         CloseWindow,
         New,
@@ -134,13 +135,30 @@ pub fn run() -> ExitCode {
     let window_opened = opened.clone();
     application.run(move |cx| {
         cx.on_action(|_: &Quit, cx| quit(cx));
+        cx.on_action(|_: &About, cx| {
+            if let Some(window) = cx.active_window() {
+                let _ = window.update(cx, |_, window, cx| {
+                    let _ = window.prompt(
+                        PromptLevel::Info,
+                        "Visual Manager Native",
+                        Some(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                        &["OK"],
+                        cx,
+                    );
+                });
+            }
+        });
         // The space bar and shortcuts are used together with the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);
         cx.bind_keys(key_bindings());
         #[cfg(target_os = "linux")]
         cx.set_prompt_builder(crate::prompt::build);
         cx.set_menus([
-            Menu::new("Visual Manager").items([MenuItem::action("Quit Visual Manager", Quit)]),
+            Menu::new("Visual Manager").items([
+                MenuItem::action("About Visual Manager Native", About),
+                MenuItem::separator(),
+                MenuItem::action("Quit Visual Manager", Quit),
+            ]),
             Menu::new("File").items([
                 MenuItem::action("New Workspace", New),
                 MenuItem::action("Open Folder or Workspace…", Open),

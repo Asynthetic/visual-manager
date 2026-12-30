@@ -193,6 +193,7 @@ pub enum SaveError {
     TooNew(u64),
     /// It could not be opened again.
     TooLarge,
+    UnsupportedDestination,
     Io(&'static str, io::Error),
 }
 
@@ -216,6 +217,9 @@ impl fmt::Display for SaveError {
             Self::TooLarge => {
                 f.write_str("the workspace holds more than Visual Manager could open again")
             }
+            Self::UnsupportedDestination => f.write_str(
+                "this volume does not support workspace saving in this alpha. Use Save As to choose a local disk",
+            ),
             Self::Io(step, error) => write!(f, "could not {step}: {error}"),
         }
     }
@@ -269,8 +273,6 @@ enum Step {
     Volume,
     /// Only on FAT: the file has its name, and the one that had it is still open.
     SyncAgain,
-    /// Only on network volumes: the file that is about to be replaced has been let go.
-    LetGo,
     SyncFolder,
 }
 
@@ -293,15 +295,28 @@ fn save_observed(
     if !path.is_absolute() {
         return Err(unusable());
     }
-    // Fails early instead of after writing everything.
+    // Check the parent before touching any workspace or temporary file.
+    let simulated_volume = reached(Step::Volume)
+        .err()
+        .map(|error| Volume::named(error.raw_os_error().unwrap_or(0)));
+    let volume = match simulated_volume {
+        Some(volume) => volume,
+        None => Volume::at(folder)
+            .map_err(|error| SaveError::Io("check the destination volume", error))?,
+    };
+    if volume == Volume::Unsupported {
+        return Err(SaveError::UnsupportedDestination);
+    }
     let permissions = check_target(path, replace)?;
     let mut temporary = reached(Step::Create)
         .and_then(|()| Temporary::create(folder, path))
         .map_err(|error| SaveError::Io("create a file in this folder", error))?;
-    let volume = match reached(Step::Volume) {
-        Ok(()) => Volume::of(&temporary.file),
-        Err(error) => Volume::named(error.raw_os_error().unwrap_or(0)),
-    };
+    // The parent path may have resolved to another volume when the file was created.
+    let volume = Volume::of(&temporary.file);
+    if volume == Volume::Unsupported {
+        return Err(SaveError::UnsupportedDestination);
+    }
+    let volume = simulated_volume.unwrap_or(volume);
     let write = |temporary: &mut Temporary| {
         reached(Step::Write)?;
         // Before there is anything to read in it.
@@ -330,21 +345,11 @@ fn save_observed(
     // From the open file, since the path may already lead to another. Only its number,
     // which some volumes change when they rename it. Another size or time is not ours.
     let now = revision(&temporary.file).ok().flatten();
-    let revision = temporary.finished.map(|finished| match now {
-        // Its client shows a time of its own until the rename, whatever the file was given.
-        Some(now) if volume == Volume::Nfs && now.size == finished.size => now,
-        _ => Revision {
-            file: now.map_or(finished.file, |now| now.file),
-            ..finished
-        },
+    let revision = temporary.finished.map(|finished| Revision {
+        file: now.map_or(finished.file, |now| now.file),
+        ..finished
     });
     let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder, volume));
-    // SMB under Linux goes on showing a time of its own for a while, which the next save
-    // would take for a change, unless the file is opened again.
-    if is_same(&temporary.file, path) {
-        drop(temporary);
-        let _ = File::open(path);
-    }
     Ok(Saved {
         revision,
         bytes,
@@ -390,7 +395,7 @@ fn sync(file: &File) -> io::Result<Option<io::Error>> {
 /// Nothing ever replaces a file that appears where there was none, whoever makes
 /// it. An existing one is replaced under its lock, so that running apps take turns
 /// and each sees what the one before it has saved. Other programs do not know
-/// about that lock, and it is let go too early for that on [network volumes](Turn).
+/// about that lock.
 fn publish(
     temporary: &mut Temporary,
     path: &Path,
@@ -401,7 +406,7 @@ fn publish(
     let failed = |error| SaveError::Io("replace the file", error);
     for _ in 0..ROUNDS {
         reached(Step::Check).map_err(|error| SaveError::Io("check the existing file", error))?;
-        let mut turn = take_turn(path, volume, reached)
+        let turn = take_turn(path, reached)
             .map_err(|error| SaveError::Io("lock the existing file", error))?;
         reached(Step::Turn).map_err(failed)?;
         let exists = check_target(path, replace)?.is_some();
@@ -409,12 +414,8 @@ fn publish(
         if !temporary.is_in_place() {
             return Err(failed(io::Error::other("its temporary file has gone")));
         }
-        let doubt = match &mut turn {
+        let doubt = match &turn {
             Some(turn) if exists && turn.holds(path) => {
-                if matches!(volume, Volume::Nfs | Volume::Smb) {
-                    turn.file = None;
-                    reached(Step::LetGo).map_err(failed)?;
-                }
                 fs::rename(&temporary.path, path).map_err(failed)?;
                 None
             }
@@ -479,17 +480,8 @@ fn is_taken(error: &io::Error) -> bool {
 
 /// The right to replace the file that has the name.
 struct Turn {
-    /// Holds the lock. None without permission to read it, nor on a volume without
-    /// locks, where two apps that save at the same instant can overwrite each other.
-    ///
-    /// FAT under Linux keeps it open without a lock, too: it gives away the space of a
-    /// replaced file that nobody has open, which may be before the disk knows the new one.
-    ///
-    /// On network volumes it is let go just before the rename. Linux cannot replace a file
-    /// in one step there while this computer has it open. The name would be free for a
-    /// moment: nobody has it if the app ends then, and a file that appears is overwritten.
-    /// So another app that waits for the lock can come in between, as without locks.
-    file: Option<File>,
+    /// Keeps the lock and, on Linux FAT, the old allocation alive through the new file's sync.
+    _file: Option<File>,
     /// None if it is no turn after all, and the name has to be looked at again.
     key: Option<FileKey>,
 }
@@ -505,7 +497,6 @@ impl Turn {
 /// dropped. None if no file has the name.
 fn take_turn(
     path: &Path,
-    volume: Volume,
     reached: &mut impl FnMut(Step) -> io::Result<()>,
 ) -> io::Result<Option<Turn>> {
     let metadata = match fs::symlink_metadata(path) {
@@ -519,12 +510,6 @@ fn take_turn(
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(Some(Turn {
-                file: None,
-                key: key(Ok(metadata)),
-            }));
-        }
         Err(error) => return Err(error),
     };
     let key = key(file.metadata());
@@ -535,19 +520,13 @@ fn take_turn(
             .and_then(|()| file.try_lock());
         match locked {
             Ok(()) => {}
-            Err(TryLockError::Error(error)) if has_no_locks(&error) => {
-                return Ok(Some(Turn {
-                    file: (volume == Volume::Fat).then_some(file),
-                    key,
-                }));
-            }
             Err(TryLockError::Error(error)) if !is_in_use(&error) => return Err(error),
             // It has been replaced, so its lock is worth nothing, and SMB may go on
             // denying it. This is nobody's turn, even if the file is back by the time
             // that the caller looks, since someone else has the lock.
             Err(_) if !is_same(&file, path) => {
                 return Ok(Some(Turn {
-                    file: None,
+                    _file: None,
                     key: None,
                 }));
             }
@@ -561,7 +540,7 @@ fn take_turn(
             }
         }
         return Ok(Some(Turn {
-            file: Some(file),
+            _file: Some(file),
             key,
         }));
     }
@@ -596,16 +575,6 @@ fn is_unsupported(error: &io::Error) -> bool {
 fn has_no_such_way(error: &io::Error) -> bool {
     #[cfg(unix)]
     if error.raw_os_error() == Some(libc::EPERM) {
-        return true;
-    }
-    is_unsupported(error)
-}
-
-/// The same for locks. NFS wants files that are open for writing, or has no server
-/// for them.
-fn has_no_locks(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    if (error.raw_os_error()).is_some_and(|code| code == libc::ENOLCK || code == libc::EBADF) {
         return true;
     }
     is_unsupported(error)
@@ -648,34 +617,66 @@ fn sync_folder(_: &Path, _: Volume) -> io::Result<()> {
     Ok(())
 }
 
-/// The volumes that need something else than the others, all of them under Linux.
+/// Workspace publication is limited to recognized local filesystem types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Volume {
     /// Needs more than one sync. exFAT does not.
     Fat,
-    Nfs,
-    Smb,
+    Unsupported,
     Other,
 }
 
 impl Volume {
-    #[cfg(target_os = "linux")]
-    fn of(file: &File) -> Self {
-        use std::{mem::MaybeUninit, os::fd::AsRawFd};
-        let mut volume = MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: The file is open, and there is room for the answer. That is read only
-        // after a success, which has filled it.
-        let magic = unsafe {
-            match libc::fstatfs(file.as_raw_fd(), volume.as_mut_ptr()) {
-                0 => volume.assume_init().f_type,
-                _ => return Self::Other,
-            }
-        };
-        // All of these numbers have 32 bits.
-        Self::named(magic as i32)
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn at(path: &Path) -> io::Result<Self> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: The path is NUL-terminated and read_stat provides space for the answer.
+        Self::read_stat(|volume| unsafe { libc::statfs(path.as_ptr(), volume) })
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn of(file: &File) -> Self {
+        use std::os::fd::AsRawFd;
+        // SAFETY: The file is open and read_stat provides space for the answer.
+        Self::read_stat(|volume| unsafe { libc::fstatfs(file.as_raw_fd(), volume) })
+            .unwrap_or(Self::Unsupported)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn read_stat(read: impl FnOnce(*mut libc::statfs) -> libc::c_int) -> io::Result<Self> {
+        let mut volume = std::mem::MaybeUninit::uninit();
+        if read(volume.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Both statfs calls fill the structure on success.
+        Ok(Self::classify(unsafe { volume.assume_init() }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn classify(volume: libc::statfs) -> Self {
+        Self::named(volume.f_type as i32)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn classify(volume: libc::statfs) -> Self {
+        if volume.f_flags & libc::MNT_LOCAL as u32 == 0 {
+            return Self::Unsupported;
+        }
+        // SAFETY: Darwin returns a NUL-terminated filesystem type in f_fstypename.
+        let name = unsafe { std::ffi::CStr::from_ptr(volume.f_fstypename.as_ptr()) };
+        match name.to_bytes() {
+            b"apfs" | b"msdos" | b"exfat" => Self::Other,
+            _ => Self::Unsupported,
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn at(_: &Path) -> io::Result<Self> {
+        Ok(Self::Other)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn of(_: &File) -> Self {
         Self::Other
     }
@@ -684,10 +685,9 @@ impl Volume {
     fn named(magic: i32) -> Self {
         match magic as u32 {
             0x4D44 => Self::Fat,
-            0x6969 => Self::Nfs,
-            // `cifs`, for SMB 1 and for the later versions.
-            0xFF53_4D42 | 0xFE53_4D42 => Self::Smb,
-            _ => Self::Other,
+            // ext2/3/4, XFS, Btrfs, exFAT, and tmpfs (including the full-disk test).
+            0xEF53 | 0x5846_5342 | 0x9123_683E | 0x2011_BAB0 | 0x0102_1994 => Self::Other,
+            _ => Self::Unsupported,
         }
     }
 }
@@ -1476,7 +1476,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_lock_that_fails_is_an_error_and_one_that_is_unsupported_is_not() {
+    fn a_failed_or_unsupported_lock_prevents_replacement() {
         let folder = Folder::new();
         let path = folder.0.join("a.vmanager");
         let (old, new) = (document(1, &folder.0), document(2, &folder.0));
@@ -1490,8 +1490,9 @@ pub(crate) mod tests {
         let result = save(io::ErrorKind::StorageFull);
         assert!(matches!(result, Err(SaveError::Io(..))), "{result:?}");
         assert_eq!(load(&path), old);
-        save(io::ErrorKind::Unsupported).unwrap();
-        assert_eq!(load(&path), new);
+        let result = save(io::ErrorKind::Unsupported);
+        assert!(matches!(result, Err(SaveError::Io(..))), "{result:?}");
+        assert_eq!(load(&path), old);
         assert_eq!(folder.names(), ["a.vmanager"]);
     }
 
@@ -1748,20 +1749,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// Without locks either, the last one wins, as always. That is the first one here,
-    /// which ends later and may replace any workspace.
     #[test]
-    fn a_save_during_a_claim_leaves_one_whole_file() {
+    fn a_save_during_a_claim_cannot_replace_it_without_a_lock() {
         let folder = Folder::new();
         let path = folder.0.join("a.vmanager");
         let (first, second) = (document(50, &folder.0), document(60, &folder.0));
         save_observed(&first, &path, Replace::Any, |at| {
             if at == Step::Fill {
-                save_observed(&second, &path, Replace::Any, |at| match at {
+                let save = save_observed(&second, &path, Replace::Any, |at| match at {
                     Step::Lock => Err(io::ErrorKind::Unsupported.into()),
                     _ => Ok(()),
-                })
-                .unwrap();
+                });
+                assert!(matches!(save, Err(SaveError::Io(..))), "{save:?}");
             }
             only_plain_files(at)
         })
@@ -1770,44 +1769,8 @@ pub(crate) mod tests {
         assert_eq!(folder.names(), ["a.vmanager"]);
     }
 
-    /// NFS would first give a file that is open another name, and so leave none for an
-    /// instant. Only FAT needs it open without a lock.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn without_locks_the_old_file_is_not_open_when_it_is_replaced() {
-        let folder = Folder::new();
-        let path = folder.0.join("a.vmanager");
-        save(&document(1, &folder.0), &path, Replace::Nothing).unwrap();
-        let is_open = || {
-            let files = fs::read_dir("/proc/self/fd").unwrap().flatten();
-            let mut paths = files.filter_map(|file| fs::read_link(file.path()).ok());
-            paths.any(|open| open == path)
-        };
-        let is_really_fat = Volume::of(&File::open(&path).unwrap()) == Volume::Fat;
-        for code in [libc::EBADF, libc::ENOLCK, libc::EOPNOTSUPP] {
-            for counts_as_fat in [false, true] {
-                let mut was_open = None;
-                save_observed(&document(2, &folder.0), &path, Replace::Any, |at| {
-                    match at {
-                        Step::Volume if counts_as_fat => return Err(counts_as(FAT)),
-                        Step::Lock => return Err(io::Error::from_raw_os_error(code)),
-                        Step::Rename => was_open = Some(is_open()),
-                        _ => {}
-                    }
-                    Ok(())
-                })
-                .unwrap();
-                assert_eq!(was_open, Some(counts_as_fat || is_really_fat), "{code}");
-            }
-        }
-    }
-
     #[cfg(target_os = "linux")]
     const FAT: u32 = 0x4D44;
-    #[cfg(target_os = "linux")]
-    const NFS: u32 = 0x6969;
-    #[cfg(target_os = "linux")]
-    const SMB: [u32; 2] = [0xFF53_4D42, 0xFE53_4D42];
 
     /// NFS version 4 refuses to lock a file that is open for reading only.
     #[test]
@@ -1834,79 +1797,31 @@ pub(crate) mod tests {
         io::Error::from_raw_os_error(magic as i32)
     }
 
-    /// Linux cannot replace a file in one step on network volumes while it is open here.
-    #[cfg(target_os = "linux")]
     #[test]
-    fn on_network_volumes_the_old_file_is_let_go_after_the_last_check() {
+    fn unqualified_volumes_reject_first_saves_and_replacement_before_writing() {
         let folder = Folder::new();
         let path = folder.0.join("a.vmanager");
-        save(&document(1, &folder.0), &path, Replace::Nothing).unwrap();
-        for magic in [NFS, SMB[0], SMB[1]] {
-            let mut steps = Vec::new();
-            save_observed(&document(2, &folder.0), &path, Replace::Any, |at| {
-                match at {
-                    Step::Volume => return Err(counts_as(magic)),
-                    Step::Rename | Step::LetGo => {
-                        // Until then, other running apps wait.
-                        let is_free = File::open(&path)?.try_lock().is_ok();
-                        steps.push((at, is_free));
-                    }
-                    _ => {}
-                }
-                Ok(())
-            })
-            .unwrap();
-            let expected = [(Step::Rename, false), (Step::LetGo, true)];
-            assert_eq!(steps, expected, "{magic:x}");
-            assert_eq!(folder.names(), ["a.vmanager"]);
-        }
-    }
-
-    /// The client of NFS 4.2 changes the time of a file when it is renamed, and that of
-    /// SMB shows a wrong one for a while afterwards.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_time_that_changes_with_the_rename_counts_only_on_nfs() {
-        let folder = Folder::new();
-        let path = folder.0.join("a.vmanager");
-        let later = SystemTime::now() + Duration::from_secs(60);
-        for (magic, counts) in [(NFS, true), (SMB[1], false), (0, false)] {
-            let saved = save_observed(&document(1, &folder.0), &path, Replace::Any, |at| {
-                match at {
-                    Step::Volume => return Err(counts_as(magic)),
-                    // The last moment before the rename.
-                    Step::Rename => {
-                        let mut files = fs::read_dir(&folder.0)?.flatten();
-                        let temporary =
-                            files.find(|it| it.path().extension() == Some("tmp".as_ref()));
-                        let temporary = temporary.unwrap().path();
-                        let file = File::options().write(true).open(temporary)?;
-                        file.set_modified(later)?;
-                    }
-                    _ => {}
-                }
-                Ok(())
-            })
-            .unwrap();
-            let known = Replace::Known(saved.revision.unwrap());
-            assert_eq!(check_target(&path, known).is_ok(), counts, "{magic:x}");
-        }
-
-        // What someone else does after that is never taken for ours.
-        let saved = save_observed(&document(1, &folder.0), &path, Replace::Any, |at| {
-            match at {
-                Step::Volume => return Err(counts_as(NFS)),
-                Step::SyncFolder => {
-                    let mut file = File::options().append(true).open(&path)?;
-                    file.write_all(b" ")?;
-                }
-                _ => {}
+        let unused = folder.0.join("new.vmanager");
+        let old = document(1, &folder.0);
+        let new = document(2, &folder.0);
+        let saved = save(&old, &path, Replace::Nothing).unwrap();
+        // NFS, both SMB magic values, FUSE, and an unknown type.
+        for magic in [0x6969_u32, 0xFF53_4D42, 0xFE53_4D42, 0x6573_5546, 0] {
+            for (target, replace) in [
+                (&unused, Replace::Nothing),
+                (&unused, Replace::Any),
+                (&path, Replace::Known(saved.revision.unwrap())),
+                (&path, Replace::Any),
+            ] {
+                let result = save_observed(&new, target, replace, |step| {
+                    assert_eq!(step, Step::Volume, "{magic:x}");
+                    Err(io::Error::from_raw_os_error(magic as i32))
+                });
+                assert!(matches!(result, Err(SaveError::UnsupportedDestination)));
+                assert_eq!(folder.names(), ["a.vmanager"]);
+                assert_eq!(load(&path), old);
             }
-            Ok(())
-        })
-        .unwrap();
-        let known = Replace::Known(saved.revision.unwrap());
-        assert!(check_target(&path, known).is_err());
+        }
     }
 
     /// Until the new file is safe under its name, FAT under Linux needs the old one.
@@ -1922,12 +1837,7 @@ pub(crate) mod tests {
             let mut paths = files.filter_map(|file| fs::read_link(file.path()).ok());
             paths.any(|path| path.as_os_str() == &*replaced)
         };
-        for (exists, has_locks, fails) in [
-            (false, true, false),
-            (true, true, false),
-            (true, false, false),
-            (true, true, true),
-        ] {
+        for (exists, fails) in [(false, false), (true, false), (true, true)] {
             let _ = fs::remove_file(&path);
             if exists {
                 save(&document(1, &folder.0), &path, Replace::Nothing).unwrap();
@@ -1937,7 +1847,6 @@ pub(crate) mod tests {
             let saved = save_observed(&new, &path, Replace::Any, |at| {
                 match at {
                     Step::Volume => return Err(counts_as(FAT)),
-                    Step::Lock if !has_locks => return Err(io::ErrorKind::Unsupported.into()),
                     Step::SyncAgain | Step::SyncFolder => {
                         let is_next = File::open(&path)?.try_lock().is_ok();
                         after.push((at, is_open(), is_next));
@@ -1956,7 +1865,7 @@ pub(crate) mod tests {
                 (Step::SyncAgain, exists, false),
                 (Step::SyncFolder, false, true),
             ];
-            assert_eq!(after, expected, "{exists} {has_locks}");
+            assert_eq!(after, expected, "{exists}");
             assert_eq!(saved.doubt.is_some(), fails);
             assert_eq!(folder.names(), ["a.vmanager"]);
         }

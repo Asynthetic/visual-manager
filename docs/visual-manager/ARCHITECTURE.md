@@ -150,7 +150,7 @@ On Linux, files that other programs add, change, rename or delete show up while 
 
 So photos that are deleted and written anew inside of the opened folder are edits. If the opened folder itself was made anew, they are held, because it could as well contain the photos of the next card. Numbers prove nothing on network and FUSE volumes, so these are judged at every look at everything.
 
-A look while the window is open never asks and never accepts doubtful files. Files that are held say so on their tiles, the status bar names **Ctrl+R**, and that asks. While that question is on screen, nothing is looked at.
+A look while the window is open never asks and never accepts doubtful files. A watcher hint alone supplies no volume identity. If a changed file or a proposed rename points to a different file when rechecked, the pass keeps the saved association and withholds the preview until a later look can resolve it. Files that are held say so on their tiles, the status bar names **Ctrl+R**, and that asks. While that question is on screen, nothing is looked at.
 
 **Not noticed at once:** a file that is kept open after it was written, a disk that is mounted over a folder, and folders outside of the root that are deleted and made again or move together with one further up. Returning to the window finds these if a file is missing, and **Look for Files Again** always does.
 
@@ -510,14 +510,14 @@ A file at a known path is not taken for the saved one just because of its name. 
 
 | What was found on a disk | Result |
 | --- | --- |
-| One file does not fit | It was edited, and is used |
+| One file does not fit | An in-place edit with a lasting file number can be used. A replacement with ambiguous identity is held for confirmation. |
 | At least two do not fit, and they are at least half; or at least two samples have other contents, and no fewer than agree | Another disk is connected there |
 | Several do not fit, but most of the others have their old file number | The original disk, on which these were edited |
 | Several do not fit, and the numbers are others | A copy, or a partly equal collection. What differs is held, and new files wait. As known files, they would speak for this disk at the next look. |
 | A file has its old size and time but other contents | It is held by itself. Tools that write ratings can cause that. |
 | Known files are gone, and only a common file fits that every card has | It may be another disk |
 
-FAT and exFAT number their files anew at every mount and round times, so numbers do not count there and a rounded time counts as the same.
+FAT and exFAT number their files anew at every mount and round times, so numbers do not count there and a rounded time counts as the same. Matching size and time, a lasting file number, or a matching content sample can supply evidence for an individual file. Files in a copy that lost its times may need confirmation even when other samples identify the collection. A source with identical metadata and matching sampled bytes can still be indistinguishable.
 
 **A held file counts as absent** ("another file"). Its tile keeps place, flag and turn. New files on a disk in doubt are left out. Until the user agrees, nothing that was saved about any known file on that disk changes, whatever else is saved. The window asks once after each look, with **Not Now** first and **Use These Files** or **Add Them** second. Agreeing takes exactly the files that were asked about, is an edit that has to be saved, and cannot be undone. The status bar goes on saying how many files are replaced, left out or not confirmed.
 
@@ -537,15 +537,16 @@ An object whose file is absent keeps its place and says why. **Locate Missing Fi
 
 ### Saving
 
-1. Check that the target is a workspace, and the version that was opened or saved last. A file is one if a JSON reader finds our format and a version among its top-level fields, in any order, also if it is damaged further on. An empty file is not: it may be someone else's.
-2. Write a temporary file beside it, lock it, give it a time in whole microseconds, and sync it.
-3. Give it its name, and sync the folder.
+1. Check the destination filesystem. macOS permits local APFS, exFAT and FAT32. Linux permits ext2/3/4, XFS, Btrfs, exFAT, FAT32 and tmpfs. Unsupported or unrecognized destinations, including NFS, SMB and FUSE, fail before publication. The save dialog offers **Save As…** to a local disk. Physical qualification is tracked separately for removable media.
+2. Check that the target is a workspace, and the version that was opened or saved last. A file is one if a JSON reader finds our format and a version among its top-level fields, in any order, also if it is damaged further on. An empty file is not: it may be someone else's.
+3. Write a temporary file beside it, lock it, give it a time in whole microseconds, and sync it.
+4. Give it its name, and sync the folder.
    - **A free name** is taken by a rename that fails if the name is taken (`RENAME_NOREPLACE`, `RENAME_EXCL`), else by a hard link, which does the same. Only where neither exists is a new file created exclusively and filled under its own name. None of them replaces a file that appears meanwhile.
-   - **An existing workspace** is replaced under its lock, and only if the name still belongs to the file that was locked and checked. Volumes without locks go on without one. Any other lock error stops the save.
+   - **An existing workspace** is replaced under its lock, and only if the name still belongs to the file that was locked and checked. A lock failure stops replacement, including when the filesystem cannot lock that file.
 
 FAT under Linux writes a new name to the disk later than a sync of the file or folder reports. Only there, the replaced file stays open until the new one has been synced once more, and then the whole volume is synced. Without that, every save was lost when the machine stopped. [How this was measured](CAMPAIGN-III-LINUX.md#persistence).
 
-**Network volumes under Linux.** NFS changes the time of a file when it is renamed, so the version that was saved counts from after that. The lock of the replaced file is let go just before the rename. Otherwise the name would be free for a moment at every save: an app that is killed then leaves nothing there, and a file that appears is overwritten.
+The filesystem check applies to both first saves and replacements. The app can still browse source media and open an existing workspace from a readable volume. Use **Save As…** to publish changes locally.
 
 Running apps take turns through that lock: of several saves that know the same version, one succeeds and the others are told that the file has changed. Other programs do not know about the lock.
 

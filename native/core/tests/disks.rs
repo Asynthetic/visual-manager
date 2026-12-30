@@ -612,13 +612,19 @@ fn files_that_differ_in_a_partly_equal_copy_are_held() {
 }
 
 #[test]
-fn a_copy_that_lost_its_times_is_recognized_by_its_contents() {
+fn a_copy_that_lost_its_times_requires_confirmation_for_unsampled_files() {
     let folder = Folder::new();
     card(&folder.card(), 1, 0);
     let (with, without) = (saved(&folder.card(), true), saved(&folder.card(), false));
     folder.take_out("away");
     card(&folder.card(), 1, 9);
-    assert_eq!(found_and_held(&reopen(&with).0), (COUNT, 0));
+    let (mut workspace, _) = reopen(&with);
+    let sampled = with.contents.len();
+    assert_eq!(found_and_held(&workspace), (sampled, COUNT - sampled));
+    assert_eq!(snapshot(&workspace).assets, with.assets);
+    assert_eq!(workspace.doubts().unwrap().files, COUNT - sampled);
+    workspace.accept();
+    assert_eq!(found_and_held(&reopen(&snapshot(&workspace)).0), (COUNT, 0));
     // One size only, so nothing speaks for them.
     assert_eq!(found_and_held(&reopen(&without).0), (0, COUNT));
 }
@@ -774,16 +780,25 @@ fn saving_in_doubt_keeps_the_evidence_of_files_that_fit_as_well() {
         write(&folder.card(), index, 400_000, 9);
     }
     let (mut workspace, _) = reopen(&document);
-    assert_eq!(found_and_held(&workspace), (62, 2));
+    let sampled = document.contents.len();
+    assert_eq!(found_and_held(&workspace), (sampled, 64 - sampled));
     let in_doubt = snapshot(&workspace);
     assert_eq!(in_doubt.assets, document.assets);
     assert_eq!(in_doubt.contents, document.contents);
     // Who asks about a file hears what is there now.
     let seen = |index| survey::look(&path(&folder.card(), index)).unwrap().revision;
     let ids: Vec<_> = workspace.catalog().iter().map(|(id, _)| id).collect();
-    let is_fitting = |index: &usize| !edited.contains(index);
-    for index in (0..64).filter(is_fitting) {
-        assert_eq!(workspace.revision(ids[index]), seen(index));
+    for (index, &id) in ids.iter().enumerate() {
+        if is_unread(&index) {
+            assert_eq!(
+                workspace.presence(id),
+                Some(Presence::Absent(Absence::Replaced))
+            );
+            assert_eq!(workspace.revision(id), document.assets[index].revision);
+        } else {
+            assert_eq!(workspace.presence(id), Some(Presence::Found));
+            assert_eq!(workspace.revision(id), seen(index));
+        }
     }
 
     // The answer is about the whole disk.
@@ -1107,7 +1122,7 @@ fn the_last_photo_of_a_folder_can_be_edited_in_place_again_and_again() {
 }
 
 #[test]
-fn the_only_edited_photo_is_an_edit_if_anything_speaks_for_its_disk() {
+fn a_photo_with_another_file_number_waits_even_when_a_neighbour_fits() {
     let folder = Folder::new();
     card(&folder.card(), 1, 0);
     let document = saved(&folder.card(), true);
@@ -1118,11 +1133,15 @@ fn the_only_edited_photo_is_an_edit_if_anything_speaks_for_its_disk() {
     }
     photo(&folder.card(), 100, 1, 0);
     let (workspace, applied) = reopen(&document);
-    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+    assert_eq!(applied.added.len(), 1);
+    assert_eq!(workspace.doubts().unwrap().files, 1);
+    assert_eq!(snapshot(&workspace).assets[0], document.assets[0]);
     // It has another name now.
     fs::rename(path(&folder.card(), 1), path(&folder.card(), 101)).unwrap();
     let (workspace, applied) = reopen(&document);
-    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+    assert_eq!(applied.added.len(), 1);
+    assert_eq!(workspace.doubts().unwrap().files, 1);
+    assert_eq!(snapshot(&workspace).assets[0], document.assets[0]);
     // Nothing is left that does.
     fs::remove_file(path(&folder.card(), 101)).unwrap();
     let (workspace, applied) = reopen(&document);
@@ -1132,10 +1151,10 @@ fn the_only_edited_photo_is_an_edit_if_anything_speaks_for_its_disk() {
     );
 }
 
-/// Nor do files say anything about a disk that they were not on.
+/// Files on a second disk are counted separately from an uncertain replacement.
 #[cfg(unix)]
 #[test]
-fn photos_that_went_from_another_disk_do_not_make_an_edit_doubtful() {
+fn missing_files_on_another_disk_are_separate_from_a_replacement() {
     let folder = Folder::new();
     card(&folder.card(), 1, 0);
     let mut document = saved(&folder.card(), true);
@@ -1146,11 +1165,13 @@ fn photos_that_went_from_another_disk_do_not_make_an_edit_doubtful() {
     }
     replace(&folder.card(), 0, 200_000, 9);
     let (workspace, _) = reopen(&document);
-    assert_eq!(workspace.absences(), [(Absence::Missing, COUNT - 1)].into());
     assert_eq!(
-        (found_and_held(&workspace), workspace.doubts()),
-        ((1, 0), None)
+        workspace.absences(),
+        [(Absence::Missing, COUNT - 1), (Absence::Replaced, 1)].into()
     );
+    assert_eq!(found_and_held(&workspace), (0, 1));
+    assert_eq!(workspace.doubts().unwrap().files, 1);
+    assert_eq!(snapshot(&workspace).assets, document.assets);
 }
 
 /// `count` photos of one size, all sampled.
@@ -1180,15 +1201,16 @@ fn one_contradiction_in_a_small_workspace_makes_no_other_disk() {
 }
 
 #[test]
-fn new_files_need_no_question_because_one_or_two_photos_changed_or_went() {
+fn new_files_are_admitted_while_an_uncertain_replacement_waits() {
     let folder = Folder::new();
     let document = few(&folder, 2);
-    // One was edited and one deleted.
     replace(&folder.card(), 0, 200_000, 9);
     fs::remove_file(path(&folder.card(), 1)).unwrap();
     photo(&folder.card(), 100, 1, 0);
     let (workspace, applied) = reopen(&document);
-    assert_eq!((applied.added.len(), workspace.doubts()), (1, None));
+    assert_eq!(applied.added.len(), 1);
+    assert_eq!(workspace.doubts().unwrap().files, 1);
+    assert_eq!(snapshot(&workspace).assets[0], document.assets[0]);
 
     let folder = Folder::new();
     let document = few(&folder, 1);
@@ -1338,12 +1360,12 @@ fn another_card_in_a_volume_that_numbers_anew_is_held() {
 /// A question too many, which one click answers. Nothing there tells the original from
 /// a card that is only partly the same.
 #[test]
-fn several_edited_on_a_volume_that_numbers_anew_are_asked_about() {
+fn even_one_changed_file_on_a_volume_that_numbers_anew_needs_confirmation() {
     let folder = Folder::new();
     card(&folder.card(), 1, 0);
     let document = mounted_again(&saved(&folder.card(), true), 2_000_000_000);
     write(&folder.card(), 0, 200_000, 9);
-    assert_eq!(found_and_held(&reopen(&document).0), (COUNT, 0), "one");
+    assert_eq!(found_and_held(&reopen(&document).0), (COUNT - 1, 1), "one");
     write(&folder.card(), 1, 200_000, 9);
     let (mut workspace, _) = reopen(&document);
     assert_eq!(found_and_held(&workspace), (COUNT - 2, 2), "two");

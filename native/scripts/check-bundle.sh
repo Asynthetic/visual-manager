@@ -6,6 +6,7 @@ set -euo pipefail
 native="$(cd "$(dirname "$0")/.." && pwd -P)"
 toolchain="${NATIVE_RUST:-1.100.1}"
 bundle="$native/scripts/bundle-macos.sh"
+source "$native/scripts/bundle-version.sh"
 app="$native/target/bundle/Visual Manager Native.app"
 contents="$app/Contents"
 plist="$contents/Info.plist"
@@ -28,6 +29,12 @@ state() {
   echo "plist $(sum "$plist")"
   codesign --display --requirements - "$app" 2>/dev/null
 }
+
+check "stable version" is "$(macos_short_version 1.2.3)" 1.2.3
+check "alpha version" is "$(macos_short_version 1.2.3-alpha.7)" 1.2.3
+for invalid in 1.2 01.2.3 1.2.3-alpha 1.2.3-alpha.0 1.2.3-alpha.01 1.2.3-alpha.1.2 1.2.3+local; do
+  check "rejects version $invalid" refuses macos_short_version "$invalid"
+done
 
 check "template is a property list" plutil -lint "$native/bundle/Info.plist"
 check "unknown options are refused" refuses "$bundle" --unknown
@@ -56,9 +63,14 @@ check "the Tauri app has an identifier" grep -q '"identifier"' "$native/../src-t
 check "differs from the identifier of the Tauri app" \
   refuses grep -q "\"$(value CFBundleIdentifier)\"" "$native/../src-tauri/tauri.conf.json"
 check "names its executable" is "$(value CFBundleExecutable)" "$(basename "$program")"
-check "version of the package" \
-  grep -qx "version = \"$(value CFBundleShortVersionString)\"" "$native/Cargo.toml"
-check "build number" test "$(value CFBundleVersion)" -gt 0
+version="$(cargo "+$toolchain" pkgid --locked --manifest-path "$native/Cargo.toml" | sed 's/.*[#@]//')"
+check "full version of the package" is "$(value VMNativeVersion)" "$version"
+check "numeric bundle version" is "$(value CFBundleShortVersionString)" "$(macos_short_version "$version")"
+check "version of the executable" is "$("$program" --version)" "Visual Manager Native $version"
+check "build number from full Git history" is "$(value CFBundleVersion)" "$(git -C "$native" rev-list --count HEAD)"
+modified=false
+[[ -z "$(git -C "$native" status --porcelain)" ]] || modified=true
+check "tree status" is "$(value VMGitModified)" "$modified"
 check "commit" is "$(value VMGitCommit)" "$(git -C "$native" rev-parse HEAD)"
 # Every type of every entry, so that the app never offers itself for more.
 types() { # <key> <property>...

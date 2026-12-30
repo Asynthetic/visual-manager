@@ -576,12 +576,14 @@ fn a_live_change_is_not_counted_as_replaced_since_saving() {
     folder.write("a~", "longer than it was");
     folder.rename("a~", "a");
     survey(&mut workspace);
-    assert_eq!(workspace.exchanged(), 1);
+    assert_eq!(workspace.doubts().unwrap().files, 1);
+    workspace.accept();
+    let exchanged = workspace.exchanged();
     folder.write("b~", "longer than it was");
     folder.rename("b~", "b");
     let applied = follow(&mut workspace, files(&folder, &["b"]));
     assert_eq!(applied.changed.len(), 1);
-    assert_eq!(workspace.exchanged(), 1);
+    assert_eq!(workspace.exchanged(), exchanged);
 }
 
 #[test]
@@ -1079,32 +1081,31 @@ fn a_card_that_returns_is_taken_for_the_same() {
     assert_eq!(sizes(&workspace, &card), [6; 4]);
 }
 
-/// Nothing tells whether it still is the same disk, but a file that was reported by its
-/// name was written here.
+/// Individual hints do not establish the identity of an exchangeable disk.
 #[test]
-fn a_disk_that_others_can_exchange_is_judged_each_time() {
+fn report_hints_cannot_rebind_files_on_an_exchangeable_disk() {
     let folder = Folder::new(&["1", "2", "3", "4", "gone"]);
     let watcher = Arc::new(Fake::default());
     watcher.is_shared.store(true, Ordering::Relaxed);
     let mut workspace = open_with(&watcher, &folder.root());
+    let saved = sizes(&workspace, &folder.root());
+    let originals: Vec<_> = CARD
+        .iter()
+        .map(|name| fs::File::open(folder.at(name)).unwrap())
+        .collect();
     for name in CARD {
         fs::remove_file(folder.at(name)).unwrap();
     }
-    // While it is open, no new file gets its number.
-    let _gone = fs::File::open(folder.at("gone")).unwrap();
     fs::remove_file(folder.at("gone")).unwrap();
     follow_with(&watcher, &mut workspace, files(&folder, &CARD));
     for name in CARD {
-        folder.write(name, "written anew");
-    }
-    let looks = follow_with(&watcher, &mut workspace, files(&folder, &CARD));
-    assert_eq!((looks, workspace.is_in_doubt()), (1, false));
-    // Its folder is the same one as before.
-    for name in CARD {
         folder.write(name, "what another computer has put there");
     }
-    follow_with(&watcher, &mut workspace, everything());
-    assert_eq!(workspace.doubts().map(|it| it.files), Some(4));
+    let looks = follow_with(&watcher, &mut workspace, files(&folder, &CARD));
+    assert_eq!(looks, 2, "a partial pass asks for a full volume check");
+    assert_eq!(workspace.doubts().unwrap().files, CARD.len());
+    assert_eq!(sizes(&workspace, &folder.root()), saved);
+    drop(originals);
 }
 
 /// It looks like another name of that file until both are looked at.
@@ -1513,6 +1514,36 @@ fn a_folder_that_only_says_names_hides_nothing_else() {
     if is_refused {
         assert_eq!(applied.map(|it| it.added.len()), Some(1));
         assert_eq!(workspace.absences().values().sum::<usize>(), 1);
+    }
+}
+
+/// A path can still be on the same filesystem but name a different file when revisited.
+#[test]
+fn a_second_replacement_during_a_pass_cannot_update_the_saved_revision() {
+    for moment in 1..20 {
+        let folder = Folder::new(&["a"]);
+        let watcher = Arc::new(Fake::default());
+        let mut workspace = open_with(&watcher, &folder.root());
+        let id = asset(&workspace, &folder.at("a"));
+        let saved = workspace.revision(id);
+        folder.write("a", "first replacement, observed by the pass");
+        let intermediate = survey::look(&folder.at("a")).unwrap().revision;
+        assert_ne!(intermediate, saved);
+        folder.write("replacement", "another file");
+        let calls = Cell::new(0);
+        let replace = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == moment {
+                fs::rename(folder.at("replacement"), folder.at("a")).unwrap();
+            }
+            false
+        };
+        let question = ask(&workspace, files(&folder, &["a"])).unwrap();
+        let mut seen = live::look(question, Some(&*watcher), replace).unwrap();
+        while workspace.reconcile(&mut seen, 100).is_some() {}
+        if calls.get() >= moment {
+            assert_ne!(workspace.revision(id), intermediate, "{moment}");
+        }
     }
 }
 

@@ -628,11 +628,10 @@ pub fn look(
         true => Scope::Whole,
         false => Scope::Part,
     };
-    // A folder is also reported when another disk comes there. A file is not, so its own
-    // report is enough where nothing else tells.
+    // A name reported by the watcher says nothing about the volume it resolves to.
     let is_same_disk = |places: &Places, path: &Path| {
         let is_judged = path.parent().and_then(|folder| places.is_judged(folder));
-        is_judged.unwrap_or_else(|| watcher.is_none() || entries.contains(path))
+        is_judged.unwrap_or(watcher.is_none())
     };
     // Those that were taken for edited, whatever is in them.
     let mut edited = HashSet::new();
@@ -709,9 +708,8 @@ pub fn look(
     places.ask_again();
     let mut stamp = Some(stamp);
     let changed = |finding: &Finding| match finding {
-        Finding::Present(id, now) | Finding::Renamed(id, _, now) => {
-            (revisions.get(id) != Some(&now.revision)).then(|| now.clone())
-        }
+        Finding::Present(id, now) if revisions.get(id) != Some(&now.revision) => Some(now.clone()),
+        Finding::Renamed(_, _, now) => Some(now.clone()),
         _ => None,
     };
     let is_unjudged = |places: &Places, finding: &Finding| {
@@ -749,7 +747,7 @@ pub fn look(
                 return false;
             }
             let path = now.locator.as_path();
-            if survey::look(path).is_ok_and(|it| volume(&it) == volume(&now)) {
+            if survey::look(path).is_ok_and(|it| it.file_key == now.file_key) {
                 return false;
             }
             // If its disk went with it, that can be there again for the next file.
@@ -772,6 +770,13 @@ pub fn look(
             };
             progress.files -= gone.iter().filter(is_counted).count();
         }
+        // Preserve the saved locator and revision, but stop presenting a file whose
+        // identity changed during the pass. A subsequent look can resolve it.
+        findings.extend(gone.into_iter().filter_map(|finding| match finding {
+            Finding::Present(id, now) => Some(Finding::Absent(id, now.locator, Absence::Unknown)),
+            Finding::Renamed(id, old, _) => Some(Finding::Absent(id, old, Absence::Unknown)),
+            _ => None,
+        }));
         places.ask_again();
         is_void |= is_strange(&places, &findings);
     }

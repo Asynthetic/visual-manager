@@ -66,6 +66,13 @@ mod workload;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> std::process::ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("Visual Manager Native {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
+    }
     desktop::run()
 }
 
