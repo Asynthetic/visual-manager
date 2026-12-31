@@ -49,7 +49,7 @@ pub struct Content {
 /// Whether two times can be those of one revision, of which a volume or an archive has
 /// kept one in coarser steps. Two edits in quick succession are not that.
 fn is_same_time(one: i64, other: i64) -> bool {
-    /// More than any system or tool errs otherwise, and less than an edit takes.
+    /// Allow small timestamp differences introduced by tools and filesystems.
     const ERROR: u64 = 1_000_000;
     // exFAT, HFS+ and most archives, FAT and ZIP.
     const STEPS: [i64; 3] = [COARSE_NS, 1_000_000_000, 2_000_000_000];
@@ -297,7 +297,8 @@ pub(crate) fn judge(
     let is_held = |pair: &Option<Pair>| {
         let Some(pair) = pair else { return false };
         let matching_metadata = pair.has_size && pair.has_time;
-        let corroborated_number = pair.has_lasting_number() && (pair.has_size || pair.has_time);
+        // A fast write or a replacement can keep a timestamp within tolerance.
+        let corroborated_number = pair.has_lasting_number() && pair.has_size;
         let individually_supported =
             matching_metadata || corroborated_number || pair.agrees == Some(true);
         pair.agrees == Some(false) || !individually_supported || is_other && !fits(pair)

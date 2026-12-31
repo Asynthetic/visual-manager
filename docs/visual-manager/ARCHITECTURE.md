@@ -510,14 +510,14 @@ A file at a known path is not taken for the saved one just because of its name. 
 
 | What was found on a disk | Result |
 | --- | --- |
-| One file does not fit | A changed file with a corroborated number can be used. If size and time both differ, a matching number alone cannot identify it across mounts. |
+| One file does not fit | A changed file with a lasting file number and matching size can be used if sampled contents agree or are unavailable. |
 | At least two do not fit, and they are at least half; or at least two samples have other contents, and no fewer than agree | Another disk is connected there |
 | Several do not fit, but most of the others have their old file number | The original disk, on which these were edited |
 | Several do not fit, and the numbers are others | A copy, or a partly equal collection. What differs is held, and new files wait. As known files, they would speak for this disk at the next look. |
 | A sampled file has other contents | It is held for confirmation, even if its file number still matches. Tools that edit files in place can cause this. |
 | Known files are gone, and only a common file fits that every card has | It may be another disk |
 
-FAT and exFAT number their files anew at every mount and round times, so numbers do not count there and a rounded time counts as the same. Matching size and time, a lasting file number corroborated by size or time, or a matching content sample can supply evidence for an individual file. Files in a copy that lost its times may need confirmation even when other samples identify the collection. A source with identical metadata and matching sampled bytes can still be indistinguishable.
+FAT and exFAT number their files anew at every mount and round times, so numbers do not count there and a rounded time counts as the same. During an ambiguous scan, matching size and time, a lasting file number with matching size, or a matching content sample can support an individual file. A size change stays unresolved even when its file number and timestamp still match. A watcher report in a continuously observed folder can establish edits there. Files in a copy that lost its times may need confirmation even when other samples identify the collection. A source with identical metadata and matching sampled bytes can still be indistinguishable.
 
 **A held file counts as absent** ("another file"). Its tile keeps place, flag and turn. New files on a disk in doubt are left out. Until the user agrees, nothing that was saved about any known file on that disk changes, whatever else is saved. The window asks once after each look, with **Not Now** first and **Use These Files** or **Add Them** second. Agreeing takes exactly the files that were asked about, is an edit that has to be saved, and cannot be undone. The status bar goes on saying how many files are replaced, left out or not confirmed.
 

@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use visual_manager_core::{
@@ -662,25 +662,58 @@ fn reported_files_are_edits_even_if_everything_is_looked_at() {
 /// A change reported in one folder cannot corroborate a different file's revision.
 #[test]
 fn a_reported_folder_cannot_confirm_unreported_ambiguous_changes() {
-    let folder = Folder::new(&["big/a", "big/bb", "big/ccc", "big/dddd", "e", "f"]);
-    let mut workspace = open(&folder.root());
-    for name in ["big/a", "e", "f"] {
-        folder.write(name, "longer than before");
-    }
-    let mut pass = folders(&folder, &["big"]);
-    pass.everything = true;
-    let before = ["e", "f"].map(|name| workspace.revision(asset(&workspace, &folder.at(name))));
-    assert_eq!(follow(&mut workspace, pass).changed.len(), 1);
-    assert_eq!(workspace.doubts().unwrap().files, 2);
-    let after = ["e", "f"].map(|name| {
-        let id = asset(&workspace, &folder.at(name));
+    // Equal times, a difference within the timestamp tolerance, and one outside it.
+    let original = UNIX_EPOCH + Duration::new(1_600_000_000, 11_234_000);
+    for offset_us in [0, 500, 2_000] {
+        let folder = Folder::new(&["big/a", "big/bb", "big/ccc", "big/dddd", "e", "f"]);
+        let edited = ["big/a", "e", "f"];
+        let set_time = |name, time| {
+            let path = folder.at(name);
+            let file = fs::File::open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(time))
+                .unwrap();
+            assert_eq!(file.metadata().unwrap().modified().unwrap(), time);
+        };
+        for name in edited {
+            set_time(name, original);
+        }
+        let mut workspace = open(&folder.root());
+        let reported = asset(&workspace, &folder.at("big/a"));
+        let unreported = ["e", "f"].map(|name| folder.at(name));
+        let ids = unreported.each_ref().map(|path| asset(&workspace, path));
+        let saved = |workspace: &Workspace| {
+            let snapshot = workspace.snapshot(Canvas::default().looks_at());
+            unreported.each_ref().map(|path| {
+                snapshot
+                    .assets
+                    .iter()
+                    .find(|asset| asset.locator.as_path() == path)
+                    .unwrap()
+                    .clone()
+            })
+        };
+        let before = saved(&workspace);
+        for name in edited {
+            folder.write(name, "longer than before");
+            set_time(name, original + Duration::from_micros(offset_us));
+        }
+        let mut pass = folders(&folder, &["big"]);
+        pass.everything = true;
         assert_eq!(
-            workspace.presence(id),
-            Some(Presence::Absent(Absence::Replaced))
+            follow(&mut workspace, pass).changed,
+            [reported],
+            "{offset_us} µs"
         );
-        workspace.revision(id)
-    });
-    assert_eq!(after, before);
+        assert_eq!(workspace.doubts().unwrap().files, 2);
+        for (id, prior) in ids.into_iter().zip(&before) {
+            assert_eq!(
+                workspace.presence(id),
+                Some(Presence::Absent(Absence::Replaced))
+            );
+            assert_eq!(workspace.revision(id), prior.revision);
+        }
+        assert_eq!(saved(&workspace), before);
+    }
 }
 
 /// A report about one file says nothing about the others, and does not bind it either.
