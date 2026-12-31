@@ -41,7 +41,7 @@ const TAP: Duration = Duration::from_millis(400);
 
 /// Longest sides of surfaces. Each has four times the pixels of the one before.
 const SIDES: [u32; 4] = [480, 960, 1920, 3840];
-/// Most pixels of a surface, whatever its shape: those of a 4K frame.
+/// Those of a 4K frame, which is the most that a surface needs.
 pub const MAX_SURFACE_PIXELS: u64 = 3840 * 2160;
 
 /// What a player belongs to. With any other of these, it is of no use.
@@ -386,11 +386,12 @@ impl Tap {
 ///
 /// `before` is what the player uses now. It is only given up for a smaller one
 /// when a quarter of that is to spare, so zooming around a limit changes nothing.
-/// The result is never larger than the video.
-pub fn surface_side(media: (u32, u32), needed: f64, before: Option<u32>) -> u32 {
+/// The result is never larger than the video, and never gives a surface of more than
+/// `most_pixels`, whatever its shape.
+pub fn surface_side(media: (u32, u32), needed: f64, before: Option<u32>, most_pixels: u64) -> u32 {
     let longest = media.0.max(media.1).max(1);
     let pixels = u64::from(media.0.max(1)) * u64::from(media.1.max(1));
-    let shrink = (MAX_SURFACE_PIXELS as f64 / pixels as f64).sqrt().min(1.0);
+    let shrink = (most_pixels as f64 / pixels as f64).sqrt().min(1.0);
     let most = ((f64::from(longest) * shrink) as u32).max(1);
     let fitting = |needed: f64| {
         let side = SIDES.into_iter().find(|&side| f64::from(side) >= needed);
@@ -676,6 +677,8 @@ mod tests {
 
     #[test]
     fn surfaces_follow_the_screen_in_steps() {
+        let surface_side =
+            |media, needed, before| super::surface_side(media, needed, before, MAX_SURFACE_PIXELS);
         let film = (3840, 2160);
         let sides = [100., 480., 481., 1_900., 2_000., 9_000.];
         let sides = sides.map(|needed| surface_side(film, needed, None));
@@ -694,5 +697,18 @@ mod tests {
             let pixels = u64::from(side) * u64::from(side) * u64::from(width.min(height));
             assert!(side <= 3840 && pixels / u64::from(longest) <= MAX_SURFACE_PIXELS);
         }
+    }
+
+    #[test]
+    fn surfaces_stay_within_the_pixels_of_the_system() {
+        const MOST: u64 = 1920 * 1080;
+        for needed in [1_900., 2_000., 9_000.] {
+            assert_eq!(surface_side((3840, 2160), needed, None, MOST), 1920);
+            // Enlarged further, there is nothing more to ask for.
+            assert_eq!(surface_side((3840, 2160), needed, Some(1920), MOST), 1920);
+        }
+        assert_eq!(surface_side((3840, 2160), 900., None, MOST), 960);
+        assert_eq!(surface_side((3000, 3000), 9_000., None, MOST), 1440);
+        assert_eq!(surface_side((640, 360), 9_000., None, MOST), 640);
     }
 }

@@ -33,7 +33,7 @@
 //!   the longest time between two of them.
 //!
 //! Keep the window in front and touch neither it nor the keyboard.
-//! `scripts/watch-macos.sh` does the rest.
+//! On macOS `scripts/watch-macos.sh` does the rest.
 
 use std::{
     cell::Cell,
@@ -51,11 +51,11 @@ use visual_manager_core::{
     scene::ObjectId,
     workspace::Ingestion,
 };
-use visual_manager_video::player::Player;
 
 use crate::{
     browse::footprint,
     pictures,
+    surface::Player,
     tally::{Class, Counts, End, Round, Samples, Tally},
     view::WorkspaceView,
     workload::{Frames, at},
@@ -69,7 +69,7 @@ const PAUSE: Duration = Duration::from_millis(300);
 const PATIENCE: Duration = Duration::from_secs(20);
 /// More than the two clocks can differ for any other reason.
 const ASLEEP: Duration = Duration::from_secs(2);
-/// Until threads have ended and Metal has let go of the last frames.
+/// Until threads have ended and the GPU has let go of the last frames.
 const REST: Duration = Duration::from_secs(4);
 
 const COLUMNS: [&str; 38] = [
@@ -153,7 +153,7 @@ struct Watch {
     restarts: bool,
     /// The player is not the one that the round began with.
     is_other: bool,
-    /// By both clocks, only one of which runs while the Mac sleeps.
+    /// By both clocks, only one of which runs while the computer sleeps.
     began: (Instant, SystemTime),
     measured: Round,
     tally: Tally,
@@ -350,7 +350,7 @@ impl Watch {
             return Some("the view was moved");
         }
         if self.has_slept() {
-            return Some("the Mac slept");
+            return Some("the computer slept");
         }
         if self.phase == Phase::Poster || view.playback.trouble().is_some() {
             return None;
@@ -1020,7 +1020,9 @@ mod tests {
     }
 
     /// Nothing gives surfaces back for a while, as when the GPU hangs. The player sets
-    /// its clock back and drops next to nothing.
+    /// its clock back and drops next to nothing. On Linux it makes a new one each time and
+    /// waits for none.
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn a_picture_that_stands_still_is_reported(cx: &mut TestAppContext) {
         let clips = [("a.mp4", clip("count-h264-1080p30.mp4"))];

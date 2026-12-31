@@ -5569,6 +5569,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "visual-manager-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -5603,7 +5604,7 @@ dependencies = [
 
 [[package]]
 name = "visual-manager-native"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "gpui",
  "gpui_platform_linux",
@@ -5615,6 +5616,7 @@ dependencies = [
  "visual-manager-media",
  "visual-manager-media-linux",
  "visual-manager-video",
+ "visual-manager-video-linux",
 ]
 
 [[package]]
@@ -5631,6 +5633,17 @@ dependencies = [
  "objc2-video-toolbox",
  "visual-manager-matroska",
  "visual-manager-media",
+]
+
+[[package]]
+name = "visual-manager-video-linux"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "visual-manager-core",
+ "visual-manager-media-linux",
 ]
 
 [[package]]

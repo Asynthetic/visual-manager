@@ -14,24 +14,27 @@
 //! [`parse`] treats its input as untrusted. Whatever it accepts can be written
 //! again, including unknown fields wherever a map has fields. Values come back
 //! equal, not letter by letter: the order of unknown fields and the spelling of
-//! numbers can change, and integers beyond 64 bits become floating point.
+//! numbers can change, and integers beyond 64 bits become floating point. Only what
+//! is known about contents is taken again and not kept, see [`WireContent`].
 
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
     hash::{BuildHasher, RandomState},
-    io::{self, Write},
+    io::{self, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
 use serde::{
-    Deserialize, Serialize, Serializer,
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{self, IgnoredAny, MapAccess, Visitor},
     ser::{Error, SerializeSeq},
 };
 use serde_json::{Map, Value};
 
 use crate::{
+    evidence::{self, Content},
     geometry::{Point, Rect, Turn},
     identity::{Locator, Revision},
     weigh::{self, Shape},
@@ -94,6 +97,14 @@ const SHAPE: Shape = Shape::Record(&[
                 ("modified_ns", Shape::Plain),
                 ("pixels", Shape::Plain),
                 ("flagged", Shape::Plain),
+                (
+                    "content",
+                    Shape::Record(&[
+                        ("size", Shape::Plain),
+                        ("modified_ns", Shape::Plain),
+                        ("sum", Shape::Plain),
+                    ]),
+                ),
             ]),
         ),
     ),
@@ -244,6 +255,8 @@ pub struct Document {
     pub root_extra: Extra,
     /// Unknown fields of single assets and objects.
     pub record_extra: HashMap<Key, Extra>,
+    /// What some of the assets contain, always as of their revision.
+    pub contents: HashMap<Key, Content>,
 }
 
 #[derive(Debug)]
@@ -404,8 +417,44 @@ struct WireAsset<'a> {
     /// Written only when true, so a workspace without flags stays as it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     flagged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<WireContent>,
     #[serde(flatten)]
     extra: Extra,
+}
+
+/// A sum over samples of a file, see [`Content`]. Says which revision it is about,
+/// because an earlier version of the app keeps it when it saves the asset with
+/// another file. Nothing can be added to it: another way of taking samples needs a
+/// field of its own beside this one.
+#[derive(Serialize, Deserialize)]
+struct WireContent {
+    size: u64,
+    modified_ns: i64,
+    /// As text, because JSON readers often cannot represent such integers.
+    sum: String,
+}
+
+impl WireContent {
+    fn new(content: &Content) -> Self {
+        Self {
+            size: content.size,
+            modified_ns: content.modified_ns,
+            sum: format!("{:016x}", content.sum),
+        }
+    }
+
+    fn decode(&self) -> Result<Content, DocumentError> {
+        let valid = self.sum.len() == 16 && self.sum.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let sum = valid.then(|| u64::from_str_radix(&self.sum, 16).ok());
+        Ok(Content {
+            size: self.size,
+            modified_ns: self.modified_ns,
+            sum: sum
+                .flatten()
+                .ok_or_else(|| invalid("a file has no valid sum of its contents"))?,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -468,6 +517,58 @@ impl<T: Serialize, I: Iterator<Item = io::Result<T>> + Clone> Serialize for Each
     }
 }
 
+/// The version that a workspace states, wherever in it. Reads no further than it has
+/// to and keeps nothing. Finds it in all that [`parse`] takes for a workspace, also in
+/// one that is damaged further on. None for anything else.
+pub(crate) fn stated_version(input: impl Read) -> io::Result<Option<u64>> {
+    let mut stated = Stated::default();
+    let input = BufReader::new(input.take(MAX_BYTES));
+    let end = serde_json::Deserializer::from_reader(input).deserialize_map(&mut stated);
+    match (stated, end) {
+        (
+            Stated {
+                is_ours: true,
+                version: Some(version),
+            },
+            _,
+        ) => Ok(Some(version)),
+        (_, Err(error)) if error.is_io() => Err(error.into()),
+        _ => Ok(None),
+    }
+}
+
+/// What the top level of a file says about it.
+#[derive(Default)]
+struct Stated {
+    is_ours: bool,
+    version: Option<u64>,
+}
+
+impl<'de> Visitor<'de> for &mut Stated {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a workspace")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while !self.is_ours || self.version.is_none() {
+            let Some(name) = map.next_key::<String>()? else {
+                break;
+            };
+            match name.as_str() {
+                "format" if !self.is_ours && map.next_value::<String>()? == FORMAT => {
+                    self.is_ours = true;
+                }
+                "version" if self.version.is_none() => self.version = Some(map.next_value()?),
+                "format" | "version" => return Err(de::Error::custom("not a workspace")),
+                _ => drop(map.next_value::<IgnoredAny>()?),
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A document whose folder may have moved since it was saved.
 #[derive(Debug)]
 pub struct Stored {
@@ -515,20 +616,26 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         }
     };
     let (mut assets, mut paths) = (Vec::new(), Vec::new());
+    let mut contents = HashMap::new();
     let placeholder = Locator::new(PathBuf::new());
     for asset in file.assets {
         paths.push(asset.path.decode()?);
+        let revision = asset.size.zip(asset.modified_ns);
+        let revision = revision.map(|(size, modified_ns)| Revision {
+            file: asset.file,
+            size,
+            modified_ns,
+        });
+        let content = asset.content.map(|content| content.decode()).transpose()?;
+        // An earlier version has pointed the asset to another file since.
+        let is_current = |content: &Content| revision.is_some_and(|it| content.is_of(&it));
+        if let Some(content) = content.filter(is_current) {
+            contents.insert(asset.id, content);
+        }
         assets.push(Asset {
             key: asset.id,
             locator: placeholder.clone(),
-            revision: asset
-                .size
-                .zip(asset.modified_ns)
-                .map(|(size, modified_ns)| Revision {
-                    file: asset.file,
-                    size,
-                    modified_ns,
-                }),
+            revision,
             pixels: asset.pixels,
             flagged: asset.flagged,
         });
@@ -581,6 +688,7 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         view_extra,
         root_extra,
         record_extra,
+        contents,
     };
     if document
         .root
@@ -631,6 +739,19 @@ impl Stored {
             .map(|(path, asset)| (path.as_path(), asset.revision))
     }
 
+    /// Some of the files below the root whose contents are known, spread over all of
+    /// them.
+    pub fn contents(&self, count: usize) -> impl Iterator<Item = (&Path, Content)> {
+        let files = self.paths.iter().zip(&self.document.assets);
+        let known = files.filter(|(path, _)| path.is_relative());
+        let known = known.filter_map(|(path, asset)| {
+            let content = self.document.contents.get(&asset.key)?;
+            Some((path.as_path(), *content))
+        });
+        let known: Vec<_> = known.collect();
+        evidence::spread(known.len(), count).map(move |index| known[index])
+    }
+
     /// Completes the paths with the folder that they start from. `None` keeps
     /// the one that was saved. Assets that turn out to be one file become one,
     /// which can happen when the folder is now where a single file used to be.
@@ -656,6 +777,7 @@ impl Stored {
             let first = *known.entry(asset.locator.clone()).or_insert(asset.key);
             if first != asset.key {
                 merged.insert(asset.key, first);
+                document.contents.remove(&asset.key);
                 if asset.flagged {
                     flagged.insert(first);
                 }
@@ -707,7 +829,55 @@ impl Document {
             view_extra: Extra::new(),
             root_extra: Extra::new(),
             record_extra: HashMap::new(),
+            contents: HashMap::new(),
         }
+    }
+
+    /// Whether all work in another version of a document is in this one as well, so
+    /// that the other is not needed. Says no in doubt: an offer too many is better
+    /// than lost work.
+    pub fn has_work_of(&self, other: &Self) -> bool {
+        // All fields are named here, so that nobody forgets a new one.
+        let Self {
+            id,
+            next_key: _,
+            next_slot: _,
+            view: _,
+            root,
+            volumes: _,
+            assets,
+            objects,
+            links,
+            extra,
+            view_extra,
+            root_extra,
+            record_extra,
+            // Taken by itself, and never without the revision.
+            contents: _,
+        } = self;
+        let same = |(asset, other): (&Asset, &Asset)| {
+            let Asset {
+                key,
+                locator,
+                revision,
+                pixels: _,
+                flagged,
+            } = asset;
+            *key == other.key
+                && *locator == other.locator
+                && *revision == other.revision
+                && *flagged == other.flagged
+        };
+        *id == other.id
+            && *root == other.root
+            && assets.len() == other.assets.len()
+            && assets.iter().zip(&other.assets).all(same)
+            && *objects == other.objects
+            && *links == other.links
+            && *extra == other.extra
+            && *view_extra == other.view_extra
+            && *root_extra == other.root_extra
+            && *record_extra == other.record_extra
     }
 
     /// What both reading and writing insist on, so that a document which was
@@ -861,6 +1031,7 @@ impl Document {
                     modified_ns: asset.revision.map(|revision| revision.modified_ns),
                     pixels: asset.pixels,
                     flagged: asset.flagged,
+                    content: self.contents.get(&asset.key).map(WireContent::new),
                     extra: extra(asset.key),
                 })
             })),
@@ -928,4 +1099,184 @@ fn lexical(path: &Path) -> PathBuf {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stated(text: &str) -> Option<u64> {
+        stated_version(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_version_is_found_wherever_a_reader_finds_it() {
+        let format = format!(r#""format":"{FORMAT}""#);
+        let long = "x".repeat(8 << 10);
+        for text in [
+            format!(r#"{{{format},"version":7}}"#),
+            format!(r#" {{ "assets": [], {format}, "links": [], "version" : 7 }}"#),
+            format!(r#"{{"assets":["{long}"],{format},"version":7}}"#),
+            format!(r#"{{"new":{{"format":"other","version":3}},{format},"version":7}}"#),
+            format!(r#"{{"version":7,"note":"\"format\"",{format}}}"#),
+            format!(r#"{{"f\u006frmat":"{FORMAT}","version":7}}"#),
+            // Damaged further on, which does not matter.
+            format!(r#"{{{format},"version":7,"assets":[{{"id"#),
+            format!(r#"{{{format},"version":7,{format}}}"#),
+        ] {
+            assert_eq!(stated(&text), Some(7), "{:.80}", text);
+        }
+    }
+
+    #[test]
+    fn a_nested_format_is_no_proof() {
+        for text in [
+            &format!(r#"{{"x":{{"format":"{FORMAT}"}},"version":1}}"#),
+            &format!(r#"{{"x":"\"format\":\"{FORMAT}\"","version":1}}"#),
+            &format!(r#"[{{"format":"{FORMAT}","version":1}}]"#),
+            &format!(r#"{{"format":["{FORMAT}"],"version":1}}"#),
+            &format!(r#"{{"format":"{FORMAT}","version":"1"}}"#),
+            &format!(r#"{{"format":"{FORMAT}","version":1.5}}"#),
+            &format!(r#"{{"format":"{FORMAT}","version":-1}}"#),
+            &format!(r#"{{"format":"{FORMAT}","format":"{FORMAT}","version":1}}"#),
+            &format!(r#"{{"format":"{FORMAT}","assets":[{{"id"#),
+            r#"{"version":1,"assets":[],"forma"#,
+            &format!(r#"{{"format":"{FORMAT} 2","version":1}}"#),
+            "{}",
+            "",
+            "null",
+            "\u{feff}{}",
+        ] {
+            assert_eq!(stated(text), None, "{text}");
+        }
+        assert_eq!(
+            stated_version(&b"\xff\xd8\xff\xe0 a photo"[..]).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_disk_that_fails_is_not_taken_for_a_foreign_file() {
+        struct Failing;
+        impl io::Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("the disk is gone"))
+            }
+        }
+        let start = format!(r#"{{"format":"{FORMAT}","#);
+        let input = io::Read::chain(start.as_bytes(), Failing);
+        assert!(stated_version(input).is_err());
+    }
+
+    /// Errs towards offering too much. A field that is not compared has to be listed
+    /// here as well as in [`Document::has_work_of`].
+    #[test]
+    fn work_is_the_same_only_if_every_field_of_it_is() {
+        let extra = |value: u64| Extra::from_iter([("new".into(), value.into())]);
+        let asset = |key, path: &str| Asset {
+            key: Key(key),
+            locator: Locator::new(path.into()),
+            revision: Some(Revision {
+                file: Some(1),
+                size: 2,
+                modified_ns: 3,
+            }),
+            pixels: None,
+            flagged: false,
+        };
+        let object = |key, asset| Object {
+            key: Key(key),
+            asset: Key(asset),
+            bounds: Rect::new(0., 0., 1., 1.),
+            settled: true,
+            turn: Turn::None,
+        };
+        let mut whole = Document::new();
+        whole.next_key = 10;
+        whole.root = Some(Root {
+            path: "/p".into(),
+            scan: false,
+        });
+        whole.assets = vec![asset(1, "/p/a"), asset(2, "/p/b")];
+        whole.objects = vec![object(3, 1), object(4, 2)];
+        whole.links = vec![Link {
+            id: Key(5),
+            kind: "k".into(),
+            members: vec![Member {
+                asset: Key(1),
+                role: "r".into(),
+                extra: extra(1),
+            }],
+            extra: extra(1),
+        }];
+        whole.extra = extra(1);
+        whole.root_extra = extra(1);
+        whole.view_extra = extra(1);
+        whole.record_extra = HashMap::from([(Key(1), extra(1))]);
+        assert!(whole.has_work_of(&whole.clone()));
+
+        type Change = fn(&mut Document);
+        let work: &[Change] = &[
+            |d| d.id = DocumentId(1),
+            |d| d.root = None,
+            |d| d.root.as_mut().unwrap().path = "/q".into(),
+            |d| d.root.as_mut().unwrap().scan = true,
+            |d| d.assets.truncate(1),
+            |d| d.assets.swap(0, 1),
+            |d| d.assets[1].key = Key(7),
+            |d| d.assets[1].locator = Locator::new("/p/c".into()),
+            |d| d.assets[1].revision = None,
+            |d| d.assets[1].revision.as_mut().unwrap().file = None,
+            |d| d.assets[1].revision.as_mut().unwrap().size = 9,
+            |d| d.assets[1].revision.as_mut().unwrap().modified_ns = 9,
+            |d| d.assets[1].flagged = true,
+            |d| d.objects.truncate(1),
+            |d| d.objects.swap(0, 1),
+            |d| d.objects[1].key = Key(7),
+            |d| d.objects[1].asset = Key(1),
+            |d| d.objects[1].bounds.origin.x = 0.5,
+            |d| d.objects[1].settled = false,
+            |d| d.objects[1].turn = Turn::from_degrees(90).unwrap(),
+            |d| d.links.clear(),
+            |d| d.links[0].id = Key(7),
+            |d| d.links[0].kind = "l".into(),
+            |d| d.links[0].members[0].asset = Key(2),
+            |d| d.links[0].members[0].role = "s".into(),
+            |d| d.links[0].members[0].extra.clear(),
+            |d| d.links[0].extra.clear(),
+            |d| d.extra.clear(),
+            |d| d.root_extra.clear(),
+            |d| d.view_extra.clear(),
+            |d| d.record_extra.clear(),
+        ];
+        // These come back by themselves, and do not count as unsaved work either.
+        let rest: &[Change] = &[
+            |d| {
+                d.view = Some(View {
+                    center: Point { x: 1., y: 1. },
+                    zoom: 2.,
+                });
+            },
+            |d| d.volumes.push("/disk".into()),
+            |d| d.next_key += 1,
+            |d| d.next_slot += 1,
+            |d| d.assets[1].pixels = Some((1, 2)),
+            |d| {
+                let content = Content {
+                    size: 2,
+                    modified_ns: 3,
+                    sum: 4,
+                };
+                d.contents.insert(Key(2), content);
+            },
+        ];
+        for (changes, same) in [(work, false), (rest, true)] {
+            for (index, change) in changes.iter().enumerate() {
+                let mut other = whole.clone();
+                change(&mut other);
+                assert_eq!(whole.has_work_of(&other), same, "{same} {index}");
+                assert_eq!(other.has_work_of(&whole), same, "{same} {index}");
+            }
+        }
+    }
 }

@@ -19,7 +19,7 @@
 //! of running decoders, and bytes handed to the GPU in one frame.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::Debug,
     hash::Hash,
     sync::{
@@ -71,6 +71,18 @@ const DISPUTES: u8 = 12;
 /// contradiction only if the file was another one for a moment, and to find out means
 /// to decode it again.
 const TIER_DISPUTES: u8 = 1;
+/// How often a file is looked at again at once within one check, whatever the reason.
+/// After that it rests before each further look, because it keeps changing.
+const DOUBTS: u8 = 12;
+/// How long it rests, which doubles from the first to the longest.
+const FIRST_REST: Duration = Duration::from_millis(500);
+const LONGEST_REST: Duration = Duration::from_secs(16);
+/// Looks in a row that find nothing where a file was being written, before it is taken
+/// for gone. Some programs delete a file and write it anew.
+const MISSES: u8 = 3;
+/// Looks that find a file which is said to be unavailable and settle nothing, before that
+/// stays until the next check. On a failing disk, a file can be there and never be read.
+const FINDS: u8 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -177,9 +189,11 @@ pub struct Source {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Cannot be read at the moment.
+    /// Cannot be read at the moment. If it was `Changing` before, or if results disagree
+    /// about it, it is looked at again a few times.
     Unavailable,
-    /// Changed during every attempt to read it.
+    /// Changed during every attempt to read it. It is looked at again after a rest,
+    /// see [`Previews::wakes_at`].
     Changing,
     Unsupported,
     Corrupt,
@@ -315,8 +329,11 @@ struct File {
     revision: Option<Fingerprint>,
     /// What a probe found out about that revision.
     source: Option<Source>,
-    /// Files are checked again when this falls behind the current check.
+    /// The file is checked again when this falls behind the check that is `due`, or
+    /// the last one of all files.
     checked: u64,
+    /// The last check of this file in particular.
+    due: u64,
     failure: Option<Failure>,
     /// The tier that could not be made, if not even the file could be probed `None`.
     failed_tier: Option<usize>,
@@ -336,6 +353,19 @@ struct File {
     /// The number of dispatches when results disagreed, until a later job settles
     /// it.
     doubted: Option<u64>,
+    /// Reasons to look again at once since the check named by `tried`. A preview does
+    /// not reset them, or a file that is replaced quickly would be read without end.
+    doubts: u8,
+    /// Nothing is read before this moment, unless there is a new check. The file is in
+    /// doubt until then.
+    rest: Option<Instant>,
+    /// How long it rested last.
+    pause: Duration,
+    /// How many more looks may find nothing, because the file was being written.
+    misses: u8,
+    /// Looks that found it and settled nothing, since the check named by `tried` or since
+    /// it was last said to be changing.
+    finds: u8,
 }
 
 impl File {
@@ -344,6 +374,7 @@ impl File {
             revision: None,
             source: None,
             checked: check,
+            due: 0,
             failure: None,
             failed_tier: None,
             attempts: 0,
@@ -354,6 +385,11 @@ impl File {
             stored: 0,
             learned: 0,
             doubted: None,
+            doubts: 0,
+            rest: None,
+            pause: Duration::ZERO,
+            misses: 0,
+            finds: 0,
         }
     }
 
@@ -362,8 +398,37 @@ impl File {
         job.0 > self.learned
     }
 
+    /// Counts a reason to look again. Returns false if there were too many.
+    fn may_hurry(&mut self) -> bool {
+        let may = self.doubts < DOUBTS;
+        self.doubts += u8::from(may);
+        may
+    }
+
+    /// Has the file looked at again: at once, or after a rest if that was too often.
     fn doubt(&mut self, now: u64) {
+        if self.may_hurry() {
+            (self.doubted, self.rest) = (Some(now), None);
+        } else {
+            self.rest(now);
+        }
+    }
+
+    /// Has the file looked at again, but not now. A rest that has begun goes on.
+    fn rest(&mut self, now: u64) {
         self.doubted = Some(now);
+        if self.rest.is_none() {
+            self.pause = (self.pause * 2).clamp(FIRST_REST, LONGEST_REST);
+            self.rest = Some(Instant::now() + self.pause);
+        }
+    }
+
+    /// Takes note that a preview was made from another revision than the one that was
+    /// there when the job began.
+    fn slip(&mut self, now: u64) {
+        if !self.may_hurry() {
+            self.rest(now);
+        }
     }
 
     /// Like [`Self::doubt`], but not without end. Returns false if it was too often.
@@ -389,13 +454,15 @@ impl File {
         if self.tried < check {
             self.tried = check;
             self.start_over();
+            (self.doubts, self.rest, self.pause) = (0, None, Duration::ZERO);
+            (self.misses, self.finds) = (0, 0);
         }
     }
 
     fn learn(&mut self, job: JobId, now: u64) {
         self.learned = now;
         if self.doubted.is_some_and(|doubted| job.0 > doubted) {
-            self.doubted = None;
+            (self.doubted, self.rest) = (None, None);
         }
     }
 
@@ -412,7 +479,10 @@ impl File {
         };
         if !agrees && !is_newer {
             match self.failure {
-                Some(_) => _ = self.dispute(now, false),
+                Some(failure) => {
+                    self.dispute(now, false);
+                    self.look_once_more(now, failure);
+                }
                 None => self.doubt(now),
             }
             return false;
@@ -426,11 +496,28 @@ impl File {
             self.failure = None;
         }
         self.learn(job, now);
-        if self.failure.is_some() {
+        if let Some(failure) = self.failure {
             // It may be about what was there for a moment.
             self.dispute(now, self.failed_tier.is_some());
+            self.look_once_more(now, failure);
         }
         true
+    }
+
+    /// Has the file looked at again after a rest if a job has found it, but did not count
+    /// as news about this failure, and no other look is to come. Not without end, unless
+    /// the file is changing.
+    fn look_once_more(&mut self, now: u64, failure: Failure) {
+        if self.doubted.is_some() || !failure.is_temporary() {
+            return;
+        }
+        if failure == Failure::Unavailable {
+            if self.finds >= FINDS {
+                return;
+            }
+            self.finds += 1;
+        }
+        self.rest(now);
     }
 
     /// Takes note that a job has failed to make a tier of the revision `of`, or
@@ -455,7 +542,12 @@ impl File {
         if is_known {
             // None of the smaller ones has to be tried any more.
             self.failed_tier = self.failed_tier.zip(tier).map(|(a, b)| a.min(b));
+            if self.precedes(job) {
+                // A file that was being written may be gone by now.
+                self.failure = Some(failure);
+            }
             self.learn(job, now);
+            self.keep_looking(now, failure);
             return true;
         }
         if failure.is_temporary() {
@@ -480,11 +572,34 @@ impl File {
         self.failure = Some(failure);
         self.failed_tier = tier;
         self.learn(job, now);
+        self.keep_looking(now, failure);
         true
     }
 
-    fn needs_probe(&self, check: u64) -> bool {
-        self.checked < check
+    /// Whoever writes the file will be done at some time, and nobody may tell. So
+    /// a rest has to follow whenever a doubt was settled and the file is still said to be
+    /// changing, or was `found` to be. While it is written it may be missing at times.
+    fn keep_looking(&mut self, now: u64, found: Failure) {
+        if [Some(found), self.failure].contains(&Some(Failure::Changing)) {
+            (self.misses, self.finds) = (MISSES, 0);
+            self.rest(now);
+        } else if found == Failure::Unavailable && self.doubted.is_none() {
+            // Several turns may have missed it in the same look, which counts once.
+            self.misses = self.misses.saturating_sub(1);
+            if self.misses > 0 {
+                self.rest(now);
+            }
+        }
+    }
+
+    /// Whether a check has not been answered yet, where `all` is the last one of all
+    /// files.
+    fn is_due(&self, all: u64) -> bool {
+        self.checked < self.due.max(all)
+    }
+
+    fn needs_probe(&self, all: u64) -> bool {
+        self.is_due(all)
             || self.doubted.is_some()
             || (self.source.is_none() && self.failure.is_none())
     }
@@ -552,13 +667,17 @@ impl<T> Entry<T> {
     }
 
     /// The work this subject needs next.
-    fn next(&self, file: &File, check: u64) -> Option<Work> {
+    fn next(&self, file: &File, all: u64) -> Option<Work> {
         let tier = self.want.tier?;
         if self.job.is_some() {
             return None;
         }
-        if file.needs_probe(check) {
+        let may_read = file.is_due(all) || file.rest.is_none();
+        if file.needs_probe(all) && may_read {
             return Some(Work::Probe);
+        }
+        if !may_read && file.failure.is_none() {
+            return None;
         }
         if self.has(file, tier) {
             return None;
@@ -634,7 +753,7 @@ struct Running<K> {
     /// The revision that was known when it began.
     revision: Option<Fingerprint>,
     working_bytes: u64,
-    /// Value of [`Previews::check`] when it began to read.
+    /// The last check of its file when it began to read.
     check: u64,
     started: Instant,
     cancelled: Arc<AtomicBool>,
@@ -657,10 +776,14 @@ pub struct Previews<T, K: Subject = AssetId> {
     /// Something on screen that comes next, as soon as there is enough memory.
     blocked: Option<K>,
     running: HashMap<JobId, Running<K>>,
+    /// Files that rest, by the end of it.
+    resting: BTreeSet<(Instant, usize)>,
     frame: u64,
     dispatches: u64,
-    /// Incremented to have every file checked again before it is trusted.
+    /// Incremented to have files checked again before they are trusted.
     check: u64,
+    /// The last check of every file.
+    all: u64,
     /// Highest tier that lets everything on screen fit into memory.
     cap: usize,
     /// How many cheap jobs share a thread at the moment.
@@ -682,9 +805,11 @@ impl<T, K: Subject> Previews<T, K> {
             overdue: Vec::new(),
             blocked: None,
             running: HashMap::new(),
+            resting: BTreeSet::new(),
             frame: 0,
             dispatches: 0,
             check: 0,
+            all: 0,
             cap: TOP,
             batch: 1,
             uploaded_bytes: 0,
@@ -705,6 +830,7 @@ impl<T, K: Subject> Previews<T, K> {
         self.wanted.clear();
         self.shortlist.clear();
         self.overdue.clear();
+        self.resting.clear();
         self.blocked = None;
         self.cap = TOP;
         self.batch = 1;
@@ -716,6 +842,37 @@ impl<T, K: Subject> Previews<T, K> {
     /// Previews stay visible until something newer replaces them.
     pub fn recheck(&mut self) {
         self.check += 1;
+        self.all = self.check;
+    }
+
+    /// Like [`Self::recheck`], but only for these files.
+    pub fn recheck_files(&mut self, files: impl IntoIterator<Item = K::File>) {
+        self.check += 1;
+        for file in files {
+            if let Some(&index) = self.file_of.get(&file) {
+                self.files[index].due = self.check;
+            }
+        }
+    }
+
+    /// When a file that keeps changing is due for another look. Call [`Self::wake`]
+    /// then, and [`Self::dispatch`].
+    pub fn wakes_at(&self) -> Option<Instant> {
+        self.resting.first().map(|&(at, _)| at)
+    }
+
+    /// Ends the rests that are over by `now`. Each allows one look at the file.
+    /// Returns whether there were any.
+    pub fn wake(&mut self, now: Instant) -> bool {
+        let mut any = false;
+        while let Some(&(at, file)) = self.resting.first()
+            && at <= now
+        {
+            self.resting.pop_first();
+            self.files[file].rest = None;
+            any = true;
+        }
+        any
     }
 
     fn file(&self, asset: K) -> Option<&File> {
@@ -736,7 +893,7 @@ impl<T, K: Subject> Previews<T, K> {
     /// The work that a subject needs next.
     fn next(&self, asset: K) -> Option<Work> {
         let entry = &self.entries[&asset];
-        entry.next(&self.files[entry.file], self.check)
+        entry.next(&self.files[entry.file], self.all)
     }
 
     /// Whether a subject has a preview of its file as it is now, as far as is known.
@@ -1093,6 +1250,7 @@ impl<T, K: Subject> Previews<T, K> {
         let working_bytes = self.needed_bytes(asset, work);
         let file = &self.files[entry.file];
         let (source, revision) = (file.source, file.revision);
+        let check = file.due.max(self.all);
         let side = entry.want.tier.map_or(0, |tier| TIERS[tier]);
 
         self.dispatches += 1;
@@ -1107,7 +1265,7 @@ impl<T, K: Subject> Previews<T, K> {
                 work,
                 revision,
                 working_bytes,
-                check: self.check,
+                check,
                 started: Instant::now(),
                 cancelled: cancelled.clone(),
                 abandoned: false,
@@ -1128,6 +1286,21 @@ impl<T, K: Subject> Previews<T, K> {
         let Some(job) = self.running.remove(&id) else {
             return false;
         };
+        let file = self.entries.get(&job.asset).map(|entry| entry.file);
+        let rest = |previews: &Self| Some((previews.files[file?].rest?, file?));
+        let before = rest(self);
+        let changed = self.take_in(id, job, outcome);
+        let after = rest(self);
+        if before != after {
+            if let Some(before) = before {
+                self.resting.remove(&before);
+            }
+            self.resting.extend(after);
+        }
+        changed
+    }
+
+    fn take_in(&mut self, id: JobId, job: Running<K>, outcome: Outcome<T>) -> bool {
         if !matches!(outcome, Outcome::Skipped) {
             match job.work {
                 Work::Probe => self.stats.probes += 1,
@@ -1230,6 +1403,9 @@ impl<T, K: Subject> Previews<T, K> {
                     return false;
                 };
                 file.start_over();
+                if job.revision != Some(fingerprint) {
+                    file.slip(now);
+                }
                 let tier = tier_for(side.into());
                 // Another revision than the one it began with is not stored.
                 if matches!(job.work, Work::Decode(_)) && job.revision == Some(fingerprint) {
@@ -1406,6 +1582,12 @@ impl<T, K: Subject> Previews<T, K> {
         self.file(asset)?.source.as_ref()
     }
 
+    /// Whether [`Self::source`] is that of the file as the latest check has found it.
+    pub fn is_checked(&self, asset: K) -> bool {
+        let file = self.file(asset);
+        file.is_some_and(|file| file.source.is_some() && !file.needs_probe(self.all))
+    }
+
     /// Why an asset has no preview, or no newer one.
     pub fn failure(&self, asset: K) -> Option<Failure> {
         self.file(asset)?.failure
@@ -1436,14 +1618,18 @@ impl<T, K: Subject> Previews<T, K> {
             })
     }
 
-    /// Whether everything on screen is loaded or has failed.
+    /// Whether everything on screen is loaded or has failed. What rests counts as
+    /// loaded if there is anything to show, however old.
     pub fn is_settled(&self) -> bool {
         self.wanted.iter().all(|asset| !self.is_waiting(asset))
     }
 
     fn is_waiting(&self, asset: &K) -> bool {
         let entry = &self.entries[asset];
-        entry.want.visible && (entry.job.is_some() || self.next(*asset).is_some())
+        let file = &self.files[entry.file];
+        let is_blank = entry.want.tier.is_some() && entry.held.is_empty();
+        let rests = file.rest.is_some() && file.failure.is_none() && is_blank;
+        entry.want.visible && (entry.job.is_some() || rests || self.next(*asset).is_some())
     }
 
     fn working_bytes(&self) -> u64 {

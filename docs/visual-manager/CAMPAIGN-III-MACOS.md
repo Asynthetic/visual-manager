@@ -23,7 +23,7 @@ The native app now opens from the Finder, flags, filters, arranges, turns, inspe
 
 - **Unit and integration tests** ran on this Mac. Those of the app use a real window model, real decoders and synthetic input, but draw nothing on a screen.
 - **Rendered by the GPU:** the frame, playback and start measurements below ran in real windows. An agent also looked at nine scenes with generated files that Metal drew off-screen: flags on photos and on a video, a turned photo, a turned video next to one that carries its own rotation, the panel, two comparisons, the filter and a contact sheet. All were as intended. Nobody looked at the real window, because access to the screen was not granted while the operator was away.
-- **Linux:** the core, the app and its media crate are compiled and tested by CI only. Playback is absent there, and the information panel knows JPEG and PNG.
+- **Linux:** the core, the app and its media crate are compiled and tested by CI only. Playback was absent there, and the information panel knew JPEG and PNG. [Campaign III-B](CAMPAIGN-III-LINUX.md) changed that.
 - **Production readiness** is not claimed. The app has no Developer ID, no notarization, and no operator's verdict.
 
 ## What changed for the user
@@ -157,14 +157,17 @@ All of these are fixed and have tests. The reviewer's model of the scheduler, wh
 
 Known and left alone:
 
-- A file of exactly 256 MiB may not fit any more when it is written again, because numbers and optional fields can take more room.
-- A file whose `format` comes after more than 4 KiB of other fields opens and saves, but **Save As** refuses to replace it.
-- A field called `recovery` that a later version might add at the top is lost in a recovery copy, not in the file.
-- After a save that a power failure could still undo, an edit that is undone removes the recovery copy.
-- If a save succeeds after **Don't Wait**, the next start offers a copy that nobody needs.
-- While a photo that is shown in two turns is being written, its header is read again and again until that ends. It is not decoded.
-- Unknown fields of copies that were undone stay in memory until the workspace closes.
+- Unknown fields of copies that were undone stay in memory until the workspace closes. They are not saved.
 - The panel describes the largest preview of a RAW file. A small one with another profile can be on the canvas.
+
+Known then, and corrected in [Campaign III-B](CAMPAIGN-III-LINUX.md#persistence):
+
+- A file of nearly 256 MiB can take more when it is written again. The save now says so before anything is replaced.
+- A file whose `format` comes after more than 4 KiB of other fields opened and saved, but **Save As** refused to replace it.
+- A field called `recovery` that a later version might add at the top was lost in a recovery copy, not in the file.
+- After a save that a power failure could still undo, an edit that was undone removed the recovery copy.
+- If a save succeeded after **Don't Wait**, the next start offered a copy that nobody needed.
+- While a photo that is shown in two turns was being written, its header was read again and again until that ended.
 
 ### Memory
 

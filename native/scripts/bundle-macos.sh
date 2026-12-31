@@ -58,6 +58,21 @@ elif [[ "$identity" != "-" ]] && ! grep -qF -- "$identity" <<<"$identities"; the
   fail "the identity given with --sign is not in the keychain, or not valid for signing"
 fi
 
+# Read version and provenance before building. The full version comes only from Cargo.
+source "$native/scripts/bundle-version.sh"
+version="$(cargo "+$toolchain" pkgid --locked --manifest-path "$native/Cargo.toml" | sed 's/.*[#@]//')"
+short_version="$(macos_short_version "$version")" || fail "invalid native version: $version"
+in_git() { git -C "$repository" "$@"; }
+[[ "$(in_git rev-parse --is-shallow-repository)" == false ]] ||
+  fail "a full Git history is required for the build number"
+build="$(in_git rev-list --count HEAD)"
+commit="$(in_git rev-parse HEAD)"
+modified=false
+[[ -z "$(in_git status --porcelain)" ]] || modified=true
+if $distribution && [[ "$modified" == true ]]; then
+  fail "distribution requires a clean Git tree"
+fi
+
 # The result must not depend on the settings of a shell or on where the sources are.
 # Without the new names, the executable would contain the name of the user.
 unset RUSTFLAGS MACOSX_DEPLOYMENT_TARGET CARGO_BUILD_TARGET
@@ -83,20 +98,10 @@ swift "$native/bundle/icon.swift" "$repository/public/logo.svg" "$work/AppIcon.i
 iconutil -c icns "$work/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 printf 'APPL????' >"$app/Contents/PkgInfo"
 
-version="$(cargo "+$toolchain" pkgid --manifest-path "$native/Cargo.toml" | sed 's/.*[#@]//')"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "macOS does not accept the version $version"
-in_git() { git -C "$repository" "$@"; }
-# Counts up along main, so that of two copies macOS prefers the later one.
-[[ "$(in_git rev-parse --is-shallow-repository)" == false ]] ||
-  echo "Warning: the history is incomplete, so the build number is too low." >&2
-build="$(in_git rev-list --count HEAD)"
-commit="$(in_git rev-parse HEAD)"
-modified=false
-[[ -z "$(in_git status --porcelain -- native public/logo.svg LICENSE)" ]] || modified=true
-
 plist="$app/Contents/Info.plist"
 cp "$native/bundle/Info.plist" "$plist"
-plutil -replace CFBundleShortVersionString -string "$version" "$plist"
+plutil -replace CFBundleShortVersionString -string "$short_version" "$plist"
+plutil -replace VMNativeVersion -string "$version" "$plist"
 plutil -replace CFBundleVersion -string "$build" "$plist"
 plutil -replace VMGitCommit -string "$commit" "$plist"
 plutil -replace VMGitModified -bool "$modified" "$plist"

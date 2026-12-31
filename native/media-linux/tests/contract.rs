@@ -1,6 +1,8 @@
 //! What the app relies on, tested with files encoded here.
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::{
     ffi::OsStr,
     fs,
@@ -8,94 +10,19 @@ use std::{
         ffi::OsStrExt,
         fs::{PermissionsExt, symlink},
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::AtomicBool,
     thread,
 };
 
 use moxcms::ColorProfile;
+use support::{
+    CORNERS, Directory, assert_close, assert_corners, corners, decode, exif, jpeg, jpeg_with,
+    probe, with_segment,
+};
 use turbojpeg::{PixelFormat, Subsamp};
-use visual_manager_media_linux::{self as media, Format, MediaError, Pixels, Probe};
-
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let name = format!(
-            "vm-media-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn file(&self, name: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.0.join(name);
-        fs::write(&path, bytes).unwrap();
-        path
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn decode(path: &Path, max_pixel: u32) -> Result<Pixels, MediaError> {
-    media::decode(path, max_pixel, &AtomicBool::new(false))
-}
-
-fn probe(path: &Path) -> Result<Probe, MediaError> {
-    media::probe(path, &AtomicBool::new(false))
-}
-
-/// Red, green, blue and white quarters, as RGB.
-const CORNERS: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
-
-fn corners(width: u32, height: u32) -> Vec<u8> {
-    let color = |x, y| CORNERS[usize::from(x >= width / 2) + 2 * usize::from(y >= height / 2)];
-    (0..height)
-        .flat_map(|y| (0..width).map(move |x| (x, y)))
-        .flat_map(|(x, y)| color(x, y))
-        .collect()
-}
-
-fn jpeg_with(width: u32, height: u32, rgb: &[u8], progressive: bool) -> Vec<u8> {
-    let mut encoder = turbojpeg::Compressor::new().unwrap();
-    encoder.set_quality(95).unwrap();
-    encoder.set_subsamp(Subsamp::None).unwrap();
-    encoder.set_progressive(progressive).unwrap();
-    let image = turbojpeg::Image {
-        pixels: rgb,
-        width: width as usize,
-        pitch: width as usize * 3,
-        height: height as usize,
-        format: PixelFormat::RGB,
-    };
-    encoder.compress_to_vec(image).unwrap()
-}
-
-fn jpeg(width: u32, height: u32) -> Vec<u8> {
-    jpeg_with(width, height, &corners(width, height), false)
-}
-
-/// Adds a segment behind the start of a JPEG.
-fn with_segment(jpeg: &[u8], marker: u8, contents: &[u8]) -> Vec<u8> {
-    let length = (contents.len() as u16 + 2).to_be_bytes();
-    [&jpeg[..2], &[0xff, marker], &length, contents, &jpeg[2..]].concat()
-}
-
-/// EXIF with nothing but an orientation.
-fn exif(orientation: u8) -> Vec<u8> {
-    let mut tiff = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
-    tiff.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
-    tiff
-}
+use visual_manager_media_linux::{self as media, Format, MediaError, working_bytes};
 
 fn png_with(
     (width, height): (u32, u32),
@@ -123,24 +50,6 @@ fn png(width: u32, height: u32) -> Vec<u8> {
         &corners(width, height),
         |_| {},
     )
-}
-
-#[track_caller]
-fn assert_close(actual: [u8; 4], expected: [u8; 4]) {
-    let close = actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 4);
-    assert!(close, "{actual:?} instead of {expected:?}");
-}
-
-/// Compares the middles of the quarters, given as RGB.
-#[track_caller]
-fn assert_corners(pixels: &Pixels, expected: [[u8; 3]; 4]) {
-    assert_eq!(pixels.bgra.len() as u32, pixels.width * pixels.height * 4);
-    for (index, [r, g, b]) in expected.into_iter().enumerate() {
-        let x = pixels.width as usize * (1 + 2 * (index % 2)) / 4;
-        let y = pixels.height as usize * (1 + 2 * (index / 2)) / 4;
-        let at = (y * pixels.width as usize + x) * 4;
-        assert_close(pixels.bgra[at..at + 4].try_into().unwrap(), [b, g, r, 255]);
-    }
 }
 
 #[test]
@@ -283,23 +192,61 @@ fn an_interlaced_png_is_decoded_as_a_whole() {
     assert_corners(&decode(&path, probe.width / 2).unwrap(), CORNERS);
 }
 
+/// Inverted: no cyan, half magenta, full yellow, no black.
+fn inks(width: usize, height: usize, progressive: bool) -> Vec<u8> {
+    let mut encoder = turbojpeg::Compressor::new().unwrap();
+    encoder.set_quality(95).unwrap();
+    encoder.set_subsamp(Subsamp::None).unwrap();
+    encoder.set_progressive(progressive).unwrap();
+    let image = turbojpeg::Image {
+        pixels: &*[255, 128, 0, 255].repeat(width * height),
+        width,
+        pitch: 4 * width,
+        height,
+        format: PixelFormat::CMYK,
+    };
+    encoder.compress_to_vec(image).unwrap()
+}
+
 #[test]
 fn inks_are_converted() {
     let directory = Directory::new();
-    let mut encoder = turbojpeg::Compressor::new().unwrap();
-    encoder.set_quality(95).unwrap();
-    // Inverted: no cyan, half magenta, full yellow, no black.
-    let image = turbojpeg::Image {
-        pixels: &*[255, 128, 0, 255].repeat(64 * 64),
-        width: 64,
-        pitch: 256,
-        height: 64,
-        format: PixelFormat::CMYK,
+    for progressive in [false, true] {
+        let path = directory.file("cmyk.jpg", inks(64, 64, progressive));
+        let pixels = decode(&path, 64).unwrap();
+        assert_close(pixels.bgra[..4].try_into().unwrap(), [0, 128, 255, 255]);
+    }
+}
+
+#[test]
+fn a_jpeg_that_is_kept_whole_counts_the_coefficients_of_every_component() {
+    let directory = Directory::new();
+    let work = |bytes: Vec<u8>| {
+        let probed = probe(&directory.file("a.jpg", bytes)).unwrap();
+        working_bytes(&probed, 64) - probed.fingerprint.size
     };
-    encoder.set_subsamp(Subsamp::None).unwrap();
-    let path = directory.file("cmyk.jpg", encoder.compress_to_vec(image).unwrap());
-    let pixels = decode(&path, 64).unwrap();
-    assert_close(pixels.bgra[..4].try_into().unwrap(), [0, 128, 255, 255]);
+    let colors = |progressive| jpeg_with(320, 240, &corners(320, 240), progressive);
+    assert_eq!(work(colors(true)) - work(colors(false)), 3 * 2 * 320 * 240);
+    let inks = |progressive| inks(320, 240, progressive);
+    assert_eq!(work(inks(true)) - work(inks(false)), 4 * 2 * 320 * 240);
+    // The rest does not depend on the number of components.
+    assert_eq!(work(inks(false)), work(colors(false)));
+}
+
+#[test]
+fn a_profile_in_as_many_parts_as_there_can_be_is_used() {
+    let directory = Directory::new();
+    let mut profile = ColorProfile::new_display_p3().encode().unwrap();
+    // What follows the profile does not matter.
+    profile.resize(profile.len().next_multiple_of(255), 0);
+    let red = [212, 63, 51].repeat(64 * 64);
+    let mut bytes = jpeg_with(64, 64, &red, false);
+    for (part, at) in profile.chunks(profile.len() / 255).zip(1..=u8::MAX).rev() {
+        let segment = [&b"ICC_PROFILE\0"[..], &[at, 255], part].concat();
+        bytes = with_segment(&bytes, 0xe2, &segment);
+    }
+    let pixels = decode(&directory.file("a.jpg", bytes), 64).unwrap();
+    assert_close(pixels.bgra[..4].try_into().unwrap(), [38, 43, 229, 255]);
 }
 
 #[test]
@@ -458,7 +405,10 @@ fn names_need_not_be_text() {
     assert_corners(&decode(&path, 32).unwrap(), CORNERS);
     // An extension that is not text names no format.
     assert!(!media::supported(Path::new(OsStr::from_bytes(b"a.jp\xff"))));
-    assert!(!media::supported(Path::new("a.heic")));
+    // A RAW file of a kind that nothing here can read.
+    for name in ["a.heic", "a.raf"] {
+        assert!(!media::supported(Path::new(name)), "{name}");
+    }
 }
 
 #[test]
@@ -470,6 +420,29 @@ fn a_rewrite_changes_the_fingerprint_and_reading_does_not() {
     assert_eq!(media::fingerprint(&path), Ok(before));
     fs::write(&path, png(16, 17)).unwrap();
     assert_ne!(media::fingerprint(&path), Ok(before));
+}
+
+#[test]
+fn an_open_file_tells_whether_it_is_still_the_same() {
+    let directory = Directory::new();
+    // The extension does not matter to it.
+    let path = directory.file("a.other", "first");
+    let (file, fingerprint) = media::open(&path).unwrap();
+    assert_eq!(media::fingerprint(&path), Ok(fingerprint));
+    assert_eq!(media::unchanged(&file, fingerprint), Ok(()));
+    // Another size, because the clock of the file system may not have moved on.
+    fs::write(&path, "longer than before").unwrap();
+    assert_eq!(
+        media::unchanged(&file, fingerprint),
+        Err(MediaError::ChangedWhileReading)
+    );
+
+    let link = directory.0.join("link");
+    symlink(&path, &link).unwrap();
+    for path in [link, directory.0.clone()] {
+        let error = media::open(&path).err();
+        assert_eq!(error, Some(MediaError::Unsupported), "{path:?}");
+    }
 }
 
 #[test]

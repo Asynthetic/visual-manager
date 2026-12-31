@@ -24,8 +24,12 @@ pub enum Origin {
     /// The image of the file itself.
     Image,
     /// A smaller JPEG that the camera or converter stored in a RAW file. The RAW
-    /// image, whose size this is if known, is not developed.
-    Embedded { raw: Option<(u32, u32)> },
+    /// image, whose size this is if known, is not developed. The largest is meant if
+    /// there are several `previews`, of which a small view may show another one.
+    Embedded {
+        raw: Option<(u32, u32)>,
+        previews: usize,
+    },
     /// A frame of a video.
     Frame,
 }
@@ -446,6 +450,7 @@ impl Details {
         let mut lines = vec![line("Kind", Some(self.format.clone()))];
         let shown = size((self.width, self.height));
         let pixels = f64::from(self.width) * f64::from(self.height) / 1e6;
+        let mut profile = self.profile.clone();
         match self.origin {
             Origin::Image => {
                 let megapixels = match pixels {
@@ -454,10 +459,19 @@ impl Details {
                 };
                 lines.push(line("Size", Some(megapixels)));
             }
-            Origin::Embedded { raw } => {
+            Origin::Embedded { raw, previews } => {
                 lines.push(line("RAW image", raw.map(size)));
-                let limit =
-                    format!("{shown}, a JPEG embedded in the file. The RAW is not developed.");
+                let limit = match previews {
+                    ..=1 => "a JPEG embedded in the file.".into(),
+                    _ => {
+                        profile = profile.map(|name| format!("{name}, in the largest of them"));
+                        format!(
+                            "the largest of {previews} JPEGs embedded in the file. Small views \
+                             may use a smaller one."
+                        )
+                    }
+                };
+                let limit = format!("{shown}, {limit} The RAW is not developed.");
                 lines.push(line("Shown at most", Some(limit)));
             }
             Origin::Frame => lines.push(line("Size", Some(shown))),
@@ -485,7 +499,7 @@ impl Details {
             line("Exposure", shot.settings()),
             line("Focal length", shot.focal()),
             line("Orientation", shot.turned().map(str::to_owned)),
-            line("Color", self.profile.clone()),
+            line("Color", profile),
         ]);
         if shot.has_location {
             lines.push(line("Location", Some("In the file, not shown here".into())));
@@ -786,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_file_says_that_its_preview_is_the_limit() {
+    fn a_raw_file_says_that_its_preview_is_the_limit_and_which_of_several_is_meant() {
         let mut details = Details {
             fingerprint: Fingerprint {
                 volume: 0,
@@ -800,8 +814,9 @@ mod tests {
             height: 1080,
             origin: Origin::Embedded {
                 raw: Some((6048, 4024)),
+                previews: 1,
             },
-            profile: None,
+            profile: Some("Display P3".into()),
             shot: Shot::default(),
             video: None,
         };
@@ -817,8 +832,26 @@ mod tests {
         );
         let limit = find(&details, "Shown at most").flatten().unwrap();
         assert!(limit.starts_with("1616 × 1080, a JPEG embedded"), "{limit}");
+        assert_eq!(find(&details, "Color"), Some(Some("Display P3".into())));
         assert_eq!(find(&details, "Camera"), Some(None), "listed as missing");
         assert_eq!(find(&details, "Location"), None);
+
+        // A small view may show another one, with other colors.
+        details.origin = Origin::Embedded {
+            raw: None,
+            previews: 2,
+        };
+        assert_eq!(
+            find(&details, "Shown at most").flatten().unwrap(),
+            "1616 × 1080, the largest of 2 JPEGs embedded in the file. Small views may use \
+             a smaller one. The RAW is not developed."
+        );
+        assert_eq!(
+            find(&details, "Color"),
+            Some(Some("Display P3, in the largest of them".into()))
+        );
+        details.profile = None;
+        assert_eq!(find(&details, "Color"), Some(None));
 
         details.origin = Origin::Frame;
         details.video = Some(Video {

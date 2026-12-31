@@ -32,6 +32,29 @@ jobs:
           sudo mount -t tmpfs -o size=4m,mode=1777 none /mnt/small
           TMPDIR=/mnt/small cargo +1.96.1 test --locked --manifest-path native/core/Cargo.toml --lib full_disk -- --ignored --test-threads=1
 
+      # Camera cards and memory sticks have neither hard links nor permissions, and
+      # number their files anew at every mount. The tests that need those are left out.
+      - name: Test saving on FAT32 and exFAT
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends dosfstools exfatprogs
+          # Some kernels have their less common drivers in another package.
+          modinfo vfat exfat > /dev/null || sudo apt-get install --yes "linux-modules-extra-$(uname -r)"
+          test() { cargo +1.96.1 test --locked --manifest-path native/core/Cargo.toml "$@"; }
+          for system in vfat exfat; do
+            truncate -s 2G "$RUNNER_TEMP/$system.img"
+            "mkfs.$system" "$RUNNER_TEMP/$system.img"
+            mkdir "$RUNNER_TEMP/$system"
+            sudo mount -t "$system" -o "loop,uid=$(id -u),gid=$(id -g)" "$RUNNER_TEMP/$system.img" "$RUNNER_TEMP/$system"
+            export TMPDIR="$RUNNER_TEMP/$system"
+            test --lib store::tests -- --skip a_folder_that_is_replaced_during_a_save_gets_nothing --skip links_permissions_and_closed_folders_are_respected --skip the_media_is_found_where_most_of_it_is
+            test --test interruption --test publication --test disks
+          done
+
+      # Too slow for a debug build.
+      - name: Test the largest workspace
+        run: cargo +1.96.1 test --release --locked --manifest-path native/core/Cargo.toml --test publication size_limit -- --ignored
+
   # Compiles and tests the application for Linux. The tests draw without a GPU, so
   # nothing here says that a window appears: docs/native/NATIVE-SMOKE.md does.
   native-linux:
@@ -50,25 +73,31 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends cmake nasm pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev
+          sudo apt-get install --yes --no-install-recommends cmake nasm pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libavformat-dev libavcodec-dev libswscale-dev libavutil-dev ffmpeg
 
       - name: Check formatting
         run: |
           cargo +"$NATIVE_RUST" fmt --manifest-path native/matroska/Cargo.toml -- --check
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/matroska/fuzz/Cargo.toml -- --check
           cargo +"$NATIVE_RUST" fmt --manifest-path native/media-linux/Cargo.toml -- --check
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/video-linux/Cargo.toml -- --check
 
       - name: Run Clippy
         run: |
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/matroska/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/matroska/fuzz/Cargo.toml -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/media-linux/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/video-linux/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets --features workloads -- -D warnings
 
-      - name: Test the Matroska reader, Linux media crate and GPUI target
+      - name: Test the Matroska reader, Linux media crates and GPUI target
         run: |
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/matroska/Cargo.toml
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/media-linux/Cargo.toml
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/video-linux/Cargo.toml
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/Cargo.toml
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/Cargo.toml --features workloads
 
       - name: Build locked release
         run: cargo +"$NATIVE_RUST" build --locked --release --manifest-path native/Cargo.toml

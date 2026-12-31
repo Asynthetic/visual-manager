@@ -12,7 +12,6 @@ use visual_manager_core::{
     previews::{Source, TIERS},
 };
 use visual_manager_media as media;
-#[cfg(target_os = "macos")]
 use visual_manager_video as video;
 
 pub use media::{MediaError, Pixels, fingerprint};
@@ -22,35 +21,20 @@ pub fn supported(path: &Path) -> bool {
     media::supported(path) || is_video(path)
 }
 
-/// Whether [`probe`] and [`decode`] show a frame of a video.
-#[cfg(target_os = "macos")]
+/// Whether [`probe`] and [`decode`] show a frame of a video. No I/O.
 pub fn is_video(path: &Path) -> bool {
     video::supported(path)
 }
 
-/// There is no video decoder for this platform yet.
-#[cfg(not(target_os = "macos"))]
-pub fn is_video(_: &Path) -> bool {
-    false
-}
-
 /// Whether [`probe`] and [`decode`] show the preview in a RAW file, if any.
-#[cfg(target_os = "macos")]
 pub fn is_raw(path: &Path) -> bool {
     media::is_raw(path)
-}
-
-/// RAW files are not read on this platform yet.
-#[cfg(not(target_os = "macos"))]
-pub fn is_raw(_: &Path) -> bool {
-    false
 }
 
 /// Reads what there is to tell about a file, without decoding it. A panic of a
 /// library counts as damage, because one on a system thread ends the app.
 pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaError> {
     let read = AssertUnwindSafe(|| {
-        #[cfg(target_os = "macos")]
         if is_video(path) {
             return video::details(path, cancelled);
         }
@@ -64,7 +48,6 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
 pub fn probe(path: &Path, side: u32, cancelled: &AtomicBool) -> Result<Source, MediaError> {
     // Rounded up. The largest is far below the limit of the type.
     let mib = |bytes: u64| bytes.div_ceil(1 << 20).try_into().unwrap_or(u16::MAX);
-    #[cfg(target_os = "macos")]
     if is_video(path) {
         let probe = video::probe(path, cancelled)?;
         return Ok(Source {
@@ -85,7 +68,6 @@ pub fn probe(path: &Path, side: u32, cancelled: &AtomicBool) -> Result<Source, M
 
 /// Decodes the picture with its longest side at most `side`.
 pub fn decode(path: &Path, side: u32, cancelled: &AtomicBool) -> Result<Pixels, MediaError> {
-    #[cfg(target_os = "macos")]
     if is_video(path) {
         return video::poster(path, side, cancelled);
     }

@@ -163,7 +163,7 @@ fn a_raw_file_tells_its_preview_from_its_sensor() {
     assert_eq!(found.format, "ARW RAW");
     assert_eq!((found.width, found.height), (400, 600));
     let raw = Some((2648, 3968));
-    assert_eq!(found.origin, Origin::Embedded { raw });
+    assert_eq!(found.origin, Origin::Embedded { raw, previews: 1 });
     assert_eq!(found.shot.camera().unwrap(), "Maker Model 1");
     // The same size that the canvas gets.
     let probe = probe(&path, &NEVER).unwrap();
@@ -353,6 +353,21 @@ fn the_profile_of_a_raw_preview_is_the_one_it_is_drawn_with() {
 }
 
 #[test]
+fn a_raw_preview_said_to_be_in_prophoto_rgb_is_not_simply_called_srgb() {
+    let directory = Directory::new();
+    let named = |preview: &[u8]| {
+        let path = directory.file("a.dng", raw::dng(1, &[preview], 4));
+        read(&path).profile
+    };
+    assert_eq!(
+        named(&red(600, 400, &[])).as_deref(),
+        Some("sRGB IEC61966-2.1 (the file says ProPhoto RGB)")
+    );
+    let tagged = red(600, 400, &[part(1, 1, &display_p3())]);
+    assert_eq!(named(&tagged).as_deref(), Some("Display P3"));
+}
+
+#[test]
 fn the_largest_of_several_raw_previews_is_described() {
     let directory = Directory::new();
     let p3 = red(1200, 800, &[part(1, 1, &display_p3())]);
@@ -361,6 +376,7 @@ fn the_largest_of_several_raw_previews_is_described() {
         let path = directory.file("a.dng", raw::dng(1, &previews, 3));
         let found = read(&path);
         assert_eq!(found.width, 1200);
+        assert!(matches!(found.origin, Origin::Embedded { previews: 2, .. }));
         assert_eq!(found.profile.as_deref(), Some("Display P3"));
     }
     let large = red(1200, 800, &[]);

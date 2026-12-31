@@ -2,8 +2,11 @@
 //!
 //! `VISUAL_MANAGER_OBJECTS=100000 VISUAL_MANAGER_IMAGES=64` fill the canvas without
 //! any files. The first 64 have previews, which are drawn instead of decoded.
-//! Without these variables, [`crate::browse`] measures the folder argument, and on
-//! macOS [`crate::watch`] measures playback instead. One synthetic input event per
+//! Without these variables, [`crate::browse`] measures the folder argument, and if
+//! `VISUAL_MANAGER_WATCH` is set, [`crate::watch`] playback. On Linux `present.rs` measures
+//! what showing a video costs, if `VISUAL_MANAGER_PRESENT` is set.
+//! `VISUAL_MANAGER_LIVE=60 VISUAL_MANAGER_TRACE=1` only keep the folder open for a
+//! minute, while another program changes the files in it. One synthetic input event per
 //! frame goes through GPUI's own dispatch, and each phase prints a CSV line.
 //!
 //! All times are GPUI's profiler events on the main thread. `submit` ends when
@@ -61,8 +64,10 @@ const PHASES: [Phase; 6] = [
 ];
 
 pub struct Options {
-    objects: usize,
-    images: usize,
+    pub objects: usize,
+    pub images: usize,
+    /// Seconds.
+    pub live: u64,
 }
 
 /// Adds the options from the environment.
@@ -71,11 +76,11 @@ pub fn arguments(directory: Option<PathBuf>) -> (Option<PathBuf>, Options) {
         let value = std::env::var(format!("VISUAL_MANAGER_{name}")).ok()?;
         value.parse().ok()
     };
-    #[cfg(target_os = "macos")]
     let directory = crate::watch::folder().or(directory);
     let options = Options {
         objects: option("OBJECTS").unwrap_or(0),
         images: option("IMAGES").unwrap_or(0),
+        live: option("LIVE").unwrap_or(0) as u64,
     };
     (directory, options)
 }
@@ -84,9 +89,15 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
     if crate::reopen::is_requested() {
         return crate::reopen::start(view, window);
     }
-    #[cfg(target_os = "macos")]
     if crate::watch::start(view, window) {
         return;
+    }
+    #[cfg(target_os = "linux")]
+    if crate::present::start(view, &options, window, cx) {
+        return;
+    }
+    if options.live > 0 {
+        return keep_open(view, options.live, cx);
     }
     if options.objects == 0 {
         return crate::browse::start(view, window);
@@ -108,6 +119,18 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
         collector: FrameTimingCollector::new(),
     };
     session.next(window);
+}
+
+/// Ends after some time. Closing the folder prints what was measured.
+fn keep_open(view: &Entity<WorkspaceView>, seconds: u64, cx: &mut App) {
+    let view = view.downgrade();
+    let task = cx.spawn(async move |cx| {
+        let timer = cx.background_executor().timer(Duration::from_secs(seconds));
+        timer.await;
+        let _ = view.update(cx, |view, cx| view.empty(cx));
+        cx.update(|cx| cx.quit());
+    });
+    task.detach();
 }
 
 struct Session {
@@ -297,6 +320,9 @@ pub struct Frames {
     pub refresh: Duration,
     pub draws: Vec<Duration>,
     pub submits: Vec<Duration>,
+    /// Drawing and submitting the same frame.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub works: Vec<Duration>,
     pub latencies: Vec<Duration>,
     pub intervals: Vec<Duration>,
 }
@@ -310,6 +336,7 @@ impl Frames {
             refresh: Duration::ZERO,
             draws: Vec::new(),
             submits: Vec::new(),
+            works: Vec::new(),
             latencies: Vec::new(),
             intervals: Vec::new(),
         };
@@ -323,7 +350,12 @@ impl Frames {
                 FrameEvent::Present(present) if present.window_id == id => {
                     frames.submits.push(present.present_duration());
                     ends.push(present.present_end);
-                    if let Some(dirty) = waiting.take().and_then(|frame| frame.dirty_at) {
+                    let Some(frame) = waiting.take() else {
+                        continue;
+                    };
+                    let work = frame.draw_duration() + present.present_duration();
+                    frames.works.push(work);
+                    if let Some(dirty) = frame.dirty_at {
                         frames.latencies.push(present.present_end - dirty);
                     }
                 }

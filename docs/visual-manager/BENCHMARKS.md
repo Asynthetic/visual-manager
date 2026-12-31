@@ -813,3 +813,132 @@ The remediation made these slower, because what is known about a file is shared 
 | Jump on the track, p50, p95, max | 17, 58, 92 ms |
 | Draw, p50, p99, max | 0.52, 0.82, 1.24 ms |
 | Memory, each video, minutes 3 to 10 | [+0.80 MiB per minute with GPUI's logs, 0.07 ± 0.10 without](CAMPAIGN-III-MACOS.md#playing-in-front-for-half-an-hour) |
+
+## Campaign III-B
+
+[The campaign](CAMPAIGN-III-LINUX.md) on a Linux workstation: Ryzen 9 7900X, GeForce RTX 4070 Ti with driver 620.85.02, Vulkan, Xorg at 1920 × 1080 and 59.93 Hz, FFmpeg 9.1. Sunshine was running, and another program held 8.3 GiB of GPU memory without using the GPU. These numbers cannot be compared with those of the Mac above, which draws four times as many pixels at 120 Hz.
+
+The frames with 100,000 objects, the operations and the 200 rounds of opening films were measured with the final build, the rest with `2cbaa51`. The code between them only concerns the memory limits while a film is open. Playback was compared again: 0.62 and 0.64 ms for a draw, before 0.64.
+
+### Frames in a window
+
+`4d37a66`, which is `main`, and the final build, `3a56a83`, in turn, 100,000 objects, 64 images, twelve runs each with 240 frames per phase. Milliseconds on the main thread, medians of the runs. The difference is the median of the pairs, with its 95% interval.
+
+| Phase | p50 main | p50 after | Difference at p50 | p99 main | p99 after | Longest main | Longest after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pan at 100% | 0.62 | 0.68 | +0.05 (+0.04 to +0.07) | 0.92 | 0.95 | 1.30 | 1.32 |
+| Zoom sweep | 0.79 | 0.83 | +0.05 (+0.02 to +0.07) | 1.95 | 1.92 | 2.47 | 2.51 |
+| Pan with many objects drawn | 1.72 | 1.81 | +0.10 (+0.04 to +0.16) | 2.16 | 2.44 | 3.13 | 3.31 |
+| Pan with everything in view | 3.44 | 3.26 | −0.18 (−0.21 to −0.17) | 3.96 | 3.74 | 5.10 | 5.75 |
+| Rectangle selection | 3.99 | 3.79 | −0.20 (−0.22 to −0.16) | 5.11 | 4.96 | 6.79 | 6.36 |
+| Move everything | 4.91 | 4.70 | −0.19 (−0.22 to −0.19) | 5.40 | 5.24 | 7.85 | 6.48 |
+
+**Neither build missed one of its 17,280 frames.** At p50, phases that draw little take 0.05 to 0.10 ms longer, those that touch everything 0.18 to 0.20 ms less. The limits for a regression were set before, 10% or 0.3 ms at p50 and 15% or 0.5 ms at p99, and all intervals are inside.
+
+With 10,000 objects (12 runs each) and 1,000 (4 runs each), no frame was missed either and nothing is outside of the limits. Main → after:
+
+| Phase | 10,000, p50 | 10,000, p99 | 1,000, p50 | 1,000, p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Pan at 100% | 0.22 → 0.22 | 0.41 → 0.44 | 0.17 → 0.17 | 0.34 → 0.36 |
+| Zoom sweep | 0.39 → 0.40 | 1.46 → 1.52 | 0.32 → 0.32 | 0.78 → 0.79 |
+| Pan with many objects drawn | 1.33 → 1.35 | 1.66 → 1.76 | 0.35 → 0.37 | 0.68 → 0.70 |
+| Pan with everything in view | 1.50 → 1.53 | 1.77 → 1.89 | 0.60 → 0.61 | 0.76 → 0.76 |
+| Rectangle selection | 2.22 → 2.25 | 4.23 → 4.32 | 0.74 → 0.77 | 1.04 → 1.07 |
+| Move everything | 0.81 → 0.79 | 0.98 → 0.96 | 0.44 → 0.45 | 0.62 → 0.63 |
+
+One draw of about 43 ms, a missed frame, belongs to the first name that needs another font, such as one with full-width characters. `main` does the same.
+
+### Operations on 10,000 photos
+
+Time of the main thread for one key press with all photos selected, with the frames that it causes. Eight runs each in turn, median and range.
+
+| | main | After |
+| --- | ---: | ---: |
+| Select all | 1.1 (1.0 to 1.3) ms | 1.2 (1.0 to 1.3) ms |
+| Flag | 1.2 (1.0 to 1.3) ms | 1.1 (1.0 to 1.4) ms |
+| Filter on | 0.9 (0.7 to 1.1) ms | 0.9 (0.8 to 1.0) ms |
+| Filter off | 0.9 (0.8 to 1.0) ms | 0.9 (0.9 to 1.1) ms |
+| Turn | 4.8 (4.8 to 6.2) ms | 5.3 (5.0 to 5.9) ms |
+| Contact sheet | 14.8 (14.5 to 15.2) ms | 15.8 (15.4 to 16.1) ms |
+
+### Memory after browsing
+
+745 photos that the system had in memory, no preview cache, six runs each in turn: overview, browsing, the same once more, and then an empty view.
+
+| | main | After |
+| --- | ---: | ---: |
+| Memory at the end (RSS), median and range | 810, 787 to 830 MiB | 275, 272 to 289 MiB |
+| Of it, not from files | 634 MiB | 91 MiB |
+| Peak | 810 MiB | 350 MiB |
+| Pictures that the app holds then | 9 MiB | 9 MiB |
+| Overview until all is sharp | 9.88 s | 10.04 s |
+| Longest draw while browsing | 1.02 to 1.06 ms | 1.03 to 1.04 ms |
+
+The rest had been freed, and glibc kept it for each thread. [Blocks from 1 MiB on now go back at once](ARCHITECTURE.md#image-system-vm-03). With videos in 4K it matters more: 79 still frames took 2.4 GiB, and take 0.6 now.
+
+### Real folders
+
+The final build with [seven folders](CAMPAIGN-III-LINUX.md#real-media), once each. For the first column only the files of the folder were removed from the memory of the system. The preview cache was the app's own and empty.
+
+| Folder | Nothing in memory | Files in memory, no preview cache | Preview cache | Cache | Peak memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 79 videos in 4K | 6.12 s | 1.90 s | 0.18 s | 12 MiB | 578 MiB |
+| 324 photos, RAW files and videos | 22.03 s | 3.00 s | 0.18 s | 37 MiB | 487 MiB |
+| 745 photos | 60.87 s | 10.00 s | 0.18 s | 63 MiB | 370 MiB |
+| 1,978 short videos | 24.23 s | 3.29 s | 0.18 s | 322 MiB | 700 MiB |
+| 728 dashcam videos | 20.94 s | 2.85 s | 0.18 s | 82 MiB | 475 MiB |
+
+GPU memory was 38 to 74 MiB.
+
+### Playing videos on Linux
+
+The final build in a window at 60 Hz, 45 seconds for each generated clip and 25 for each real film, which include opening it anew and jumping. No film stalled or failed, and no frame of the window was late.
+
+| Film | Shown | Left out | First frame | Jump, p50 and p95 | Draw, p50 and p99 | Processor cores | Peak memory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1080p60 H.264, generated | 5,040 | 0 | 83 ms | 50, 83 ms | 0.61, 1.39 ms | 1.1 | 560 MiB |
+| 1080p60 HEVC, generated | 5,040 | 0 | 33 ms | 33, 50 ms | 0.64, 1.30 ms | 1.0 | 606 MiB |
+| 1080p60 AV1, generated | 4,536 | 0 | 100 ms | 83, 150 ms | 0.65, 1.26 ms | 1.1 | 534 MiB |
+| 4K60 H.264, generated | 4,014 | 18 | 334 ms | 150, 400 ms | 0.68, 1.44 ms | 2.6 | 998 MiB |
+| 4K60 HEVC, generated | 4,032 | 0 | 100 ms | 117, 217 ms | 0.69, 1.15 ms | 2.4 | 1,006 MiB |
+| 4K60 AV1, generated | 3,522 | 6 | 300 ms | 267, 517 ms | 0.69, 1.38 ms | 2.2 | 808 MiB |
+| 1080p60 H.264, camera | 2,520 | 0 | 83 ms | 100, 200 ms | 0.62, 1.50 ms | 1.4 | 544 MiB |
+| 1080p30 H.264, dashcam | 1,572 | 0 | 67 ms | 50, 67 ms | 0.69, 2.45 ms | 0.6 | 608 MiB |
+| 1440p60 H.264, game | 2,496 | 18 | 100 ms | 75, 150 ms | 0.56, 1.13 ms | 1.6 | 696 MiB |
+| 1440p60 HEVC, game | 2,496 | 8 | 67 ms | 108, 284 ms | 0.58, 1.06 ms | 2.2 | 1,001 MiB |
+| 4K60 HEVC, game | 2,002 | 14 | 67 ms | 184, 484 ms | 0.65, 2.79 ms | 3.1 | 896 MiB |
+| 4K60 H.264, game | 2,484 | 30 | 100 ms | 83, 167 ms | 0.60, 2.24 ms | 1.8 | 1,016 MiB |
+| 4K60 AV1, from the web | 1,510 | 2 | 50 ms | 459, 1,135 ms | 0.69, 1.04 ms | 4.5 | 813 MiB |
+
+First frames and jumps at p50 are medians of the rounds, p95 and p99 the worst round. GPU memory was at most 74 MiB. Opening and closing three generated films 200 times left memory (301 → 290 MiB), threads (92), open files (65) and GPU memory (38 MiB) as they were.
+
+### One frame, by processor or graphics card
+
+`ffmpeg` decodes up to a frame at 3 s and scales it to 256 pixels, median of four runs. The app itself only decodes keyframes for a still frame, which takes far less.
+
+| Film | Processor, one | NVDEC, one | Processor, six at once | NVDEC, six at once |
+| --- | ---: | ---: | ---: | ---: |
+| 4K60 HEVC | 2,117 ms | 524 ms | 2,373 ms | 1,717 ms, 10 of 24 failed |
+| 1440p60 HEVC | 595 ms | 334 ms | 774 ms | 1,482 ms |
+| 1080p60 H.264 | 479 ms | 317 ms | 513 ms | 1,215 ms |
+| 1080p30 H.264 | 61 ms | 194 ms | 66 ms | 666 ms |
+| 1440p60 H.264 | 118 ms | 231 ms | 130 ms | 718 ms |
+| 4K60 AV1 | 1,569 ms | 519 ms | 1,866 ms | 2,723 ms |
+| 4K60 H.264 | 339 ms | 431 ms | 410 ms | 1,311 ms, 9 of 24 failed |
+
+A decoder on the card needs 0.3 to 0.6 GiB of its memory, six need 1.9 to 3.2 GiB. The failures came while another program held 8.3 of the 12 GiB. **So still frames are decoded by the processor.** For one film in 4K the card would save processor time, but its frames would have to be copied back for GPUI.
+
+### Watching folders
+
+Other programs change files while the app is open. The time runs from their last write until the canvas is up to date, and half a second of it is waiting for calm.
+
+| | 1,000 files | 10,000 files |
+| --- | ---: | ---: |
+| One file added, edited or deleted, or 100 added | 686 to 692 ms | 630 to 642 ms |
+| Folder renamed | 697 ms for 50 photos | 657 ms for 500 photos |
+| 950 files rewritten | 698 ms | 659 ms |
+| Longest work on the main thread | 0.54 ms | 0.82 ms |
+| Looks at files for each change | 1.05 | 1.33 |
+| Processor time in 5 s without changes | 0.02 s | 0.01 s |
+
+Threads (91) and open files (64) stayed the same. The run with 10,000 files is from the build before the change of the memory limit.

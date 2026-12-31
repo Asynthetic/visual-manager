@@ -102,8 +102,8 @@ impl Report {
             lines.push(format!("{items} shown whole."));
         }
         if self.videos > 0 {
-            let items = count(self.videos, "video does", "videos do");
-            lines.push(format!("{items} not play."));
+            let items = count(self.videos, "video plays", "videos play");
+            lines.push(format!("{items} only while selected, and without sound."));
         }
         if self.settings {
             lines.push("Settings of the old app are kept but not used.".into());
